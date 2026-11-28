@@ -95,8 +95,10 @@ export interface PrFacts {
   mergeable: boolean | null;
   /** 'clean' | 'dirty' | 'blocked' | 'behind' | 'unstable' | 'unknown' … */
   mergeableState: string;
-  checks: CheckLike[];
-  statuses: StatusLike[];
+  /** 이 head 의 검사 목록. **못 읽었으면 null** (빈 배열은 "읽었고 없다") */
+  checks: CheckLike[] | null;
+  /** 이 head 의 커밋 상태 목록. **못 읽었으면 null** */
+  statuses: StatusLike[] | null;
   /** 해결되지 않은 리뷰 스레드 수. **못 읽었으면 null** */
   unresolvedThreads: number | null;
   /** 변경을 요청한 리뷰 수. **못 읽었으면 null** */
@@ -115,6 +117,7 @@ export type GateCode =
   | 'CHECKS_FAILED'
   | 'CHECKS_PENDING'
   | 'CHECKS_MISSING'
+  | 'CHECKS_UNREADABLE'
   | 'REQUIRED_CHECK_MISSING'
   | 'CHECKS_STALE'
   | 'REVIEW_UNRESOLVED'
@@ -240,6 +243,23 @@ export function autoMergeTechnicalGate(pr: PrFacts): GateVerdict {
   //
   //    그리고 자기 자신은 세지 않는다. 자기가 도는 중에 자기를 기다리면
   //    끝나지 않는다 — 위 SELF_CHECK_NAME 설명 참고.
+  // ★ **못 읽은 것은 통과가 아니다.** 예전에는 조회가 실패하면 사실을
+  //   만드는 쪽(`scripts/lib/pr-facts.mjs`)이 빈 배열을 적었다. 검사
+  //   쪽은 아래 `REQUIRED_CHECKS` 가 우연히 막아 줬지만 **상태 쪽은
+  //   막는 것이 없었다** — `/commits/{sha}/status` 에 502 하나가 나면
+  //   `vercel/deploy(failure)` 가 사라지고 판정이 `CHECKS_FAILED` 에서
+  //   `OK` 로 바뀌었다(돌려서 확인했다). 빈 배열("읽었고 없다")은
+  //   아래 `CHECKS_MISSING` 이 그대로 보고, null 은 여기서 막는다.
+  if (pr.checks == null || pr.statuses == null) {
+    const which = [pr.checks == null ? '검사' : null,
+                   pr.statuses == null ? '커밋 상태' : null].filter(Boolean);
+    return {
+      merge: false, code: 'CHECKS_UNREADABLE', details: d,
+      reason: `${which.join(' · ')} 목록을 읽지 못했습니다 — 읽지 못한 것을 `
+            + '"없다"로 읽지 않습니다. 다음 신호에서 다시 봅니다',
+    };
+  }
+
   const others = pr.checks.filter(c => c.name !== SELF_CHECK_NAME);
   const self = pr.checks.length - others.length;
   if (self > 0) d.push(`자동 머지 판정 자신의 검사 ${self}건은 세지 않았습니다`);

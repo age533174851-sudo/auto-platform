@@ -111,7 +111,7 @@ export const BUCKETS = [
   { key: 'CHECKS',   title: '검사가 빨갛거나 안 돌았음', codes: ['CHECKS_FAILED', 'CHECKS_PENDING', 'CHECKS_MISSING', 'REQUIRED_CHECK_MISSING', 'CHECKS_STALE'] },
   { key: 'REVIEW',   title: '리뷰가 남았음', codes: ['CHANGES_REQUESTED', 'REVIEW_UNRESOLVED'] },
   { key: 'STACKED',  title: 'base가 main이 아님 (앞 PR이 먼저)', codes: ['STACKED'] },
-  { key: 'UNKNOWN',  title: '읽지 못했음 — **통과가 아니다**', codes: ['MERGEABILITY_UNKNOWN', 'REVIEW_UNKNOWN'] },
+  { key: 'UNKNOWN',  title: '읽지 못했음 — **통과가 아니다**', codes: ['MERGEABILITY_UNKNOWN', 'REVIEW_UNKNOWN', 'CHECKS_UNREADABLE'] },
 ];
 
 export function bucketOf(code) {
