@@ -100,6 +100,62 @@ for (const file of walk('src/components')) {
 }
 notes.push('화면이 보내는 수량에 자리수 반올림이 없습니다');
 
+// ── 1b. 서버가 스스로 주문을 만드는 경로도 같다 ──
+//
+// **경로가 둘인데 한쪽만 고쳤다.** 화면의 `toFixed(3)`은 위 1이 막았지만
+// TradingView 웹훅(`/api/webhook/tradingview`)은 서버 안에서 같은 식으로
+// `quantity: Number(qty.toFixed(3))`를 `buildManualPlan`에 넘기고 있었다.
+// 신호가 0.0006 BTC를 요청하면 0.001이 나갔고, 위험 점검(1회 상한·증거금)은
+// 반올림 **전** 수량으로 끝난 뒤였다 — 점검한 크기보다 큰 주문이 나간다.
+//
+// 그래서 `executeOrder(` · `buildManualPlan(`을 부르는 서버 라우트를 전부
+// 같은 규칙으로 본다. 규격은 `executeOrder` 안의 `quantizeOrder`가 정한다.
+function walkRoutes(dir, out = []) {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    const st = statSync(p);
+    if (st.isDirectory()) walkRoutes(p, out);
+    else if (name === 'route.ts') out.push(p);
+  }
+  return out;
+}
+// 여는 괄호부터 짝이 맞는 닫는 괄호까지. 주석은 이미 걷혔다.
+function callArgs(src, re) {
+  const out = [];
+  for (const m of src.matchAll(re)) {
+    let i = m.index + m[0].length, depth = 1;
+    const start = i;
+    while (i < src.length && depth > 0) {
+      const c = src[i];
+      if (c === '(') depth++;
+      else if (c === ')') depth--;
+      i++;
+    }
+    out.push(src.slice(start, i - 1));
+  }
+  return out;
+}
+let serverRoutes = 0;
+for (const file of walkRoutes('src/app/api')) {
+  const body = stripJs(readFileSync(file, 'utf8'));
+  if (!/\b(executeOrder|buildManualPlan)\s*\(/.test(body)) continue;
+  serverRoutes++;
+  // **호출 인자 안만 본다.** 응답 본문에 모의 체결 수량을 `toFixed(8)`로
+  // 적어 보내는 자리(`webhook/signal`)는 주문이 아니라 표시다.
+  for (const m of callArgs(body, /\b(?:executeOrder|buildManualPlan)\s*\(/g)
+    .flatMap(a => [...a.matchAll(/quantity\s*:\s*([^,\n}]+)/g)])) {
+    const expr = m[1].trim();
+    if (/toFixed\s*\(|toPrecision\s*\(|Math\.round\s*\(|Math\.ceil\s*\(/.test(expr)) {
+      fail(`${file}이 주문 계획의 quantity에 자리수 규칙을 넣습니다: ${expr.slice(0, 70)}`
+        + ' — 반올림은 점검한 수량보다 큰 주문을 만듭니다. 규격은 executeOrder의 quantizeOrder가 정합니다');
+    }
+  }
+}
+if (serverRoutes === 0) {
+  fail('src/app/api에서 executeOrder/buildManualPlan을 부르는 라우트를 하나도 찾지 못했습니다 — 검사 대상이 사라졌습니다');
+}
+notes.push(`서버 주문 라우트 ${serverRoutes}개의 수량에 자리수 반올림이 없습니다`);
+
 // ── 2. 서버 정본 경로가 살아 있는가 ──
 const ROUTE = 'src/app/api/binance/futures/order/route.ts';
 if (!existsSync(ROUTE)) fail(`${ROUTE}이 없습니다`);

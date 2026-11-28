@@ -561,7 +561,11 @@ export async function POST(req: NextRequest) {
       const built = buildManualPlan({
         symbol: tradeSymbol,
         side: sideUp,
-        quantity: Number(qty.toFixed(3)),
+        // **자리수를 여기서 정하지 않는다.** 예전 `Number(qty.toFixed(3))`는
+        // 반올림이라 0.0006이 0.001로 커져 나갔다 — 위의 1회 상한·증거금
+        // 점검은 반올림 **전** 수량(`notionalUsd`)으로 끝난 뒤였다. 거래소
+        // 규격은 `executeOrder`의 `quantizeOrder`가 stepSize로 **내림**한다.
+        quantity: Number(qty),
         leverage: levNum > 0 ? levNum : Number(risk?.leverage ?? 0),
         reduceOnly: isExit,
         liquidationPrice: risk?.liquidationPrice ?? null,
