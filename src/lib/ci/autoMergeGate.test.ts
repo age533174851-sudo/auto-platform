@@ -402,6 +402,20 @@ export function runAutoMergeGateTests() {
     eq(v.code, 'CHECKS_MISSING');
   });
 
+  // 거짓 RED 방향 — **읽혔고 정상적으로 비어 있는 상태 목록**은 막지 않는다.
+  // 커밋 상태를 하나도 붙이지 않는 PR 은 흔하다(Vercel 이 꺼져 있거나
+  // 외부 앱이 없을 때). null 판정을 넣으면서 그쪽까지 막으면 멀쩡한 PR 이
+  // 영원히 안 합쳐진다. Codex 의 독립 대조가 이 칸을 짚어 줘서 박아 둔다.
+  test('대조 — 검사는 초록이고 상태가 정상적으로 비어 있으면 통과한다', () => {
+    const v = autoMergeTechnicalGate(good({ statuses: [] }));
+    eq(v.merge, true); eq(v.code, 'OK');
+  });
+
+  test('대조 — 대기 중인 상태는 그대로 잡힌다', () => {
+    const v = autoMergeTechnicalGate(good({ statuses: [{ context: 'vercel/deploy', state: 'pending' }] }));
+    eq(v.merge, false); eq(v.code, 'CHECKS_PENDING');
+  });
+
   test('대조 — 실패한 상태는 그대로 잡힌다 (null 판정이 가리지 않는다)', () => {
     const v = autoMergeTechnicalGate(good({ statuses: [{ context: 'vercel/deploy', state: 'failure' }] }));
     eq(v.merge, false); eq(v.code, 'CHECKS_FAILED');
