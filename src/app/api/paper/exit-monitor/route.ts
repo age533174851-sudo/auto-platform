@@ -1,3 +1,4 @@
+import type { PaperAutomationResult } from '@/lib/engine/paperAutomation';
 // POST /api/paper/exit-monitor — **모의 포지션의 손절·익절을 서버가 본다**
 //
 // 왜 생겼나
@@ -140,38 +141,48 @@ async function sweep(uid: string | null) {
   // 중복은 `closePaperPosition`의 조건부 UPDATE가 막는다. 두 실행기가
   // 같은 줄을 집어도 **계좌는 한 번만** 움직인다.
   const { closePaperPosition } = await import('@/lib/engine/paperStore');
+  const protectionBlocks = new Map<string, PaperAutomationResult>();
+  for (const row of rows) {
+    if (!marks.has(keyOf(row))) protectionBlocks.set(row.paper_account_id, {
+      code: 'EXIT_MARKS_UNKNOWN', message: '이 계좌의 열린 포지션 시세를 확인하지 못해 진입을 보류했습니다',
+    });
+  }
   const results: any[] = [];
   let closed = 0, already = 0, failed = 0;
   for (const a of plan.actions) {
     const row = rows.find(r => String(r.id) === String(a.positionId));
     const mark = row ? marks.get(keyOf(row)) : undefined;
-    if (mark == null) { continue; }   // 여기 올 수 없지만, 지어낸 가격으로 닫지 않는다
+    if (!row || mark == null) { continue; }   // 여기 올 수 없지만, 지어낸 가격으로 닫지 않는다
     const r = await closePaperPosition(sb, a.positionId as string, mark, (a.exitReason ?? 'MANUAL') as any);
     if (r.ok) closed += 1;
     else if (String(r.error) === '이미 청산된 포지션') already += 1;
-    else failed += 1;
+    else {
+      failed += 1;
+      protectionBlocks.set(row.paper_account_id, {
+        code: 'PROTECTIVE_CLOSE_FAILED', message: '이 계좌의 보호 청산이 실패해 진입을 보류했습니다',
+      });
+    }
     results.push({ positionId: a.positionId, reason: a.exitReason, ok: r.ok,
       realizedPnl: r.realizedPnl ?? null, error: r.ok ? null : r.error });
   }
 
   // Existing PAPER-only worker wakeup, after protective exits. JWT polling never
-  // advances automation, and unknown/failed exits block new entries this tick.
+  // advances automation. Exit failures block new entries in the affected account.
   let automation: { ok: boolean; code: string } | null = null;
   // **깨우기 경로에서만 회차를 돌린다.** `uid === null`이 그 경로다
   // (cron·관리자). 사용자 토큰으로 들어온 화면 조회가 회차를 전진시키면
   // 브라우저를 열어 둔 사람만 봇이 도는 셈이 된다.
-  if (uid === null && failed === 0 && plan.unknownMarks === 0) {
+  if (uid === null) {
     try {
       const { runDuePaperAutomation } = await import('@/lib/engine/paperAutomation');
-      automation = await runDuePaperAutomation(sb);
+      automation = await runDuePaperAutomation(sb, undefined, protectionBlocks);
     } catch { automation = { ok: false, code: 'AUTOMATION_UNAVAILABLE' }; }
   }
 
-  if (uid === null && automation === null) automation = { ok:false,
-    code:failed > 0 ? 'PROTECTIVE_EXIT_FAILED' : 'PROTECTIVE_PRICE_UNKNOWN' };
-  const tickOk = failed === 0 && automation?.ok !== false;
+  const ok = failed === 0 && automation?.ok !== false;
   return NextResponse.json({
-    ok: tickOk,
+    ok,
+    ...(!ok ? { error: automation?.ok === false ? automation.code : 'PROTECTIVE_CLOSE_FAILED' } : {}),
     scanned: plan.scanned,
     closed,
     // 다른 실행기가 먼저 닫은 것. **실패가 아니다**
@@ -186,7 +197,7 @@ async function sweep(uid: string | null) {
     results,
     automation,
     checkedAt: nowMs,
-  }, { status: tickOk ? 200 : 503, headers: { 'Cache-Control': 'no-store' } });
+  }, { status: ok ? 200 : 500, headers: { 'Cache-Control': 'no-store' } });
 }
 
 // ── 입구 ──

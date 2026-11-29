@@ -9,11 +9,11 @@ export interface PaperBotRuntime {
 }
 export function paperBotRuntime(input: {
   enabled: boolean; nextRunAt: string | null; intervalSec: number;
-  run: PaperBotRun | null; nowMs: number; unreadable?: boolean;
+  run: PaperBotRun | null; nowMs: number; unreadable?: boolean; lastCompletedAt?: string | null;
 }): PaperBotRuntime {
   const { run } = input;
   const resultCode = run?.result?.code ?? null;
-  const lastEvaluatedAt = run?.finished_at ?? null;
+  const lastEvaluatedAt = input.lastCompletedAt ?? run?.finished_at ?? null;
   const view = (code: string, label: string, reason: string): PaperBotRuntime =>
     ({ code, label, reason, resultCode, lastEvaluatedAt });
   if (input.unreadable) return view('UNKNOWN', '평가 조회 실패', '마지막 평가 결과를 읽지 못했습니다.');

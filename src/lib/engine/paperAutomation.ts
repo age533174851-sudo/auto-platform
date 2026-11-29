@@ -261,7 +261,7 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   if (available.available == null) return { code: 'UNKNOWN_BALANCE', message: available.unknownReason! };
   const loss = await sources.dailyLoss({ sb,userId:run.user_id,paperAccountId:run.paper_account_id });
   if (loss.verdict.blockEntries) return { code: 'RISK_BLOCKED', message: loss.verdict.reason };
-  const regime = await sources.regime({ symbol:run.symbol,side:'LONG',interval:tf.timeframe });
+  const regime = await sources.regime({ symbol:run.symbol,side:'LONG', interval:tf.timeframe });
   const verdict = regime.verdict;
   const entry = planEntry({ symbol:run.symbol,regimeStatus:!verdict.regime?.dataOk ? 'unknown'
       : verdict.blockEntries ? 'blocked' : 'ok', regimeReason:verdict.reason,
@@ -309,6 +309,7 @@ export async function evaluatePaperAutomation(sb: any, run: any,
 /** Each claimed run retains the existing PostgreSQL lease/open/finish fences. */
 export const PAPER_WAKEUP_BATCH = 10;
 export async function runDuePaperAutomation(sb: any, sources = paperAutomationSources,
+  protectionBlocks?: ReadonlyMap<string, PaperAutomationResult>,
   now: () => number = Date.now) {
   const started = now();
   const results: { runId: string; botId: string; code: string; message: string }[] = [];
@@ -341,7 +342,10 @@ export async function runDuePaperAutomation(sb: any, sources = paperAutomationSo
       results.find(r => runtimeFailure(r.code))?.code ?? (results.length ? results[0].code : 'NOT_DUE'));
     const run = claim.data[0];
     let result: PaperAutomationResult;
-    try { result = await evaluatePaperAutomation(sb, run, shared); }
+    try {
+      const block = protectionBlocks?.get(run.paper_account_id);
+      result = block && !run.entry_position_id ? block : await evaluatePaperAutomation(sb, run, shared);
+    }
     catch { result = { code:'EVALUATION_FAILED',message:'평가 자료를 확인하지 못해 새 진입을 중단했습니다' }; }
     results.push({ runId:run.id, botId:run.bot_id, ...result });
     try {

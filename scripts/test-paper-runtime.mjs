@@ -31,7 +31,7 @@ function fixture(count=10) {
     async dailyLoss(){reads.loss++;return {verdict:{blockEntries:false}}},
     async regime(args){reads.regime.push(args.interval);return {verdict:{blockEntries:false,reason:'fixture trend',regime:{dataOk:true,trend:'uptrend'}}}},
   };
-  return {sb,sources,reads,fills,finished,run:fixtureRun(0)};
+  return {sb,sources,reads,fills,finished,queued:runs,run:fixtureRun(0)};
 }
 test('one wakeup evaluates and commits all ten due bots, reusing public quotes only',async()=>{
   const f=fixture();const result=await runDuePaperAutomation(f.sb,f.sources);
@@ -57,7 +57,7 @@ test('lost finish reply stops claiming and exposes recovery instead of success',
   assert.equal(result.ok,false);assert.equal(result.code,'RECOVERY_PENDING');assert.equal(result.processed,1);
 });
 test('wakeup respects its time budget without acquiring another lease',async()=>{
-  const f=fixture(3);let n=0;const result=await runDuePaperAutomation(f.sb,f.sources,()=>n++<2?0:30_000);
+  const f=fixture(3);let n=0;const result=await runDuePaperAutomation(f.sb,f.sources,undefined,()=>n++<2?0:30_000);
   assert.equal(result.processed,1);assert.equal(result.code,'BATCH_TIME_LIMIT');assert.equal(f.finished.length,1);
 });
 test('bot card distinguishes never-run, overdue, claimed, WAIT and failed reads',()=>{
@@ -69,4 +69,17 @@ test('bot card distinguishes never-run, overdue, claimed, WAIT and failed reads'
   assert.equal(paperBotRuntime({...i,run}).reason,'추세 불충족');
   assert.equal(paperBotRuntime({...i,run,unreadable:true}).code,'UNKNOWN');
   assert.equal(paperBotRuntime({...i,run:{...run,state:'CLAIMED',finished_at:null,lease_until:'2026-01-01T00:01:00Z'}}).code,'EVALUATING');
+});
+
+test('a protection failure blocks only its account, while other due bots continue',async()=>{
+  const f=fixture(3);f.queued[0].paper_account_id='blocked-account';
+  const result=await runDuePaperAutomation(f.sb,f.sources,new Map([['blocked-account',{code:'EXIT_MARKS_UNKNOWN',message:'시세 미확인'}]]));
+  assert.equal(result.processed,3);assert.equal(f.finished[0].p_result.code,'EXIT_MARKS_UNKNOWN');
+  assert.equal(f.fills.length,2);assert.equal(f.finished[1].p_result.code,'ENTERED');
+});
+test('a committed fill still recovers under an account protection block without another fee',async()=>{
+  const f=fixture(1);f.queued[0].entry_position_id='committed-position';
+  const result=await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code:'EXIT_MARKS_UNKNOWN',message:'시세 미확인'}]]));
+  assert.equal(result.code,'ENTERED');assert.equal(f.finished[0].p_result.positionId,'committed-position');
+  assert.equal(f.fills.length,0);
 });
