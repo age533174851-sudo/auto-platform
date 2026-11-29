@@ -24,6 +24,11 @@ export interface FactorAction {
   id: string; securityId: string; effectiveAt: number; knownAt: number;
   kind: 'SPLIT' | 'DIVIDEND' | 'DELIST_CASH' | 'UNSUPPORTED';
   value: number | null; confirmed: boolean;
+  /** DIVIDEND is a cash settlement event, never an ex-date cash assumption. */
+  receipts?: Array<{ slotId: string; reference: string; entitledQuantity: number;
+    entitlementAt: number; settledAt: number; knownAt: number;
+    /** Actual USD cash after withholding/cash charges, from the account statement. */
+    netCash: number; confirmed: boolean }>;
 }
 export interface FactorDataset {
   provenance: 'SYNTHETIC_FIXTURE' | 'REAL_PIT'; at: number;

@@ -120,19 +120,21 @@ test('UNKNOWN, stale intent, bad price/fee/quantity reports never invent a fill'
     f.broker.lookup=async()=>r;assert.equal((await f.tick()).code,'RECOVERY_PENDING');assert.equal(f.state.ledger.length,0);
   }
 });
-test('split adjusts cost without PnL; ex-date dividend is once; missing delist settlement blocks',async()=>{
+test('split adjusts cost without PnL; confirmed net dividend cash is once; missing delist settlement blocks',async()=>{
   const f=fixture();await cycle(f);const d=dataset(at+86400000);d.quotes[0].price=50;
   d.actions=[{id:'split',securityId:'A',effectiveAt:d.at,knownAt:d.at-1,kind:'SPLIT',value:2,confirmed:true}];
   await f.tick(d);assert.equal(f.state.sleeve.positions.A,38);assert.equal(f.state.sleeve.avgPrices.A,50.025);
   assert.equal(f.state.sleeve.realizedPnl,0);
   d.at+=86400000;d.quotes[0].at=d.at;d.quotes[0].knownAt=d.at;d.actionsCompleteThrough=d.at;
-  d.actions.push({id:'div',securityId:'A',effectiveAt:d.at,knownAt:d.at-1,kind:'DIVIDEND',value:1,confirmed:true});
-  await f.tick(d);await f.tick(d);assert.equal(f.state.sleeve.realizedPnl,38);
+  d.actions.push({id:'div',securityId:'A',effectiveAt:d.at,knownAt:d.at-1,kind:'DIVIDEND',value:1,confirmed:true,
+    receipts:[{slotId:'factor-a',reference:'cash-div-1',entitledQuantity:38,entitlementAt:d.at-86400000,
+      settledAt:d.at,knownAt:d.at,netCash:34.2,confirmed:true}]});
+  await f.tick(d);await f.tick(d);assert.equal(f.state.sleeve.realizedPnl,34.2);
   d.at+=86400000;d.actionsCompleteThrough=d.at;d.universe.members[0].delistedAt=d.at;d.quotes=[];
   assert.equal((await f.tick(d)).code,'DATA_REQUIRED');assert.equal(f.state.sleeve.positions.A,38);
   d.actions.push({id:'delist',securityId:'A',effectiveAt:d.at,knownAt:d.at-1,kind:'DELIST_CASH',value:0,confirmed:true});
   assert.equal((await f.tick(d)).code,'NOT_DUE');assert.equal(f.state.sleeve.positions.A??0,0);
-  assert.ok(Math.abs(f.state.sleeve.realizedPnl-(38-1900.95))<1e-8);
+  assert.ok(Math.abs(f.state.sleeve.realizedPnl-(34.2-1900.95))<1e-8);
 });
 test('late/unsupported corporate actions and pending split require reconciliation, never silent zero pricing',async()=>{
   const f=fixture();await cycle(f);const d=dataset(at+86400000);
@@ -193,4 +195,25 @@ test('financial change after reservation blocks first submission but never disca
     averagePrice:order.limitPrice,fee:order.quantity*order.limitPrice*.0005});
   assert.equal((await f.tick(changed)).code,'ORDER_RECORDED');
   assert.equal(f.state.ledger.length,1);assert.equal(f.state.sleeve.positions.A,19);
+});
+test('dividend announcement without entitlement and settled cash never becomes spendable cash',async()=>{
+  const f=fixture();await cycle(f);const before=factorCash(f.state),d=dataset(at+86400000);
+  d.actions=[{id:'dividend',securityId:'A',effectiveAt:d.at,knownAt:d.at-1,kind:'DIVIDEND',value:1,confirmed:true}];
+  assert.equal((await f.tick(d)).code,'DATA_REQUIRED');assert.equal(factorCash(f.state),before);
+  assert.equal(f.state.sleeve.realizedPnl,0);
+  d.actions[0].receipts=[{slotId:'factor-a',reference:'future-cash',entitledQuantity:19,
+    entitlementAt:d.at-1,settledAt:d.at+86400000,knownAt:d.at+86400000,netCash:17.1,confirmed:true}];
+  assert.equal((await f.tick(d)).code,'DATA_REQUIRED');assert.equal(factorCash(f.state),before);
+});
+test('settled dividend uses prior entitlement after shares sold; statement reference cannot credit twice',async()=>{
+  const f=fixture();await cycle(f);const exit=dataset(Date.parse('2026-07-02T15:00Z'));exit.statements[0].netIncomeTtm=-1;
+  await cycle(f,exit);assert.equal(f.state.sleeve.positions.A??0,0);const before=factorCash(f.state);
+  const d=dataset(exit.at+86400000),receipt={slotId:'factor-a',reference:'broker-cash-42',entitledQuantity:19,
+    entitlementAt:exit.at-86400000,settledAt:d.at,knownAt:d.at,netCash:17.1,confirmed:true};
+  d.actions=[{id:'dividend-cash',securityId:'A',effectiveAt:d.at,knownAt:d.at-1,kind:'DIVIDEND',value:1,confirmed:true,
+    receipts:[receipt]}];
+  await f.tick(d);assert.ok(Math.abs(factorCash(f.state)-before-17.1)<1e-8);
+  await f.tick(d);assert.ok(Math.abs(factorCash(f.state)-before-17.1)<1e-8);
+  d.actions.push({...d.actions[0],id:'same-statement-again'});
+  assert.equal((await f.tick(d)).code,'DATA_REQUIRED');assert.ok(Math.abs(factorCash(f.state)-before-17.1)<1e-8);
 });

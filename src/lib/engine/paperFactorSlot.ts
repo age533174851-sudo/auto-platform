@@ -63,6 +63,22 @@ function actions(s: FactorState, d: FactorDataset): string | null {
   for (const a of due) {
     if (!a.id || !finite(a.knownAt) || !finite(a.effectiveAt) || a.knownAt > d.at || !a.confirmed)
       return 'CORPORATE_ACTION_CONFIRMATION_REQUIRED';
+    if (a.kind === 'DIVIDEND') {
+      const receipts=a.receipts?.filter(r=>r.slotId===s.id)??[], receipt=receipts[0];
+      if (receipts.length!==1 || !receipt.confirmed || typeof receipt.reference!=='string' || !receipt.reference.trim()
+        || !Number.isSafeInteger(receipt.entitledQuantity) || receipt.entitledQuantity<0
+        || ![receipt.entitlementAt,receipt.settledAt,receipt.knownAt,receipt.netCash,a.value].every(finite)
+        || receipt.entitlementAt>a.effectiveAt || receipt.settledAt<a.effectiveAt
+        || receipt.settledAt>receipt.knownAt || receipt.knownAt>d.at
+        || a.value!<0 || receipt.netCash<0 || receipt.netCash>receipt.entitledQuantity*a.value!+1e-7)
+        return 'DIVIDEND_ENTITLEMENT_AND_CASH_RECEIPT_REQUIRED';
+      if (s.ledger.some(e=>e.kind==='DIVIDEND' && e.id===receipt.reference)) return 'DUPLICATE_DIVIDEND_CASH_RECEIPT';
+      // Entitlement can survive selling every share; current ownership is not evidence.
+      s.sleeve=applyRealized(s.sleeve,receipt.netCash);
+      s.ledger.push({id:receipt.reference,securityId:a.securityId,quantity:receipt.entitledQuantity,
+        price:a.value!,fee:0,realized:receipt.netCash,at:d.at,kind:'DIVIDEND'});
+      s.actions.push(a.id);continue;
+    }
     const qty = s.sleeve.positions[a.securityId] ?? 0;
     if (qty > 0) {
       if (a.effectiveAt <= s.asOf) return 'LATE_CORPORATE_ACTION_HISTORY_REQUIRES_RECONCILIATION';
@@ -74,15 +90,13 @@ function actions(s: FactorState, d: FactorDataset): string | null {
         if (a.value <= 0 || !Number.isSafeInteger(qty * a.value)) return 'FRACTIONAL_SPLIT_SETTLEMENT_REQUIRED';
         s.sleeve = {...s.sleeve,positions:{...s.sleeve.positions,[a.securityId]:qty * a.value},
           avgPrices:{...s.sleeve.avgPrices,[a.securityId]:avg / a.value}};
-      } else if (a.kind === 'DIVIDEND') {
-        s.sleeve = applyRealized(s.sleeve,qty * a.value);
       } else if (a.kind === 'DELIST_CASH') {
         s.sleeve = a.value > 0 ? applyPricedFill(s.sleeve,a.securityId,-qty,a.value).state
           : applyRealized(applyFill(s.sleeve,a.securityId,-qty),-qty * avg);
         if (s.batch) return 'REBALANCE_REVIEW_AFTER_DELIST';
       } else return 'UNSUPPORTED_CORPORATE_ACTION';
       s.ledger.push({id:a.id,securityId:a.securityId,quantity:qty,price:a.value,fee:0,
-        realized:a.kind === 'DIVIDEND' ? qty*a.value : a.kind === 'DELIST_CASH' ? qty*(a.value-avg) : 0,
+        realized:a.kind === 'DELIST_CASH' ? qty*(a.value-avg) : 0,
         at:d.at,kind:a.kind});
     }
     s.actions.push(a.id);
