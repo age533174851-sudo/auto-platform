@@ -235,14 +235,32 @@ async function main() {
   const issue = await fetchJson(`${GITHUB_API}/repos/${owner}/${repo}/issues/${ISSUE_NUMBER}`, { headers: ghHeaders() });
   const recent = await getLatestComments(owner, repo, issue?.comments || 0, 12);
 
-  const last = recent[recent.length - 1];
+  const active = PROVIDERS.filter((p) => p.key.trim());
+  const keyless = PROVIDERS.filter((p) => !p.key.trim()).map((p) => p.id);
+  const skipped = keyless.map((id) => `- ${id}: API 키 미등록`);
+  if (active.length === 0) throw new Error("등록된 AI API 키가 없습니다.");
+
+  // 부분 회차나 서로 다른 실행의 댓글을 합쳐 완료로 취급하지 않는다.
+  // 완료를 증명하지 못하면 기존 실행 경로로 재시도한다.
+  const completedRuns = new Map();
+  for (const comment of recent) {
+    const body = String(comment?.body || "");
+    const header = /^\[(R[12]) \| AGENT: ([A-Z]+)\]/.exec(body);
+    const previousRun = /실행ID:\s*`([^`]+)`/.exec(body)?.[1];
+    if (!header || !previousRun
+        || !body.includes(`기준: \`${BASE_BRANCH}@${shortSha}\``)
+        || !body.includes(`작업: \`${taskId}\``)) continue;
+    const slots = completedRuns.get(previousRun) || new Set();
+    slots.add(`${header[2]}:${header[1]}`);
+    completedRuns.set(previousRun, slots);
+  }
+  const complete = [...completedRuns.values()].some((slots) =>
+    active.every((p) => slots.has(`${p.id}:R1`) && slots.has(`${p.id}:R2`)));
   if (
     EVENT_NAME === "schedule" &&
-    last &&
-    (last.body || "").includes("[R2 | AGENT:") &&
-    (last.body || "").includes(`${BASE_BRANCH}@${shortSha}`)
+    complete
   ) {
-    console.log("[skip] 새 댓글이나 새 커밋이 없어 이번 매시 30분 실행을 건너뜁니다.");
+    console.log("[skip] 같은 커밋·실행ID에서 활성 AI의 R1/R2가 모두 완료됐습니다.");
     return;
   }
 
@@ -253,11 +271,6 @@ async function main() {
     `\n### 최근 댓글\n${recent.map((c) => `[@${c.user?.login}] ${redact(c.body || "").slice(0, 600)}`).join("\n---\n") || "(없음)"}`,
     `\n### 열린 PR (${prs.length}건)\n${prs.map((p) => `- #${p.number} (${p.head?.ref}): ${p.title}`).join("\n") || "- 없음"}`,
   ].join("\n");
-
-  const active = PROVIDERS.filter((p) => p.key.trim());
-  const keyless = PROVIDERS.filter((p) => !p.key.trim()).map((p) => p.id);
-  const skipped = PROVIDERS.filter((p) => !p.key.trim()).map((p) => `- ${p.id}: API 키 미등록`);
-  if (active.length === 0) throw new Error("등록된 AI API 키가 없습니다.");
 
   let posted = 0;
   const r1Errors = [];
