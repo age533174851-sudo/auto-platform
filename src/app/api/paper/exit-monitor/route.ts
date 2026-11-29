@@ -20,6 +20,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { paperExitPlan } from '@/lib/engine/paperExitSweep';
 import { wakeAuthFromEnv } from '@/lib/system/cronAuth';
+import { paperAutomationGate } from '@/lib/engine/paperAutomationGate';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -154,16 +155,35 @@ async function sweep(uid: string | null) {
       realizedPnl: r.realizedPnl ?? null, error: r.ok ? null : r.error });
   }
 
-  // Existing PAPER-only worker wakeup, after protective exits. JWT polling never
-  // advances automation, and unknown/failed exits block new entries this tick.
+  // ── 회차를 돌리거나, **왜 안 돌렸는지를 남긴다** ──
+  //
+  // 전에는 이 한 줄이었다:
+  //
+  //     if (uid === null && failed === 0 && plan.unknownMarks === 0) { … }
+  //
+  // 열린 포지션 **하나**의 시세를 못 받으면 `unknownMarks > 0`이 되어
+  // `runDuePaperAutomation`이 아예 안 불렸다. 그러면 `paper_auto_claim()`도
+  // 안 불려서 **회차 기록이 생기지 않고**, 응답은 `automation: null`,
+  // 15분 워크플로는 **초록**이었다. 사용자는 스위치를 켜 둔 채로 평가도
+  // 진입도 돌지 않는 이유를 **어디서도 볼 수 없었다.**
+  //
+  // 규칙은 그대로다 — 앞이 안 보이면 새로 진입하지 않는다. 바뀐 것은
+  // 그 사유가 **회차 기록과 응답에 값으로 남는다**는 것이다.
+  const gate = paperAutomationGate({
+    wakePath: uid === null,
+    failedExits: failed,
+    unknownMarks: plan.unknownMarks,
+    unknownSymbols: plan.unknownSymbols,
+  });
   let automation: { ok: boolean; code: string } | null = null;
-  // **깨우기 경로에서만 회차를 돌린다.** `uid === null`이 그 경로다
-  // (cron·관리자). 사용자 토큰으로 들어온 화면 조회가 회차를 전진시키면
-  // 브라우저를 열어 둔 사람만 봇이 도는 셈이 된다.
-  if (uid === null && failed === 0 && plan.unknownMarks === 0) {
+  if (uid === null) {
     try {
       const { runDuePaperAutomation } = await import('@/lib/engine/paperAutomation');
-      automation = await runDuePaperAutomation(sb);
+      automation = gate.ready
+        ? await runDuePaperAutomation(sb)
+        : await runDuePaperAutomation(sb, undefined, {
+            blocked: { code: gate.code, message: gate.message },
+          });
     } catch { automation = { ok: false, code: 'AUTOMATION_UNAVAILABLE' }; }
   }
 
@@ -182,6 +202,9 @@ async function sweep(uid: string | null) {
     timeExit: 'DISABLED_NO_EXPLICIT_POLICY',
     results,
     automation,
+    // **왜 안 돌았는지를 응답에도 싣는다.** 화면은 회차 기록에서 읽지만,
+    // 워크플로 로그만 보는 사람도 이 한 줄로 알 수 있어야 한다.
+    gate: { ready: gate.ready, code: gate.code, message: gate.message },
     checkedAt: nowMs,
   }, { status: failed === 0 ? 200 : 500, headers: { 'Cache-Control': 'no-store' } });
 }

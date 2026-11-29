@@ -4,7 +4,8 @@ import { watchAuthToken } from '@/lib/auth/authToken';
 import {
   refreshStart, refreshOk, refreshFailed, refreshCleared, type RefreshState,
 } from '@/lib/ui/refreshState';
-import { assess } from '@/lib/engine/dataQuality';
+import { assess, formatAge } from '@/lib/engine/dataQuality';
+import { PAPER_GATE_LABEL, isPaperGateBlock, type PaperGateCode } from '@/lib/engine/paperAutomationGate';
 import type { PaperRunnerStatus } from '@/lib/engine/paperRunnerStatus';
 import { ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL, DEFAULT_ENTRY_SIGNAL, type EntrySignalId } from '@/lib/engine/entrySignals';
 import { derivePaperBotId, DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
@@ -148,6 +149,23 @@ export function PaperAutomationControl() {
   }
   const last = status?.runs[0];
   const lastDone = status?.runs.find(r=>r.state==='DONE');
+  // **"지금 도는지 / 마지막 평가 시각 / 안 돈 사유" 세 가지를 한 줄로.**
+  // 나이 표기는 `dataQuality.formatAge`가 한다 — 여기서 다시 만들지 않는다.
+  // 라벨은 `paperAutomationGate`가 코드와 같은 파일에서 준다.
+  const lastEval = (() => {
+    if (!last) return null;
+    const at = Date.parse(String(last.finished_at || last.created_at || ''));
+    const code = last.result?.code ?? null;
+    return {
+      // 시각을 못 읽으면 "방금"이라고 적지 않는다 — 모른다고 적는다.
+      ageText: Number.isFinite(at) ? `${formatAge(Date.now() - at)} 전` : '시각 모름',
+      blocked: isPaperGateBlock(code),
+      label: code && code in PAPER_GATE_LABEL
+        ? PAPER_GATE_LABEL[code as PaperGateCode]
+        : (code ?? (last.state === 'CLAIMED' ? '서버 평가 중 또는 복구 대기' : null)),
+      message: last.result?.message ?? null,
+    };
+  })();
   const enabled = status?.settings?.enabled === true;
   const bots = status?.bots ?? [];
   // **`enabled === true`만 켜진 것이다.** 문자열 'false'는 truthy다.
@@ -184,6 +202,21 @@ export function PaperAutomationControl() {
       : <div data-testid="paper-automation-runner" role="status">
           ▲ 실행기 상태 모름 — 서버가 가동 여부를 알려주지 않았습니다
         </div>)}
+    {/* ── **마지막 평가 시각과 안 돈 사유를 여기서 바로 보여 준다** ──
+        전에는 이 문장이 이 카드 맨 아래에 있었고 **시각도 코드도 없었다.**
+        그리고 관문에 막힌 회차는 기록 자체가 안 생겨서, 사용자는 "지연"만
+        보고 왜 안 도는지 알 수 없었다. 이제 막힌 회차도 사유와 함께
+        기록되므로 그것을 실행기 줄 옆에 붙인다. */}
+    {lastEval && <div
+      data-testid="paper-automation-last-eval"
+      role={lastEval.blocked ? 'alert' : 'status'}
+      style={{fontSize:13,marginTop:4}}
+    >
+      {lastEval.blocked ? '⛔ ' : '✓ '}
+      마지막 평가 {lastEval.ageText}
+      {lastEval.label ? ` · ${lastEval.label}` : ''}
+      {lastEval.message ? ` — ${lastEval.message}` : ''}
+    </div>}
     {/* 낡은 값을 **현재값처럼** 보여 주지 않는다. 판정과 나이 표기는
         `dataQuality.assess`가 한다 — 여기서 다시 만들면 두 벌이 된다. */}
     {status && freshness.freshness !== 'FRESH' && <p role="status" data-testid="paper-automation-freshness">

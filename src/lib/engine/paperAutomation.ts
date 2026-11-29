@@ -307,14 +307,36 @@ export async function evaluatePaperAutomation(sb: any, run: any,
 }
 
 /** At most one user per wakeup; expired leases recover the SAME durable signal. */
-export async function runDuePaperAutomation(sb: any, sources = paperAutomationSources) {
+/**
+ * 돌아야 할 회차가 있으면 돌린다.
+ *
+ * `blocked`를 넘기면 **평가·진입은 하지 않고 그 사유로 회차를 마감한다.**
+ * 왜 그래야 하나: 전에는 호출부가 막혔을 때 이 함수를 **아예 부르지
+ * 않았다.** 그러면 `paper_auto_claim()`이 안 불려서 **회차 기록이 생기지
+ * 않고**, 화면은 마지막 회차가 낡았다는 이유로 "지연"만 띄웠다. 사용자는
+ * 스위치를 켜 둔 채로 왜 안 도는지 알 수 없었다.
+ *
+ * 기존 RPC 둘(`paper_auto_claim` · `paper_auto_finish`)만 쓴다 —
+ * 새 표도 마이그레이션도 만들지 않는다. 안전 규칙은 그대로다: 막힌
+ * 회차는 **진입하지 않는다.** 달라진 것은 그 사실이 기록에 남는다는 것뿐이다.
+ */
+export async function runDuePaperAutomation(
+  sb: any,
+  sources = paperAutomationSources,
+  opts?: { blocked?: PaperAutomationResult },
+) {
   const claim = await sb.rpc('paper_auto_claim');
   if (claim.error || !Array.isArray(claim.data)) return { ok:false,code:'CLAIM_UNAVAILABLE' };
   if (!claim.data.length) return { ok:true,code:'NOT_DUE' };
   const run = claim.data[0];
   let result: PaperAutomationResult;
-  try { result = await evaluatePaperAutomation(sb,run,sources); }
-  catch { result = { code:'EVALUATION_FAILED',message:'평가 자료를 확인하지 못해 새 진입을 중단했습니다' }; }
+  if (opts?.blocked) {
+    // **막힌 회차도 기록한다.** 평가·진입은 건너뛴다.
+    result = opts.blocked;
+  } else {
+    try { result = await evaluatePaperAutomation(sb,run,sources); }
+    catch { result = { code:'EVALUATION_FAILED',message:'평가 자료를 확인하지 못해 새 진입을 중단했습니다' }; }
+  }
   const finish = await sb.rpc('paper_auto_finish',{ p_run_id:run.id,p_token:run.lease_token,p_result:result });
   return { ok:!finish.error && finish.data === true,code:finish.error || finish.data !== true
     ? 'RECOVERY_PENDING' : result.code };
