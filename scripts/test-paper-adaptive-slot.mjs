@@ -151,11 +151,11 @@ test('durable CAS emits one intent across simultaneous wakes and restart preserv
  assert.equal(restarted.decision.kind,'WAIT');assert.equal(state.pending.id,id);assert.equal(state.sleeve.positions.SYNTHETIC??0,0);
 });
 test('durable fill commit lost reply/restart is once; CAS failure never claims an uncommitted fill',async()=>{
- let state=decide(start(),market()).state,conflict=true;
- const store={async load(){return clone(state);},async compareAndSwap(id,v,next){if(conflict||state.version!==v)return false;state=clone(next);return true;}};
+ let state=decide(start(),market()).state,conflict=true,writes=0;
+ const store={async load(){return clone(state);},async compareAndSwap(id,v,next){if(conflict||state.version!==v)return false;state=clone(next);writes++;return true;}};
  const r=report(state);assert.equal((await commit('slot-a',r,store)).code,'CAS_CONFLICT');assert.equal(state.sleeve.positions.SYNTHETIC??0,0);
  conflict=false;await commit('slot-a',r,store);const once=clone(state);
- assert.equal((await commit('slot-a',r,store)).code,'DUPLICATE_REPORT');assert.deepEqual(state,once);
+ assert.equal((await commit('slot-a',r,store)).code,'DUPLICATE_REPORT');assert.deepEqual(state,once);assert.equal(writes,1);
 });
 test('replacement stop is recorded active before a single namespaced old-stop cancellation',()=>{
  let s=opened(),old=s.protectionId;s=execute(s,market(1));
@@ -206,4 +206,26 @@ test('confirmed-flat cleanup does not consume a future quote/fact or cancel anot
  const d=decide(s,m);assert.equal(d.decision.kind,'CANCEL_STOP');
  assert.equal(d.decision.intent.price,s.protections[0].stop);assert.equal(d.decision.intent.targetProtectionId,s.protections[0].id);
  const bad=clone(opened());bad.stop=NaN;bad.protections[0].stop=NaN;assert.match(decide(bad,market(1)).decision.reason,/STATE_REQUIRED/);
+});
+test('corrupt restored closed flag, pending quantities and foreign stop namespace never emit actions',()=>{
+ const closed=clone(opened());closed.closed=true;
+ assert.match(decide(closed,market(1)).decision.reason,/STATE_REQUIRED/);
+ const pending=decide(start(),market()).state;pending.pending.filled=pending.pending.quantity+1;
+ assert.match(decide(pending,market(1)).decision.reason,/STATE_REQUIRED/);
+ const foreign=clone(opened());foreign.protections[0].id='another-slot:1:MOVE_STOP';foreign.protectionId=foreign.protections[0].id;
+ assert.match(decide(foreign,market(1)).decision.reason,/STATE_REQUIRED/);
+});
+test('zero-fill cancellations consume bounded attempts, while cash and ownership never change',()=>{
+ let s=start();const ids=[];
+ for(let i=0;i<3;i++){
+  const d=decide(s,market(i));assert.equal(d.decision.kind,'ENTER');ids.push(d.decision.intent.id);
+  s=ack(d.state,report(d.state,{status:'CANCELLED',filled:0,averagePrice:null,fee:0})).state;
+  assert.equal(s.entries,i+1);assert.equal(s.sleeve.positions.SYNTHETIC??0,0);assert.equal(cash(s),10000);
+ }
+ assert.equal(new Set(ids).size,3);assert.equal(decide(s,market(3)).decision.kind,'WAIT');assert.equal(s.closed,false);
+});
+test('malformed recovery fields are rejected before a pending or cleanup action can escape',()=>{
+ for(const change of [s=>s.halt='other',s=>s.closed='false',s=>s.partialTaken=1,s=>s.lastDecision={kind:'CANCEL_ALL',at:f.at,reason:'bad'}]){
+  const s=opened();change(s);assert.match(decide(s,market(1)).decision.reason,/STATE_REQUIRED/);
+ }
 });

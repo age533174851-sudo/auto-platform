@@ -27,7 +27,9 @@ export interface AdaptiveDecision { kind:AdaptiveAction; reason:string; intent:A
 export interface AdaptivePaperState {
   id:string; mode:AdaptiveMode; version:number; createdAt:number; evaluatedAt:number; lastEntryAt:number;
   anchor:number; initialStop:number; riskBudget:number; capitalBudget:number;
-  plannedQuantity:number; entries:number; boughtNotional:number; partialTaken:boolean;
+  plannedQuantity:number;
+  /** Reserved attempts consume this limit even if later cancelled without a fill. */
+  entries:number; boughtNotional:number; partialTaken:boolean;
   highWater:number; stop:number|null; protectedQty:number; protectionId:string|null;
   protections:Array<{id:string;quantity:number;stop:number}>;
   halt:string|null; closed:boolean; sleeve:SleeveState; pending:AdaptiveIntent|null;
@@ -63,19 +65,46 @@ export function freshAdaptivePaperSlot(id:string, capital:number, at:number, ent
 }
 function validState(s:AdaptivePaperState):boolean {
   if(!s?.sleeve?.positions||!Array.isArray(s.reports)||!Array.isArray(s.log)||!Array.isArray(s.protections))return false;
-  return Number.isSafeInteger(s.version)&&s.version>=0&&[s.createdAt,s.evaluatedAt,s.anchor,s.initialStop,
+  const action=(v:unknown)=>['ENTER','ADD','TAKE_HALF','MOVE_STOP','CANCEL_STOP','EXIT','WAIT'].includes(v as string);
+  const ownId=(v:unknown)=>typeof v==='string'&&v.startsWith(s.id+':')&&/^[A-Za-z0-9:_-]{1,120}$/.test(v);
+  const base=typeof s.id==='string'&&/^[A-Za-z0-9_-]{1,60}$/.test(s.id)
+    &&typeof s.closed==='boolean'&&typeof s.partialTaken==='boolean'
+    &&(s.halt===null||s.halt==='ORDER_REJECTED'||s.halt==='PROTECTION_FAILED')
+    &&Number.isSafeInteger(s.version)&&s.version>=0&&[s.createdAt,s.evaluatedAt,s.anchor,s.initialStop,
     s.riskBudget,s.capitalBudget,s.plannedQuantity,s.entries,s.boughtNotional,s.highWater,
     s.sleeve?.allocated,s.sleeve?.realizedPnl,s.sleeve?.fees,s.sleeve?.reservedMargin,
     s.sleeve?.unrealizedPnl,s.sleeve?.peakEquity,s.sleeve?.maxDrawdownPct,qty(s),avg(s)].every(finite)
     &&['ADAPTIVE','FIXED_SPLIT','ALL_OUT'].includes(s.mode)&&s.sleeve.id===s.id&&s.capitalBudget>0&&s.initialStop>0&&s.anchor>s.initialStop
-    &&s.capitalBudget===s.sleeve.allocated&&s.sleeve.fees>=0
+    &&s.createdAt>=0&&s.evaluatedAt>=s.createdAt&&Number.isSafeInteger(s.plannedQuantity)&&s.plannedQuantity>=3
+    &&(s.lastEntryAt===-1||(finite(s.lastEntryAt)&&s.lastEntryAt>=s.createdAt&&s.lastEntryAt<=s.evaluatedAt))
+    &&s.capitalBudget===s.sleeve.allocated&&s.sleeve.fees>=0&&s.boughtNotional>=0&&s.boughtNotional<=s.capitalBudget+1e-7
     &&s.riskBudget>0&&s.riskBudget<=s.capitalBudget*ADAPTIVE_PAPER_V1.riskFraction+1e-8
     &&Number.isSafeInteger(qty(s))&&qty(s)>=0&&Number.isSafeInteger(s.entries)&&s.entries>=0&&s.entries<=ADAPTIVE_PAPER_V1.maxEntries
-    &&Number.isSafeInteger(s.protectedQty)&&s.protectedQty>=0
+    &&Number.isSafeInteger(s.protectedQty)&&s.protectedQty>=0&&(!s.closed||qty(s)===0)
+    &&s.sleeve.maxDrawdownPct>=0&&s.sleeve.peakEquity>=s.capitalBudget&&(qty(s)===0||avg(s)>0)
+    &&Object.keys(s.sleeve.positions).every(key=>key==='SYNTHETIC')
+    &&Math.abs(s.sleeve.reservedMargin-qty(s)*avg(s))<1e-7&&adaptivePaperCash(s)>=-1e-7
+    &&(qty(s)!==0||s.sleeve.unrealizedPnl===0)
     &&(s.stop===null||(finite(s.stop)&&s.stop>=s.initialStop))
-    &&s.protections.every(p=>!!p.id&&Number.isSafeInteger(p.quantity)&&p.quantity>0&&finite(p.stop)&&p.stop>=s.initialStop)
+    &&s.protections.every(p=>ownId(p.id)&&Number.isSafeInteger(p.quantity)&&p.quantity>0&&finite(p.stop)&&p.stop>=s.initialStop)
     &&new Set(s.protections.map(p=>p.id)).size===s.protections.length
-    &&(s.protectionId==null?s.protectedQty===0:s.protections.some(p=>p.id===s.protectionId&&p.quantity===s.protectedQty&&p.stop===s.stop));
+    &&(s.protectionId===null?s.protectedQty===0:s.protections.some(p=>p.id===s.protectionId&&p.quantity===s.protectedQty&&p.stop===s.stop))
+    &&s.reports.every(id=>typeof id==='string'&&/^[A-Za-z0-9:_-]{1,120}$/.test(id))&&new Set(s.reports).size===s.reports.length
+    &&(s.lastDecision==null||(action(s.lastDecision.kind)&&finite(s.lastDecision.at)&&s.lastDecision.at<=s.evaluatedAt
+      &&typeof s.lastDecision.reason==='string'));
+  if(!base)return false;
+  const p=s.pending;
+  if(p===null)return true;
+  if(!p||!ownId(p.id)||!action(p.kind)||(p.kind as string)==='WAIT'||!p.id.endsWith(':'+p.kind)||![p.price,p.at,p.notional,p.fee].every(finite)
+    ||p.price<=0||p.at<s.createdAt||p.at>s.evaluatedAt||p.notional<0||p.fee<0
+    ||!Number.isSafeInteger(p.quantity)||p.quantity<(p.kind==='CANCEL_STOP'?0:1)
+    ||!Number.isSafeInteger(p.filled)||p.filled<0||p.filled>p.quantity
+    ||(p.filled===0&&(p.notional!==0||p.fee!==0))||(p.filled>0&&p.notional<=0)
+    ||(s.closed&&p.kind!=='CANCEL_STOP'))return false;
+  if(p.kind==='CANCEL_STOP')return p.quantity===0&&s.protections.some(x=>x.id===p.targetProtectionId&&x.stop===p.price);
+  if(p.targetProtectionId!==undefined)return false;
+  if(p.kind==='MOVE_STOP')return p.filled===0&&p.quantity===qty(s)&&p.price>=s.initialStop;
+  return p.kind==='ENTER'?qty(s)===p.filled:p.kind==='ADD'?qty(s)>p.filled:p.quantity<=qty(s)+p.filled;
 }
 /** Stops cover the remaining position's paid fees/funding and prospective exit costs.
  * Realized profit is not used to lower this protection below the remaining cost basis. */
@@ -155,6 +184,8 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
   if(!canEnter||n.halt||n.partialTaken||n.entries>=ADAPTIVE_PAPER_V1.maxEntries||n.lastEntryAt===m.at
     ||(position>0&&(price<avg(n)||n.protectedQty!==position)))
     return waitMarked('추가 진입 대기 — 추세·지지·유동성·변동성·보호·분할 한도 확인');
+  // Never recycle realized profits or released stop risk into a larger budget.
+  // The original stop/capital cap remains conservative; no adds after profit-taking.
   const reserved=position*Math.max(0,avg(n)-netExitPrice(n.initialStop))+n.sleeve.fees;
   const base=Math.floor(n.plannedQuantity/ADAPTIVE_PAPER_V1.maxEntries);
   const amount=Math.floor(Math.min(base,(n.riskBudget-reserved)/riskCost(price,n.initialStop),
@@ -245,6 +276,7 @@ export async function reserveAdaptivePaperDecision(id:string,m:AdaptiveMarket,st
   const before=await store.load(id);
   if(before.id!==id)throw Error('SLOT_ID_MISMATCH');
   const next=decideAdaptivePaper(before,m);
+  // Unchanged reducer results intentionally preserve reference identity.
   if(next.state===before)return next;
   if(!await store.compareAndSwap(id,before.version,next.state))return {
     state:before,decision:{kind:'WAIT' as const,reason:'CAS_CONFLICT — 다른 실행이 먼저 기록했습니다',intent:null},

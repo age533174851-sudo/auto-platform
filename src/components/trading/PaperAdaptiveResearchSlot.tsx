@@ -14,7 +14,7 @@ export default function PaperAdaptiveResearchSlot() {
   return <section aria-label="합성 PAPER 정책 실행" style={{marginTop:16,paddingTop:12,borderTop:'1px solid #475569',overflowWrap:'anywhere'}}>
     <strong>{PAPER_ADAPTIVE_RESEARCH_SLOT.label}</strong>
     <p>{PAPER_ADAPTIVE_RESEARCH_SLOT.reason}</p>
-    <p>가상 예산 10,000 USD · 최대 3회 분할 · 총 계획 위험 1% · 현금 거래·정수 수량</p>
+    <p>가상 예산 10,000 USD · 최대 3회 진입 시도 · 총 계획 위험 1% · 현금 거래·정수 수량</p>
     <label>합성 시나리오{' '}<select value={scenario} onChange={e=>{setScenario(e.target.value as typeof scenario);setResults(null);}} style={{minHeight:44,maxWidth:'100%'}}>
       <option value="TREND_REVERSAL">추세 지속 후 반전</option><option value="WEAK_BOUNCE">손실 뒤 약반등</option>
     </select></label>{' '}
