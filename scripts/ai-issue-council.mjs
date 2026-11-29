@@ -73,6 +73,20 @@ async function getLatestComments(owner, repo, total, limit = 12) {
   return list.slice(-limit);
 }
 
+async function getAllOpenPrs(owner, repo, maxPages = 5) {
+  const all = [];
+  for (let page = 1; page <= maxPages; page += 1) {
+    const batch = await fetchJson(
+      `${GITHUB_API}/repos/${owner}/${repo}/pulls?state=open&per_page=100&page=${page}`,
+      { headers: ghHeaders() },
+    );
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    all.push(...batch);
+    if (batch.length < 100) break;
+  }
+  return all;
+}
+
 async function postComment(owner, repo, body) {
   return fetchJson(`${GITHUB_API}/repos/${owner}/${repo}/issues/${ISSUE_NUMBER}/comments`, {
     method: "POST",
@@ -223,9 +237,34 @@ const COUNCIL_SYSTEM_PROMPT = [
   "   - 다음에 수행할 작업",
 ].join("\n");
 
+// A partial council round is not a completed round. Never combine old runs.
+function councilComment(body, branch, sha) {
+  const [header, metadata, ...rest] = String(body || "").split("\n");
+  const round = /^\[(R[12]) \| AGENT: (GEMINI|OPENAI|ANTHROPIC)\]$/.exec(header);
+  if (!round || !metadata || !rest.join("\n").trim()) return null;
+  const fields = /^- 작업: `[^`]+` · 기준: `([^`]+)` · 모델: `[^`]+` · 실행ID: `([^`]+)`$/.exec(metadata);
+  if (!fields || fields[1] !== branch + "@" + sha) return null;
+  return { round: round[1], provider: round[2], runId: fields[2] };
+}
+
+function scheduledRoundComplete(recent, active, branch, sha) {
+  if (!active.length || sha === "unknown") return false;
+  const last = recent.at(-1);
+  // Only GitHub Actions' own structured comments count, not a human quotation.
+  if (last?.user?.login !== "github-actions[bot]") return false;
+  const end = councilComment(last.body, branch, sha);
+  if (!end || end.round !== "R2") return false;
+  const completed = new Set();
+  for (const c of recent) {
+    if (c.user?.login !== last.user.login) continue;
+    const info = councilComment(c.body, branch, sha);
+    if (info?.runId === end.runId) completed.add(info.provider + ":" + info.round);
+  }
+  return active.every(p => completed.has(p.id + ":R1") && completed.has(p.id + ":R2"));
+}
+
 async function main() {
   const [owner, repo] = REPO.split("/");
-  const startedAt = new Date(Date.now() - 60_000).toISOString();
 
   const branch = await fetchJson(`${GITHUB_API}/repos/${owner}/${repo}/branches/${BASE_BRANCH}`, { headers: ghHeaders() });
   const shortSha = (branch?.commit?.sha || "unknown").slice(0, 7);
@@ -235,29 +274,24 @@ async function main() {
   const issue = await fetchJson(`${GITHUB_API}/repos/${owner}/${repo}/issues/${ISSUE_NUMBER}`, { headers: ghHeaders() });
   const recent = await getLatestComments(owner, repo, issue?.comments || 0, 12);
 
-  const last = recent[recent.length - 1];
-  if (
-    EVENT_NAME === "schedule" &&
-    last &&
-    (last.body || "").includes("[R2 | AGENT:") &&
-    (last.body || "").includes(`${BASE_BRANCH}@${shortSha}`)
-  ) {
-    console.log("[skip] 새 댓글이나 새 커밋이 없어 이번 매시 30분 실행을 건너뜁니다.");
+  const active = PROVIDERS.filter((p) => p.key.trim());
+  if (active.length === 0) throw new Error("등록된 AI API 키가 없습니다.");
+  if (EVENT_NAME === "schedule" && scheduledRoundComplete(recent, active, BASE_BRANCH, shortSha)) {
+    console.log("[skip] 같은 실행에서 활성 제공자 모두 R1/R2 완료 — 새 댓글·커밋 없음");
     return;
   }
 
-  const prs = await fetchJson(`${GITHUB_API}/repos/${owner}/${repo}/pulls?state=open&per_page=50`, { headers: ghHeaders() });
+  const prs = await getAllOpenPrs(owner, repo, 5);
+  const prScopeNote = prs.length >= 500 ? "조회 상한 500건 도달" : "조회된 열린 PR";
   const context = [
     `저장소: ${REPO} · 기준 커밋: ${BASE_BRANCH}@${shortSha} · 작업 번호: ${taskId}`,
     `\n### 이슈 #${ISSUE_NUMBER} 본문\n${redact(issue?.body || "").slice(0, 3500)}`,
     `\n### 최근 댓글\n${recent.map((c) => `[@${c.user?.login}] ${redact(c.body || "").slice(0, 600)}`).join("\n---\n") || "(없음)"}`,
-    `\n### 열린 PR (${prs.length}건)\n${prs.map((p) => `- #${p.number} (${p.head?.ref}): ${p.title}`).join("\n") || "- 없음"}`,
+    `\n### 열린 PR (${prs.length}건 · ${prScopeNote})\n${prs.map((p) => `- #${p.number} (${p.head?.ref}): ${p.title}`).join("\n") || "- 없음"}`,
   ].join("\n");
 
-  const active = PROVIDERS.filter((p) => p.key.trim());
   const keyless = PROVIDERS.filter((p) => !p.key.trim()).map((p) => p.id);
   const skipped = PROVIDERS.filter((p) => !p.key.trim()).map((p) => `- ${p.id}: API 키 미등록`);
-  if (active.length === 0) throw new Error("등록된 AI API 키가 없습니다.");
 
   let posted = 0;
   const r1Errors = [];
@@ -283,14 +317,9 @@ async function main() {
     }
   }
 
-  const fresh = await fetchJson(
-    `${GITHUB_API}/repos/${owner}/${repo}/issues/${ISSUE_NUMBER}/comments?per_page=100&since=${encodeURIComponent(startedAt)}`,
-    { headers: ghHeaders() },
-  );
-  const fetchedR1 = fresh
-    .map((c) => redact(c.body || ""))
-    .filter((b) => b.includes("[R1 | AGENT:") && (b.includes(runId) || b.includes(`\`${taskId}\``)));
-  const r1List = fetchedR1.length > 0 ? fetchedR1 : r1PostedBodies;
+  // Only opinions successfully posted during this exact execution are peers.
+  // Do not reuse old comments with the same taskId or accidentally omit a local post.
+  const r1List = r1PostedBodies;
 
   if (r1List.length === 0) {
     console.log("[info] R1 댓글이 없어 R2를 건너뜁니다.");
