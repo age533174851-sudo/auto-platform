@@ -14,6 +14,23 @@
 //
 // 그래서 "지금 안 터진다"가 아니라 **"기본 계좌로 좁혀 읽는가"**를 본다.
 //
+// SQL 을 어떻게 읽는가
+// ────────────────────
+// **주석은 계약이 아니고, 조각은 문장을 넘나들지 못한다.**
+//
+// 예전에는 마이그레이션 원문 글자를 그대로 `[\s\S]*?` 정규식에 넣었다.
+// `ed00c1a4`에서 실제로 쟀다 (`scripts/test-paper-account-sql-scope.mjs`):
+//
+//   · 거짓 초록 — `CREATE UNIQUE INDEX … WHERE is_default` 문장을 **지우고**
+//     같은 글을 `--` 주석으로 적어 두면 통과했다. 기본 계좌가 둘이 되는
+//     것을 막는 DB 인덱스가 **없는데** 초록이다.
+//   · 거짓 초록 — 그 정규식의 네 조각을 **서로 무관한 네 문장**에서 하나씩
+//     집어 와도 맞았다. 어느 문장도 그 인덱스를 만들지 않는데 초록이다.
+//
+// 그래서 `scripts/lib/sql-scope.mjs`의 `someStatement()`로 **한 문장 안에서**
+// 맞는지 본다. 그 모듈이 주석을 벗기고 문장으로 쪼갠다(문자열·인용 식별자·
+// 달러 인용 안의 세미콜론은 경계가 아니다 — plpgsql 본문이 쪼개지면 안 된다).
+//
 // 시험이 못 보는 것
 // ─────────────────
 // 시험은 임시 디렉터리에서 `src`만 갖고 돌아서 SQL 파일을 읽을 수 없다.
@@ -21,11 +38,23 @@
 // 않는다.** SQL 계약(복합 외래키·부분 유니크·정산이 포지션을 따라감)은
 // 여기서 본다.
 import { readFileSync, existsSync } from 'node:fs';
+import { someStatement, stripSqlComments, selfTest as sqlScopeSelfTest } from './lib/sql-scope.mjs';
 
 const fails = [];
 const notes = [];
 const fail = (m) => fails.push(m);
-const read = (p) => (existsSync(p) ? readFileSync(p, 'utf8') : '');
+/**
+ * 파일을 읽는다. **`.sql`은 주석을 벗겨서 돌려준다.**
+ *
+ * 조각이 여럿인 판정은 `someStatement()`가 문장까지 좁혀 보지만, 조각이
+ * 하나인 판정(`ADD COLUMN IF NOT EXISTS id UUID` 같은 것)은 그냥 글자를
+ * 본다. 그쪽도 주석으로 만족시킬 수 있으므로 **읽는 자리에서** 벗긴다.
+ */
+const read = (p) => {
+  if (!existsSync(p)) return '';
+  const raw = readFileSync(p, 'utf8');
+  return p.endsWith('.sql') ? stripSqlComments(raw) : raw;
+};
 
 const MIG_ID = 'supabase/migrations/081_paper_account_identity.sql';
 const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
@@ -42,7 +71,7 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
     // **사용자당 기본 계좌는 최대 하나.** 코드가 실수해도 두 개가 될 수
     // 없어야 한다 — 부분 유니크 인덱스가 그것만 DB에서 막는다.
     // **0개는 이 인덱스가 막지 못한다.** 그쪽은 아래 규칙 2.5/2.6/2.7이 본다.
-    if (!/CREATE UNIQUE INDEX[\s\S]*?paper_accounts[\s\S]*?\(user_id\)[\s\S]*?WHERE is_default/i.test(s)) {
+    if (!someStatement(s, /CREATE UNIQUE INDEX[\s\S]*?paper_accounts[\s\S]*?\(user_id\)[\s\S]*?WHERE is_default/i)) {
       fail('기본 계좌가 둘이 되는 것을 DB가 막지 않습니다 (부분 유니크 인덱스 없음)');
     } else notes.push('기본 계좌 2개 이상 — 부분 유니크 인덱스가 막는다 (0개는 못 막는다)');
 
@@ -57,7 +86,7 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
     //
     // `paper_account_id` 하나만 두면 계좌 id만 알면 남의 계좌에 포지션을
     // 붙일 수 있다. 서비스 계층 검사 하나에 기대지 않는다.
-    if (!/FOREIGN KEY \(paper_account_id, user_id\)[\s\S]*?REFERENCES[\s\S]*?paper_accounts \(id, user_id\)/i.test(s)) {
+    if (!someStatement(s, /FOREIGN KEY \(paper_account_id, user_id\)[\s\S]*?REFERENCES[\s\S]*?paper_accounts \(id, user_id\)/i)) {
       fail('포지션의 복합 외래키가 없습니다 — 다른 사용자 계좌에 붙일 수 있습니다');
     } else notes.push('cross-user binding은 복합 외래키가 DB에서 막는다');
 
@@ -65,7 +94,7 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
     if (!/UPDATE public\.paper_accounts SET is_default = TRUE/i.test(s)) {
       fail('기존 계좌를 기본 계좌로 표시하는 backfill이 없습니다');
     }
-    if (!/UPDATE public\.paper_positions[\s\S]*?SET paper_account_id/i.test(s)) {
+    if (!someStatement(s, /UPDATE public\.paper_positions[\s\S]*?SET paper_account_id/i)) {
       fail('기존 포지션의 계좌 backfill이 없습니다');
     } else notes.push('기존 계좌·포지션 backfill 있음');
   }
@@ -86,12 +115,12 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
     else notes.push(`계좌 인자는 전부 기본값 NULL (${defaults}곳) — 기존 호출 호환`);
 
     // 지정 안 하면 기본 계좌로
-    if (!/is_default[\s\S]*?ELSE[\s\S]*?p_paper_account_id/i.test(s)) {
+    if (!someStatement(s, /is_default[\s\S]*?ELSE[\s\S]*?p_paper_account_id/i)) {
       fail('계좌를 지정하지 않았을 때 기본 계좌로 가는 분기가 없습니다');
     }
 
     // **소유자까지 함께 본다.** 남의 계좌 id를 넣어도 못 찾아야 한다.
-    if (!/WHERE a\.user_id = p_user_id[\s\S]*?p_paper_account_id/i.test(s)) {
+    if (!someStatement(s, /WHERE a\.user_id = p_user_id[\s\S]*?p_paper_account_id/i)) {
       fail('RPC가 계좌를 고를 때 소유자를 함께 보지 않습니다');
     } else notes.push('RPC가 소유자까지 함께 보고 계좌를 고른다');
 
@@ -244,6 +273,18 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
   if (!/p_paper_account_id: args\.paperAccountId \?\? null/.test(s)) {
     fail('받은 계좌를 RPC로 넘기지 않습니다 — 만들어 놓고 배선을 안 한 상태입니다');
   } else notes.push('openPaperPosition → RPC 계좌 전달 배선됨');
+}
+
+// ── 판정 자체가 도는가 ──
+//
+// 문장 쪼개기·주석 벗기기가 조용히 망가지면 위의 모든 SQL 판정이 무의미해진다.
+// 그래서 그 판단의 자기 점검을 **여기서 함께 돌린다** — 별도 시험 파일만
+// 두면 이 검사기가 돌 때는 확인되지 않는다.
+{
+  const st = sqlScopeSelfTest();
+  if (st.pass !== st.total) {
+    for (const b of st.bad) fail(`SQL 범위 판단 자기 점검 실패: ${b}`);
+  } else notes.push(`SQL 범위 판단 자기 점검 ${st.pass}/${st.total} (주석·문장 경계)`);
 }
 
 console.log('모의 계좌 정체 확인');
