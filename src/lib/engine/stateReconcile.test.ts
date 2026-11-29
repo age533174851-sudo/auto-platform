@@ -238,4 +238,31 @@ export function runStateReconcileTests() {
     const v=reconcileState({appPositions:a as unknown as PositionView[],exchangePositions:e as unknown as PositionView[]});
     eq(v.ok,true);eq(a[0].qty,.2);eq(a[1].qty,.3);eq(e[0].qty,.5);
   });
+  test('Claude #1: 단일 행 음수 수량도 노출 모름이며 일치가 아니다', () => {
+    const v=reconcileState({appPositions:[pos({qty:-.5})],exchangePositions:[pos({qty:-.5})]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_QTY_UNKNOWN'));
+  });
+  test('Claude #2: 0% 허용오차에서 합산 부동소수점 오차만 흡수한다', () => {
+    const input={appPositions:[pos({qty:.1}),pos({qty:.2})],exchangePositions:[pos({qty:.3})],qtyTolerancePct:0};
+    eq(reconcileState(input).ok,true);
+    input.exchangePositions=[pos({qty:.300000001})];
+    assert(reconcileState(input).mismatches.some(x=>x.code==='POSITION_QTY_DIFFERS'));
+  });
+  test('복수 앱 슬롯 합산이 다르면 한 슬롯을 정해 거래소 수량으로 덮지 않는다', () => {
+    const v=reconcileState({appPositions:[pos({qty:.2}),pos({qty:.3})],exchangePositions:[pos({qty:.4})]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_SNAPSHOT_AMBIGUOUS'));
+  });
+  test('Claude #3: LONG 하나와 양방향 거래소는 추가 SHORT를 놓치지 않는다', () => {
+    const v=reconcileState({appPositions:[pos()],exchangePositions:[pos(),pos({side:'SHORT'})]});
+    assert(v.mismatches.some(x=>x.code==='POSITION_MISSING_IN_APP'));eq(v.blockNewOrders,true);
+    const single=reconcileState({appPositions:[pos()],exchangePositions:[pos({side:'SHORT'})]});
+    assert(single.mismatches.some(x=>x.code==='POSITION_SIDE_DIFFERS'));
+  });
+  test('Claude #4: 중복 거래소 보호 관측의 일부 false와 전체 미확정을 구분한다', () => {
+    for(const stops of [[false,true],[undefined,undefined]]){
+      const v=reconcileState({appPositions:[pos()],exchangePositions:stops.map(hasProtectiveStop=>pos({hasProtectiveStop}))});
+      eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_SNAPSHOT_AMBIGUOUS'));
+      eq(v.mismatches.some(x=>x.code==='PROTECTIVE_ORDER_MISSING'),stops.includes(false));
+    }
+  });
 }

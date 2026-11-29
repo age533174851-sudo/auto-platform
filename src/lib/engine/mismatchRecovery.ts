@@ -26,7 +26,7 @@
 //
 // 그래서 둘로 나눈다: **더하는 복구는 자동, 지우는 복구는 확인.**
 
-import type { Mismatch, MismatchCode } from './stateReconcile';
+import { positionSymbolKey, type Mismatch, type MismatchCode } from './stateReconcile';
 
 export type RecoveryAction =
   /** 미확정 주문을 거래소와 대조해 확정한다 */
@@ -228,15 +228,16 @@ export interface RecoveryPlan {
  */
 export function recoveryPlan(mismatches: Mismatch[] | null | undefined): RecoveryPlan {
   const list=Array.isArray(mismatches)?mismatches:[];
-  const symbolKey=(value:string)=>value.toUpperCase().replace(/[^A-Z0-9]/g,'');
-  const ambiguousSymbols=new Set(list.filter(m=>m.code==='POSITION_SNAPSHOT_AMBIGUOUS')
-    .map(m=>symbolKey(m.symbol??'')));
+  const ambiguous=list.filter(m=>m.code==='POSITION_SNAPSHOT_AMBIGUOUS');
+  const unscoped=ambiguous.some(m=>!positionSymbolKey(m.symbol??''));
+  const ambiguousSymbols=new Set(ambiguous.map(m=>positionSymbolKey(m.symbol??'')).filter(Boolean));
   const steps = list
     .map(recoveryStepOf)
     .filter(Boolean) as RecoveryStep[];
   // Other diagnostics on an ambiguous symbol are not independent permission
   // to adopt quantities, sync settings or replace protection. Other symbols run.
-  for(const st of steps)if(ambiguousSymbols.has(symbolKey(st.symbol)))st.safeToAutomate=false;
+  // Without a symbol there is no known safe scope for an automatic mutation.
+  for(const st of steps)if(unscoped||ambiguousSymbols.has(positionSymbolKey(st.symbol)))st.safeToAutomate=false;
 
   const rank = (st: RecoveryStep) =>
     (st.action === 'ATTACH_STOP' ? 0

@@ -86,7 +86,9 @@ export interface ReconcileInput {
   balanceTolerancePct?: number;
 }
 
-const key = (p: { symbol: string }) => p.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+export const positionSymbolKey = (symbol: string) => symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+const key = (p: { symbol: string }) => positionSymbolKey(p.symbol);
+const validQty = (value: number) => Number.isFinite(value) && value >= 0;
 
 /** Connection-level exposure, not authority to take over an individual bot.
  * Several app slots can share a side; a venue must report that side once. */
@@ -95,16 +97,17 @@ function positionMap(rows: PositionView[], source: 'APP' | 'EXCHANGE', m: Mismat
   for(const p of rows){const k=key(p)+':'+p.side;groups.set(k,[...(groups.get(k)??[]),p]);}
   const out=new Map<string,PositionView>();
   for(const [k,group] of groups){
-    if(group.length===1){out.set(k,group[0]);continue;}
+    if(group.length===1){out.set(k,validQty(group[0].qty)?group[0]:{...group[0],qty:NaN});continue;}
     const leverage=new Set(group.map(p=>p.leverage??null));
     const margin=new Set(group.map(p=>String(p.marginType??'').toLowerCase()));
-    const ambiguous=source==='EXCHANGE'||leverage.size>1||margin.size>1;
+    const total=group.reduce((sum,p)=>sum+(validQty(p.qty)?p.qty:NaN),0);
+    const ambiguous=source==='EXCHANGE'||leverage.size>1||margin.size>1||!validQty(total);
     if(ambiguous)m.push({code:'POSITION_SNAPSHOT_AMBIGUOUS',severity:'critical',symbol:key(group[0]),
       detail:source==='EXCHANGE'
         ? `${key(group[0])} ${group[0].side} 거래소 행이 ${group.length}개입니다 — 중복 관측을 대조한 뒤 신규 주문을 재개합니다`
-        : `${key(group[0])} ${group[0].side} 앱 슬롯의 배율·마진 관측이 서로 다릅니다 — 한 값으로 추정하지 않습니다`});
+        : `${key(group[0])} ${group[0].side} 앱 슬롯의 수량 또는 배율·마진 관측을 합칠 수 없습니다 — 한 값으로 추정하지 않습니다`});
     out.set(k,{...group[0],symbol:key(group[0]),
-      qty:source==='EXCHANGE'?NaN:group.reduce((sum,p)=>sum+(Number.isFinite(p.qty)&&p.qty>=0?p.qty:NaN),0),
+      qty:source==='EXCHANGE'?NaN:total,
       leverage:leverage.size===1?group[0].leverage:null,
       marginType:margin.size===1?group[0].marginType:null,
       hasProtectiveStop:group.some(p=>p.hasProtectiveStop===false)?false:
@@ -124,6 +127,7 @@ export function reconcileState(input: ReconcileInput): ReconcileVerdict {
 
   // ── 포지션 대조 ──
   for (const [k, app] of appMap) {
+    const appRows=input.appPositions.filter(p=>key(p)===key(app)&&p.side===app.side).length;
     let ex = exMap.get(k), exKey=k;
     // Preserve the existing one-side direction/unknown-quantity diagnosis.
     // With hedge sides present, only an exact side can satisfy that exposure.
@@ -177,12 +181,17 @@ export function reconcileState(input: ReconcileInput): ReconcileVerdict {
     }
 
     const base = Math.max(Math.abs(app.qty), Math.abs(ex.qty), 1e-12);
-    if (qtyKnown && Math.abs(app.qty - ex.qty) / base > qtyTol) {
+    // Only the machine error introduced by addition is excluded. The user's
+    // tolerance and single-position comparison remain unchanged.
+    const roundoff=appRows>1?Number.EPSILON*Math.max(Math.abs(app.qty),Math.abs(ex.qty))*(appRows-1):0;
+    if (qtyKnown && Math.abs(app.qty - ex.qty) > Math.max(base*qtyTol,roundoff)) {
       m.push({
         code: 'POSITION_QTY_DIFFERS', severity: 'warn', symbol: app.symbol,
         detail: `${app.symbol} 수량 불일치 — 앱 ${app.qty} / 거래소 ${ex.qty}`,
         app: app.qty, exchange: ex.qty,
       });
+      if(appRows>1)m.push({code:'POSITION_SNAPSHOT_AMBIGUOUS',severity:'critical',symbol:app.symbol,
+        detail:`${app.symbol} ${app.side} 여러 앱 슬롯의 합산 수량이 다릅니다 — 어느 슬롯의 잔여량인지 장부로 확인하기 전 일괄 덮어쓰지 않습니다`});
     }
 
     if (app.leverage != null && ex.leverage != null && app.leverage !== ex.leverage) {

@@ -33,6 +33,11 @@ export function runMismatchRecoveryTests() {
       mm('PROTECTIVE_ORDER_MISSING'),mm('PROTECTIVE_ORDER_MISSING','critical',{symbol:'ETHUSDT'})]);
     eq(p.autoSteps.length,1);eq(p.autoSteps[0].symbol,'ETHUSDT');
   });
+  test('Claude #6: 모호한 항목의 종목이 없으면 특정 종목을 추정해 자동 복구하지 않는다', () => {
+    const p=recoveryPlan([mm('POSITION_SNAPSHOT_AMBIGUOUS','critical',{symbol:undefined}),
+      mm('PROTECTIVE_ORDER_MISSING','critical',{symbol:'ETHUSDT'}),mm('BALANCE_DIFFERS','info',{symbol:undefined})]);
+    eq(p.autoSteps.length,0);eq(p.blocksNewOrders,true);
+  });
 
   test('앱에만 있는 포지션은 자동으로 안 지운다', () => {
     // 정말 닫힌 것일 수도 있지만, 조회가 그 심볼을 못 봤을 수도 있다.
