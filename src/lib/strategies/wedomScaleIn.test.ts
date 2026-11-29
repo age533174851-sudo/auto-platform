@@ -25,7 +25,7 @@ const pullbackBars = (peak: number, now: number): Bar[] => {
 };
 
 export function runWedomScaleInTests() {
-  console.log('[웨돔 분할진입 — 분할이 물타기가 되지 않는다]');
+  console.log('[웨돔 눌림 사다리 — 더 싸졌으니 더 산다가 되지 않는다]');
 
   const ATR = 10;
 
@@ -35,7 +35,7 @@ export function runWedomScaleInTests() {
     eq(d.side, 'LONG');
     eq(d.step, 1);
     assert(d.pullbackAtr != null && d.pullbackAtr >= 0.8, `되돌림이 1단계에 못 닿았다: ${d.pullbackAtr}`);
-    assert(d.reason.includes('분할 1/3단계'), d.reason);
+    assert(d.reason.includes('1/3번째 눌림 구간'), d.reason);
   });
 
   test('1단계에 못 닿으면 기다린다 — 신호를 만들지 않는다', () => {
@@ -125,7 +125,7 @@ export function runWedomScaleInTests() {
       cfg: { ...WEDOM_SCALE_IN_DEFAULTS, stepsAtr: [] },
     });
     eq(d.side, null);
-    assert(d.reason.includes('분할 단계가 설정돼 있지 않습니다'), d.reason);
+    assert(d.reason.includes('눌림 구간이 설정돼 있지 않습니다'), d.reason);
   });
 
   console.log('[웨돔 약반등 탈출 — 모르는 것으로 닫지 않는다]');
@@ -199,15 +199,15 @@ export function runWedomScaleInTests() {
       '한계가 마지막 단계보다 얕다 — 마지막 단계에 영원히 못 닿는다');
   });
 
-  console.log('[웨돔 분할진입 배선 — 모의 V2 슬롯에서 실제로 켤 수 있다]');
+  console.log('[웨돔 눌림목 배선 — 모의 V2 슬롯에서 실제로 켤 수 있다]');
 
   test('★ 슬롯 목록에 등록돼 있고 라벨이 있다', () => {
-    assert((ENTRY_SIGNAL_IDS as readonly string[]).includes('wedom-scale-in'),
+    assert((ENTRY_SIGNAL_IDS as readonly string[]).includes('wedom-pullback'),
       '모의 자동매매 슬롯 목록에 없다 — 화면에서 켤 수 없다');
-    const label = ENTRY_SIGNAL_LABEL['wedom-scale-in'];
+    const label = ENTRY_SIGNAL_LABEL['wedom-pullback'];
     assert(typeof label === 'string' && label.length > 1, '라벨이 없다');
     assert(!label.includes('-'), `라벨이 코드 그대로다: ${label}`);
-    eq(parseEntrySignal('wedom-scale-in'), 'wedom-scale-in', '바깥에서 온 이름을 못 읽는다');
+    eq(parseEntrySignal('wedom-pullback'), 'wedom-pullback', '바깥에서 온 이름을 못 읽는다');
   });
 
   test('★ 기본 전략은 바뀌지 않았다 — 기존 기록의 비교 기준이다', () => {
@@ -216,13 +216,13 @@ export function runWedomScaleInTests() {
 
   test('★ entrySignal() 로 불러도 같은 판정이 나온다 (두 벌이 아니다)', () => {
     const view = { atr: 10 } as never;
-    const enter = entrySignal('wedom-scale-in', {
+    const enter = entrySignal('wedom-pullback', {
       trend: 'uptrend', view, markPrice: 990, bars: pullbackBars(1000, 990),
     });
     eq(enter.side, 'LONG', enter.reason);
-    assert(enter.reason.includes('분할'), enter.reason);
+    assert(enter.reason.includes('눌림 구간'), enter.reason);
 
-    const wait = entrySignal('wedom-scale-in', {
+    const wait = entrySignal('wedom-pullback', {
       trend: 'uptrend', view, markPrice: 996, bars: pullbackBars(1000, 996),
     });
     eq(wait.side, null);
@@ -230,8 +230,20 @@ export function runWedomScaleInTests() {
 
   test('★ 슬롯에서도 모르는 값으로 진입하지 않는다', () => {
     const view = { atr: 10 } as never;
-    eq(entrySignal('wedom-scale-in', { trend: null, view, markPrice: 990, bars: pullbackBars(1000, 990) }).side, null);
-    eq(entrySignal('wedom-scale-in', { trend: 'uptrend', view: null, markPrice: 990, bars: pullbackBars(1000, 990) }).side, null);
-    eq(entrySignal('wedom-scale-in', { trend: 'uptrend', view, markPrice: 990, bars: null }).side, null);
+    eq(entrySignal('wedom-pullback', { trend: null, view, markPrice: 990, bars: pullbackBars(1000, 990) }).side, null);
+    eq(entrySignal('wedom-pullback', { trend: 'uptrend', view: null, markPrice: 990, bars: pullbackBars(1000, 990) }).side, null);
+    eq(entrySignal('wedom-pullback', { trend: 'uptrend', view, markPrice: 990, bars: null }).side, null);
+  });
+
+  test('★ 라벨이 분할 진입을 약속하지 않는다 — 실행되지 않는 것은 적지 않는다', () => {
+    // 실측: `SignalVerdict`는 `{side, reason}` 둘뿐이라 단계 수량을 전달할
+    // 칸이 없고, `DEFAULT_RUNNER.maxOpenPositions`는 1이다. ATR 10 · 전고
+    // 1000 · 현재 990 · 잔고 10000 · 위험 1%로 실제 돌리면 1단계 주문이
+    // qty 5.050505 · SL 970.2로 위험 예산 100을 전부 쓰고, `openCount` 1로
+    // 다시 부르면 `NONE · 이미 1개 열려 있습니다 (최대 1)`가 온다.
+    // 그래서 2·3단계는 들어갈 수 없다 — 라벨이 '분할'을 적으면 거짓이다.
+    const label = ENTRY_SIGNAL_LABEL['wedom-pullback'];
+    assert(!label.includes('분할'), `라벨이 분할을 약속한다: ${label}`);
+    assert(label.includes('눌림'), label);
   });
 }

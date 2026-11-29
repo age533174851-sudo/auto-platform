@@ -33,12 +33,12 @@ export type EntrySignalId =
   // 위 일곱은 전부 "지금 움직이는 것을 쫓는" 쪽이다. 아래는 **눌림을
   // 기다려 단계로 들어가는** 쪽이고, 봉 간격을 길게 두면 스윙이 된다.
   // 규칙은 `strategies/wedomScaleIn.ts`에 있다 (#724 작업 17번의 '분할').
-  | 'wedom-scale-in';
+  | 'wedom-pullback';
 
 export const ENTRY_SIGNAL_IDS: readonly EntrySignalId[] =
   ['trend-follow', 'mean-revert', 'breakout',
     'volume-breakout', 'liquidity-sweep', 'fvg-fill', 'order-block',
-    'wedom-scale-in'] as const;
+    'wedom-pullback'] as const;
 
 /**
  * 기본값은 지금 돌고 있는 그 전략이다.
@@ -56,7 +56,10 @@ export const ENTRY_SIGNAL_LABEL: Record<EntrySignalId, string> = {
   'liquidity-sweep': '유동성 사냥(전저점 회수)',
   'fvg-fill': '공정가치 갭 되메움',
   'order-block': '오더블록 되돌림',
-  'wedom-scale-in': '웨돔 눌림 분할진입 (단타 아님)',
+  // **'분할'이라고 적지 않는다.** 공용 수량 계산이 단계 몫을 받지 못하고
+  // `maxOpenPositions`가 1이라 실제로는 1단계 한 번만 들어간다 —
+  // 실측과 근거는 `strategies/wedomScaleIn.ts` 머리말에 있다.
+  'wedom-pullback': '웨돔 눌림목 진입 (단타 아님)',
 };
 
 /** 박스 양끝으로 볼 구간. 0.2 = 아래 20% / 위 20% */
@@ -368,7 +371,13 @@ function orderBlock(i: SignalInput): SignalVerdict {
  * 하고 그것은 일곱 신호가 함께 쓰는 계약 변경이다. 지어내지 않고 1단계로
  * 둔다 — 그래도 "눌림을 기다려 들어간다"는 성격은 그대로다.
  */
-function wedomScaleInSignal(i: SignalInput): SignalVerdict {
+/**
+ * 눌림목 **한 번** 진입. 사다리 계산은 `wedomScaleIn`이 하지만, 공용
+ * 진입 경로가 단계 수량을 받지 못하고 포지션 수 상한이 1이라 2·3단계는
+ * 들어가지 못한다(실측은 그 파일 머리말). 그래서 `filledSteps`는 늘
+ * 0이고, 이 래퍼는 **1단계 신호만** 낸다.
+ */
+function wedomPullbackSignal(i: SignalInput): SignalVerdict {
   const gone = missing(i, ['atr']);
   if (gone) return { side: null, reason: gone };
   const d = wedomScaleIn({
@@ -377,6 +386,9 @@ function wedomScaleInSignal(i: SignalInput): SignalVerdict {
     // `null`(모름)과 `false`(상승 아님)를 구분해 넘긴다 — 모듈이 모름을
     // 통과로 읽지 않는다.
     trendUp: i.trend == null ? null : i.trend === 'uptrend',
+    // 엔진이 단계를 세어 돌려줄 자리가 없다. **0을 '아직 안 채웠다'는
+    // 사실로 적는 것이 아니라, 셀 수 없다는 뜻이다** — 그래서 이 전략은
+    // 1단계만 낸다고 위에 적었다.
     filledSteps: 0,
   });
   return { side: d.side, reason: d.reason };
@@ -390,7 +402,7 @@ const SIGNALS: Record<EntrySignalId, (i: SignalInput) => SignalVerdict> = {
   'liquidity-sweep': liquiditySweep,
   'fvg-fill': fvgFill,
   'order-block': orderBlock,
-  'wedom-scale-in': wedomScaleInSignal,
+  'wedom-pullback': wedomPullbackSignal,
 };
 
 /**

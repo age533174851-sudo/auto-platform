@@ -2,6 +2,27 @@
 //
 // **웨돔 매매 규칙 중 아직 없던 둘 — 분할 진입 · 약반등 탈출.**
 //
+// ★ 지금 이 저장소의 엔진은 **단계별 진입을 실행하지 못한다** (실측)
+// ────────────────────────────────────────────────────────────────
+// 이 파일은 눌림 구간 사다리를 **계산한다.** 그 계산이 실제 분할 체결이
+// 되려면 공용 진입 경로가 두 가지를 해 줘야 하는데, 둘 다 아직 없다:
+//
+//   1. `SignalVerdict`는 `{ side, reason }` 둘뿐이다 — **수량 몫을 전달할
+//      칸이 없다.** `planEntry`의 `qty = riskUsd / stopDist`는 단계를 모른다.
+//      ATR 10 · 전고 1000 · 현재 990 · 잔고 10000 · 위험 1%로 실제 돌리면
+//      1단계 주문이 qty 5.050505 · SL 970.2로 **위험 예산 100을 전부** 쓴다.
+//   2. `DEFAULT_RUNNER.maxOpenPositions`는 1이다. `openCount` 1로 다시
+//      부르면 `NONE · 이미 1개 열려 있습니다 (최대 1)`가 돌아온다 —
+//      **2·3단계는 들어갈 수 없다.**
+//
+// 그래서 이 전략을 켜면 **1단계 한 번만** 들어간다. 그건 분할 진입이
+// 아니라 **눌림목 진입**이다. 등록 이름과 라벨이 그렇게 적혀 있고
+// (`wedom-pullback` · '웨돔 눌림목 진입'), 시험이 그 이름을 고정한다 —
+// 수량 배분과 단계 복구가 생길 때까지 '분할'이라고 적지 않는다.
+//
+// 바꿔야 하는 것은 공용 수량 계산과 포지션 수 상한이고, 그건 **모든
+// 전략의 매매 정책**이라 승인이 필요하다.
+//
 // 어디서 온 요구인가
 // ──────────────────
 // 이슈 #724 작업 17번이 웨돔 규칙을 셋으로 적었다:
@@ -100,7 +121,7 @@ export function wedomScaleIn(i: {
 }): ScaleInDecision {
   const cfg = i.cfg ?? WEDOM_SCALE_IN_DEFAULTS;
   const steps = Array.isArray(cfg.stepsAtr) ? cfg.stepsAtr.filter((s) => fin(s) != null && s > 0) : [];
-  if (steps.length === 0) return no('분할 단계가 설정돼 있지 않습니다');
+  if (steps.length === 0) return no('눌림 구간이 설정돼 있지 않습니다');
 
   const atr = fin(i.atr);
   if (atr == null || atr <= 0) return no('ATR을 받지 못했습니다 — 되돌림 깊이를 잴 수 없습니다');
@@ -153,7 +174,7 @@ export function wedomScaleIn(i: {
 
   const filled = Math.max(0, Math.floor(fin(i.filledSteps) ?? 0));
   if (filled >= sorted.length) {
-    return no(`분할 ${filled}/${sorted.length}단계를 모두 채웠습니다 — 더 늘리지 않습니다`, pullbackAtr);
+    return no(`눌림 구간 ${filled}/${sorted.length}을 모두 채웠습니다 — 더 늘리지 않습니다`, pullbackAtr);
   }
   if (reached <= filled) {
     return no(
@@ -168,7 +189,7 @@ export function wedomScaleIn(i: {
     step,
     side: 'LONG',
     pullbackAtr,
-    reason: `상승 추세 눌림 ${pullbackAtr.toFixed(2)} ATR — 분할 ${step}/${sorted.length}단계`
+    reason: `상승 추세 눌림 ${pullbackAtr.toFixed(2)} ATR — ${step}/${sorted.length}번째 눌림 구간`
       + ` (단계 깊이 ${sorted[step - 1]} ATR)`,
   };
 }
