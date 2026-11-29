@@ -150,6 +150,27 @@ jobs:
           node-version: '22'
           cache: npm
 
+      # Reuse the runner's existing PR_NUMBER input. A linked single-PR event
+      # must not backfill every open PR; ambiguous/scheduled events keep all.
+      - name: 알려진 PR 범위 전달
+        id: scope
+        run: |
+          node --input-type=module <<'NODE'
+          import {readFileSync,appendFileSync} from 'node:fs';
+          const event=JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH,'utf8'));
+          let value=event.inputs?.pr||event.pull_request?.number;
+          if (!value) {
+            const linked=event.workflow_run?.pull_requests??event.check_suite?.pull_requests;
+            if (Array.isArray(linked)&&linked.length===1&&Number.isSafeInteger(linked[0]?.number)&&linked[0].number>0)
+              value=linked[0].number;
+          }
+          const number=value?Number(value):null;
+          if (value&&(!Number.isSafeInteger(number)||number<=0)) throw Error('유효한 PR 번호가 필요합니다');
+          const pr=number??'';
+          appendFileSync(process.env.GITHUB_OUTPUT,`pr=${pr}\n`);
+          console.log(pr?`PR 범위: #${pr}`:'PR 범위: 전체 (미지정/복수/미확인)');
+          NODE
+
       # 판정기를 컴파일하려면 typescript만 있으면 된다.
       - name: 의존성 설치
         run: npm ci
@@ -165,7 +186,7 @@ jobs:
           # 줄이 없고, 실패 메시지에도 싣지 않는다.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.inputs.pr || github.event.pull_request.number || '' }}
+          PR_NUMBER: ${{ steps.scope.outputs.pr }}
         run: node scripts/auto-merge.mjs
 
       # Observe a failed decision without changing its result or publishing a check.
