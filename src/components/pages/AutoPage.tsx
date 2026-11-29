@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 30092)
-Total output lines: 1906
-
 'use client';
 import { A } from '@/lib/theme/colors';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
@@ -761,7 +758,405 @@ function AutoPage({ onNav, currency = 'KRW', onOpenAsset, requireAuth }: { onNav
           {(() => {
             const acts = (Array.isArray(strats)?strats:[]).map(s=>activityOf({
               status:s.status, enabled:s.enabled,
-              // **점수를 지어내지 않는다.** 지금 이 카드들…7092 tokens truncated…>{new Date(ev.timestamp).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}</span>
+              // **점수를 지어내지 않는다.** 지금 이 카드들의 신호 점수를
+              // 계산하는 곳이 없으므로 언제나 null이고, 그래서 '기회 근접'은
+              // 아직 한 번도 뜨지 않는다 — 그게 사실이다.
+              score:null, requiredScore:null,
+            }));
+            const counts = filterCountsOf(acts);
+            return (
+              <div style={{display:'flex',gap:5,marginBottom:10,overflowX:'auto'}}>
+                {ALL_ACTIVITIES.map(a=>{
+                  const on = stratFilter.includes(a);
+                  const c = ACTIVITY_TONE[a]==='good'?T.grn:ACTIVITY_TONE[a]==='bad'?T.red:ACTIVITY_TONE[a]==='warn'?T.ylw:T.muted;
+                  return (
+                    <button key={a} onClick={()=>setStratFilter(p=>p.includes(a)?p.filter(x=>x!==a):[...p,a])}
+                      style={{flexShrink:0,minHeight:MIN_CONTROL_TARGET,padding:'5px 10px',borderRadius:8,cursor:'pointer',
+                        background:on?A(c,'18'):'transparent',color:on?c:T.muted,
+                        border:`1px solid ${on?A(c,'45'):T.border}`,fontSize:10,fontWeight:800}}>
+                      {activityLabel(a, STRAT_LIST_WIRED)} {counts[a]}
+                    </button>
+                  );
+                })}
+                <button onClick={()=>setStratFilter([])}
+                  style={{flexShrink:0,minHeight:MIN_CONTROL_TARGET,padding:'5px 10px',borderRadius:8,cursor:'pointer',
+                    background:stratFilter.length===0?T.acg:'transparent',
+                    color:stratFilter.length===0?T.acl:T.muted,
+                    border:`1px solid ${stratFilter.length===0?T.acl:T.border}`,fontSize:10,fontWeight:800}}>
+                  전체 {acts.length}
+                </button>
+              </div>
+            );
+          })()}
+
+          {(Array.isArray(strats)?strats:[]).map(s=>{
+            const si=STRAT_INFO[s.type];
+            const kind=kindOf(s.type);
+            const act=activityOf({status:s.status,enabled:s.enabled,score:null,requiredScore:null});
+            if(!passesFilter(act,stratFilter)) return null;
+
+            const actTone:CardTone=ACTIVITY_TONE[act];
+            const actColor=actTone==='good'?T.grn:actTone==='bad'?T.red:actTone==='warn'?T.ylw:T.muted;
+            const acts=actionsOf(act);
+            // **값을 만들지 않는다.** 이 카드들의 지표를 계산하는 곳이
+            // 아직 없으므로 전부 '—'로 나오고, 무엇이 없는지를 카드가
+            // 직접 말한다. 그 목록이 그대로 다음 할 일이 된다.
+            // **실제 전략 카드에는 잰 값만 적는다.**
+            //
+            // 가정값(+N%p)은 연구 화면의 것이다. 여기 오면 사용자는 그
+            // 숫자를 자기 전략의 성질로 읽는다 — "우위 10%를 켜면 돈을
+            // 번다"는 관찰이 나온 자리가 정확히 그곳이다.
+            //
+            // 아직 아무도 재지 않았으므로 지금은 전부 '검증된 우위 없음'이
+            // 나온다. **비워 두면 사용자는 좋은 뜻으로 읽는다.**
+            // ── 이 전략이 어디서 도는가 ──
+            //
+            // **"화면을 켜 둬야 돈이 되는" 구조를 화면이 먼저 말한다.**
+            // 브라우저 엔진이 도는 전략은 탭을 닫으면 멈추고, 그러면
+            // 진입한 포지션을 아무도 청산하지 않는다. 사용자가 그걸
+            // 알아야 탭을 닫아도 되는지 판단할 수 있다.
+            //
+            // 서버 예약 여부를 이 화면이 읽지 않으므로 **모른다고 둔다** —
+            // '서버에서 돈다'로 치면 사용자가 탭을 닫는다.
+            const rt = runtimeOf({
+              hasServerSchedule: null, inBrowserEngine: false,
+              mode: execMode==='real'?'LIVE':execMode==='paper'?'PAPER':'TESTNET',
+            });
+            const rows=[
+              { key:'runtime', label:'실행 위치', value: rt.label, known: rt.survivesBrowserClose },
+              edgeRowOf(null),
+              ...cardRowsOf(kind,null),
+            ];
+            const missing=unwiredFieldsOf(kind,null);
+            const envLine=envLineOf(execMode==='real'?'LIVE':execMode==='testnet'?'TESTNET':'PAPER');
+
+            // ── 정지된 전략은 한 줄 ──
+            if(isCompact(act)) return (
+              <Card key={s.id} style={{padding:'9px 11px',marginBottom:6,borderLeft:`3px solid ${si.color}`}}>
+                <div style={{display:'flex',alignItems:'center',gap:8}}>
+                  <div style={{flex:1,minWidth:0}}>
+                    <div style={{color:T.txt,fontSize:11.5,fontWeight:700,overflowWrap:'anywhere'}}>{s.name}</div>
+                    <div style={{color:T.muted,fontSize:9,marginTop:1}}>
+                      {s.asset} · {s.timeframe} · {KIND_LABEL[kind]}
+                    </div>
+                  </div>
+                  <button onClick={e=>{e.stopPropagation();onNav?.('strategies');}} style={{flexShrink:0,minHeight:MIN_CONTROL_TARGET,padding:'0 12px',background:A(T.acl,'15'),color:T.acl,border:`1px solid ${A(T.acl,'30')}`,borderRadius:8,fontSize:10,fontWeight:800,cursor:'pointer'}}>전략빌더에서 만들기</button>
+                </div>
+              </Card>
+            );
+
+            return (
+              <Card key={s.id} style={{padding:'14px',marginBottom:10,border:`1px solid ${A(actColor,'25')}`,borderLeft:`4px solid ${si.color}`}}>
+                {/* Header */}
+                <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',marginBottom:8,gap:8}}>
+                  <div style={{display:'flex',gap:8,alignItems:'center',minWidth:0}}>
+                    <div style={{position:'relative',width:38,height:38,flexShrink:0}}>
+                      <AssetLogo ticker={s.asset} name={s.assetNameKr} size={38} />
+                      <div style={{position:'absolute',right:-4,bottom:-4,width:20,height:20,borderRadius:'50%',background:si.color,border:`2px solid ${T.bg||'var(--t-card)'}`,display:'flex',alignItems:'center',justifyContent:'center',fontSize:11}}>{si.icon}</div>
+                    </div>
+                    <div style={{minWidth:0}}>
+                      <div style={{display:'flex',gap:5,alignItems:'center',flexWrap:'wrap'}}>
+                        <span style={{color:T.txt,fontWeight:700,fontSize:13,overflowWrap:'anywhere'}}>{s.name}</span>
+                        <span style={{background:A(actColor,'20'),color:actColor,fontSize:9,fontWeight:800,padding:'1px 6px',borderRadius:99}}>{activityLabel(act, STRAT_LIST_WIRED)}</span>
+                      </div>
+                      <div style={{color:T.muted,fontSize:10,marginTop:2}}>
+                        {s.asset} · {s.timeframe} · {KIND_LABEL[kind]}
+                      </div>
+                    </div>
+                  </div>
+                  {/* 성적은 표본을 같이 말한다 — 3건짜리 승률은 정보가 아니다.
+                      그리고 **잰 적이 없으면 숫자를 내지 않는다.** 이 목록의
+                      손익·승률·거래수는 소스에 0으로 박혀 있는 값이라
+                      `0원` · `거래 없음`은 확인된 사실이 아니다. */}
+                  {(() => {
+                    const pl = cardPerfLine(s, STRAT_LIST_WIRED);
+                    return (
+                      <div style={{textAlign:'right',flexShrink:0}}>
+                        <div style={{color:pl.pnl===null?T.muted:pl.pnl>=0?T.grn:T.red,fontSize:12,fontWeight:700,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums'}}>
+                          {pl.pnl===null?UNKNOWN_TEXT:`${pl.pnl>=0?'+':''}${cvt(Math.abs(pl.pnl),currency)}`}
+                        </div>
+                        <div style={{color:T.muted,fontSize:9,marginTop:1}}>{pl.sample}</div>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* 실행 환경 — 모의/테스트넷/실전이 카드에도 보여야 한다 */}
+                <div style={{background:T.alt,borderRadius:7,padding:'5px 8px',marginBottom:8,
+                  color:envLine.realMoney?T.red:T.muted,fontSize:9,fontWeight:700}}>
+                  {envLine.text}
+                </div>
+
+                {/* ── 이 전략이 보고 있는 것 ──
+                    예전에는 여기가 자산/레버리지/익절/손절 네 칸이라
+                    일곱 전략이 전부 같은 카드였다. 종류마다 다른 칸을
+                    보여줘야 왜 서로 다른 전략인지 알 수 있다. */}
+                <div className="mobile-1col" style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:6,marginBottom:8}}>
+                  {rows.map(r=>(
+                    <div key={r.key} style={{background:T.alt,borderRadius:7,padding:'5px 8px'}}>
+                      <div style={{color:T.muted,fontSize:8}}>{r.label}</div>
+                      <div style={{color:r.known?T.txt:T.muted,fontSize:11,fontWeight:700,marginTop:1}}>{r.value}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* 익절·손절은 적립 전략에서는 뜻이 없다 */}
+                {showsTpSl(kind)&&(
+                  <div style={{display:'grid',gridTemplateColumns:'repeat(3,1fr)',gap:6,marginBottom:8}}>
+                    {[{l:'레버리지',v:`${s.leverage}x`},{l:'익절',v:`${s.tp}%`},{l:'손절',v:`${s.sl}%`}].map(r=>(
+                      <div key={r.l} style={{background:T.alt,borderRadius:7,padding:'5px 6px',textAlign:'center'}}>
+                        <div style={{color:T.muted,fontSize:8}}>{r.l}</div>
+                        <div style={{color:T.txt,fontSize:10,fontWeight:700,marginTop:1}}>{r.v}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* **무엇이 아직 계산되지 않는지 카드가 직접 말한다.**
+                    빈 칸을 그럴듯한 숫자로 채우는 것보다 이쪽이 낫다 —
+                    이 목록이 그대로 "안 붙인 배선 목록"이 된다. */}
+                {missing.length>0&&(
+                  <div style={{background:A(T.ylw,'10'),border:`1px solid ${A(T.ylw,'25')}`,borderRadius:8,padding:'7px 9px',marginBottom:8,color:T.ylw,fontSize:9,lineHeight:1.55}}>
+                    아직 계산되지 않는 값: {missing.join(' · ')} — 지어내지 않고 비워 둡니다
+                  </div>
+                )}
+
+                {/* Controls — 버튼 세 개가 늘 자리를 차지할 이유가 없다 */}
+                <div style={{display:'flex',gap:6,alignItems:'center'}}>
+                  <button onClick={e=>{e.stopPropagation();onNav?.('strategies');}} style={{flex:1,minHeight:MIN_CONTROL_TARGET,padding:'7px',background:A(T.acl,'15'),color:T.acl,border:`1px solid ${A(T.acl,'30')}`,borderRadius:8,fontSize:10.5,fontWeight:800,cursor:'pointer'}}>
+                    전략빌더에서 만들기
+                  </button>
+                  <button onClick={e=>{e.stopPropagation();setSelStrat(selStrat?.id===s.id?null:s);}} style={{minHeight:MIN_CONTROL_TARGET,padding:'7px 12px',background:T.acg,color:T.acl,border:`1px solid ${A(T.acl,'40')}`,borderRadius:8,fontSize:10.5,fontWeight:800,cursor:'pointer'}}>
+                    {acts.secondary.label}
+                  </button>
+                  <button onClick={e=>{e.stopPropagation();setCardMenu(m=>m===s.id?'':s.id);}} aria-label="더보기" style={{minHeight:MIN_CONTROL_TARGET,minWidth:MIN_CONTROL_TARGET,background:'transparent',color:T.muted,border:`1px solid ${T.border}`,borderRadius:8,fontSize:13,fontWeight:800,cursor:'pointer'}}>⋯</button>
+                </div>
+                {cardMenu===s.id&&(
+                  <div style={{display:'flex',gap:6,marginTop:6}}>
+                    {acts.inMenu.map(m=>(
+                      <button key={m.id} onClick={e=>{e.stopPropagation();setCardMenu('');if(m.id==='settings')setEditStrat(s);else stopStrat(s.id);}}
+                        style={{flex:1,minHeight:MIN_CONTROL_TARGET,padding:'6px',background:m.id==='stop'?A(T.red,'12'):'transparent',color:m.id==='stop'?T.red:T.muted,border:`1px solid ${m.id==='stop'?A(T.red,'25'):T.border}`,borderRadius:8,fontSize:10,fontWeight:700,cursor:'pointer'}}>
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Expanded detail */}
+                {selStrat?.id===s.id&&(
+                  <div style={{marginTop:10,paddingTop:10,borderTop:`1px solid ${T.border}`}}>
+                    <div style={{color:T.muted,fontSize:10,fontWeight:700,marginBottom:6}}>전략 파라미터</div>
+                    <div className="mobile-1col" style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:6}}>
+                      {Object.entries(s.params).map(([k,v])=>(
+                        <div key={k} style={{background:T.alt,borderRadius:7,padding:'6px 8px'}}>
+                          <div style={{color:T.muted,fontSize:9}}>{k}</div>
+                          <div style={{color:T.txt,fontSize:10,fontWeight:700,marginTop:1}}>{String(v)}</div>
+                        </div>
+                      ))}
+                      <div style={{background:T.alt,borderRadius:7,padding:'6px 8px'}}>
+                        <div style={{color:T.muted,fontSize:9}}>일일 최대 손실</div>
+                        <div style={{color:T.red,fontSize:10,fontWeight:700,marginTop:1}}>{cvt(s.maxDailyLoss,currency)}</div>
+                      </div>
+                      <div style={{background:T.alt,borderRadius:7,padding:'6px 8px'}}>
+                        <div style={{color:T.muted,fontSize:9}}>최대 포지션</div>
+                        <div style={{color:T.acl,fontSize:10,fontWeight:700,marginTop:1}}>{cvt(s.maxPositionSize,currency)}</div>
+                      </div>
+                    </div>
+                    {/* ── 성과 ──
+                        **표본을 같이 적는다.** 3건에서 나온 승률 67%는
+                        정보가 아니라 우연이고, 그걸 다른 전략의 46%와
+                        나란히 놓으면 잘못된 비교가 된다. */}
+                    {(() => {
+                      const perf = perfSummaryOf(cardPerfInput(s, STRAT_LIST_WIRED));
+                      return (
+                        <div style={{marginTop:8}}>
+                          <div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:6}}>
+                            {perf.rows.map(r=>(
+                              <div key={r.label} style={{background:T.alt,borderRadius:7,padding:'5px 6px',textAlign:'center'}}>
+                                <div style={{color:T.muted,fontSize:8}}>{r.label}</div>
+                                <div style={{color:r.known?T.txt:T.muted,fontSize:10,fontWeight:700,marginTop:1}}>{r.value}</div>
+                              </div>
+                            ))}
+                          </div>
+                          {perf.note&&(
+                            <div style={{color:T.ylw,fontSize:9,marginTop:5,lineHeight:1.5}}>⚠️ {perf.note}</div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                    {/* **여기 있던 'AI 어시스턴트' 조언을 지웠다.**
+                        "현재 시장 변동성이 보통 수준으로 설정된 레버리지가
+                        적절합니다"라고 적혀 있었는데, 이 화면은 변동성을
+                        읽지 않는다. 아무것도 모르면서 안다고 말하는 쪽이
+                        아무 말도 안 하는 쪽보다 훨씬 나쁘다. */}
+                  </div>
+                )}
+              </Card>
+            );
+          })}
+          {(Array.isArray(strats)?strats:[]).every(s=>!passesFilter(activityOf({status:s.status,enabled:s.enabled,score:null,requiredScore:null}),stratFilter))&&(
+            <div style={{color:T.muted,fontSize:11,textAlign:'center',padding:'18px 10px',lineHeight:1.6}}>
+              고른 칸에 해당하는 전략이 없습니다 — 위 필터를 바꿔 보세요
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── SIGNALS ── */}
+      {group==='diagnostics'&&tab==='ai'&&(<>
+      {/* AI 서브탭 */}
+      <div style={{display:'flex',gap:6,marginBottom:14}}>
+        {([['decision','의사결정'],['risk','리스크'],['analysis','분석']] as const).map(([id,l])=>(
+          <button key={id} onClick={()=>setAiSection(id)}
+            style={{flex:1,padding:'9px 4px',background:aiSection===id?T.acg:T.card,color:aiSection===id?T.acl:T.muted,border:`1px solid ${aiSection===id?T.acl:T.border}`,borderRadius:11,fontSize:12,fontWeight:800,cursor:'pointer'}}>{l}</button>
+        ))}
+      </div>
+
+      {/* 의사결정: 위원회 → 자산배분 → Tactical → 자기학습 → Meta */}
+      {aiSection==='decision'&&(<>
+      <CommitteePanel symbols={Array.from(new Set(['BTC', 'ETH', ...strats.map(s => s.asset)])).slice(0, 5)} />
+      <StrategyMarketPanel symbols={Array.from(new Set(['BTC', 'ETH', 'SOL', ...strats.map(s => s.asset)])).slice(0, 6)} />
+      <DerivativesPanel />
+      <AllocationPanel currency={currency} />
+      <TacticalPanel symbols={Array.from(new Set(['BTC', 'ETH', ...strats.map(s => s.asset)])).slice(0, 5)} />
+      <LearningPanel />
+      <StrategyFactoryPanel strategies={strats.map(s => ({ id: s.id, name: s.name, type: (s as any).type, params: (s as any).params }))} />
+      <MetaStrategyPanel
+        strategies={strats.map(s => ({ id: s.id, name: s.name, enabled: !!(s as any).enabled && s.status !== 'stopped', winRate: (s as any).winRate ?? 0, totalPnl: (s as any).totalPnl ?? 0, trades: (s as any).trades ?? 0 }))}
+        onApply={(id, enable) => setStrats(prev => prev.map(s => s.id === id ? { ...s, enabled: enable, status: enable ? 'running' : 'stopped' } as any : s))}
+      />
+      </>)}
+
+      {/* 리스크: 국면 필터 → ATR 포지션 → Chandelier */}
+      {aiSection==='risk'&&(<>
+      <EnginePanel />
+      <DailySlotPanel />
+      <AsymmetryPanel />
+      <DailyStrategyPanel />
+      <EdgeLabPanel />
+      <ChallengePanel />
+      <WalkForwardPanel />
+      <RegimeFilterPanel strategies={strats.map(s => ({ id: s.id, name: s.name, type: (s as any).type, asset: s.asset }))} />
+      <DynamicSizingPanel currency={currency} symbols={Array.from(new Set(['BTC', 'ETH', ...strats.map(s => s.asset)])).slice(0, 5)} />
+      <AdaptiveLeveragePanel symbols={Array.from(new Set(['BTC', 'ETH', ...strats.map(s => s.asset)])).slice(0, 5)} />
+      <ChandelierPanel />
+      </>)}
+
+      {/* 분석: 전략 점수 → 전략 지능 → 감사 로그 */}
+      {aiSection==='analysis'&&(<>
+      <StrategyScorePanel strategies={strats.map(s => ({ id: s.id, name: s.name, winRate: (s as any).winRate ?? 0, totalPnl: (s as any).totalPnl ?? 0, trades: (s as any).trades ?? 0 }))} />
+      <StrategyIntelligence
+        strategies={strats.map(s => ({ id: s.id, name: s.name, type: (s as any).type, asset: s.asset, winRate: (s as any).winRate ?? 0, totalPnl: (s as any).totalPnl ?? 0, trades: (s as any).trades ?? 0, enabled: (s as any).enabled }))}
+        signals={signals.filter((sg: any) => sg.state !== 'executed').map((sg: any) => ({ stratId: sg.stratId, stratName: sg.stratName, type: (strats.find(st => st.id === sg.stratId) as any)?.type || 'ema_cross', asset: sg.asset, side: sg.type === 'sell' ? 'sell' : 'buy' }))}
+        onDisable={(id) => setStrats(prev => prev.map(s => s.id === id ? { ...s, enabled: false, status: 'stopped' } as any : s))}
+      />
+      <AuditLogPanel currency={currency} />
+      </>)}
+      </>)}
+
+      {group==='history'&&tab==='signals'&&(
+        <div>
+          <div style={{background:A(T.ylw,'12'),border:`1px solid ${A(T.ylw,'30')}`,borderRadius:10,padding:'8px 12px',marginBottom:12}}>
+            <div style={{color:T.ylw,fontSize:11,fontWeight:700}}>신호 처리 엔진 — 내부 지표 · TradingView · AI (준비중)</div>
+          </div>
+          {(Array.isArray(signals)?signals:[]).length===0&&(
+            /* **비어 있다는 것을 비어 있음으로 보여 준다.**
+               카드 세 장을 지우고 아무것도 안 그리면 사용자는 "고장인가"
+               라고 읽는다. 어디서 신호가 나오는지 여기서 말한다. */
+            <Card style={{padding:'16px',marginBottom:12}}>
+              <div style={{color:T.txt,fontSize:12.5,fontWeight:800,marginBottom:6}}>표시할 신호가 없습니다</div>
+              <div style={{color:T.muted,fontSize:11,lineHeight:1.7}}>
+                이 신호 탭에는 <b style={{color:T.ylw}}>아직 실제 신호 데이터가 연결되어 있지 않습니다.</b><br/>
+                <b style={{color:T.acl}}>더보기 → 전략빌더</b>에서 켠 전략은 브라우저 AutoTradeEngine이
+                앱이 열려 있는 동안 주기적으로 조건을 평가합니다. 그 결과가 이 탭으로 들어오는 경로는 아직 없습니다.<br/>
+                예전에는 여기에 시각·가격·신뢰도가 붙은 예시 카드가 있었지만, 일어난 적 없는 신호라 지웠습니다.
+              </div>
+            </Card>
+          )}
+          {(Array.isArray(signals)?signals:[]).map(sig=>(
+            <Card key={sig.id} style={{padding:'12px 14px',marginBottom:8,border:`1px solid ${signalColor[sig.state]}20`}}>
+              <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',marginBottom:6}}>
+                <div>
+                  <div style={{display:'flex',gap:5,alignItems:'center',marginBottom:3,flexWrap:'wrap'}}>
+                    <span style={{background:sig.type==='buy'?A(T.grn,'20'):A(T.red,'20'),color:sig.type==='buy'?T.grn:T.red,fontSize:10,fontWeight:700,padding:'2px 7px',borderRadius:6}}>{sig.type==='buy'?'매수':'매도'}</span>
+                    <span style={{color:T.txt,fontWeight:700,fontSize:12}}>{sig.asset}</span>
+                    <span style={{background:signalColor[sig.state]+'20',color:signalColor[sig.state],fontSize:9,fontWeight:700,padding:'1px 6px',borderRadius:99}}>{signalLabel[sig.state]}</span>
+                    <span style={{background:T.alt,color:T.muted,fontSize:9,padding:'1px 5px',borderRadius:5}}>{sig.source}</span>
+                  </div>
+                  <div style={{color:T.muted,fontSize:10}}>{sig.stratName} · {new Date(sig.createdAt).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}</div>
+                </div>
+                <div style={{textAlign:'right',flexShrink:0}}>
+                  <div style={{color:signalColor[sig.state],fontSize:13,fontWeight:900}}>{sig.confidence}%</div>
+                  <div style={{color:T.muted,fontSize:9}}>신뢰도</div>
+                </div>
+              </div>
+              <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
+                <div style={{color:T.txt,fontSize:11,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums'}}>{cvt(sig.price,currency)}</div>
+                <div style={{color:T.muted,fontSize:10}}>{sig.note}</div>
+              </div>
+              <div style={{marginTop:6,height:4,background:'var(--t-border)',borderRadius:2,overflow:'hidden'}}>
+                <div style={{height:'100%',width:sig.confidence+'%',background:signalColor[sig.state],borderRadius:2}}/>
+              </div>
+            </Card>
+          ))}
+          {/* Webhook placeholder */}
+          <Card style={{padding:'14px 16px',border:`1px solid ${A(T.cyn,'30')}`}}>
+            <div style={{color:T.cyn,fontWeight:700,fontSize:12,marginBottom:8}}>📺 TradingView Webhook 연동</div>
+            <div style={{color:T.muted,fontSize:11,lineHeight:1.6,marginBottom:10}}>TradingView 알림 → TRAIGO 자동 신호 수신. 실행 시 자동으로 봇이 처리합니다.</div>
+            <div style={{display:'flex',gap:8}}>
+              <input placeholder="https://your-webhook-url.com/signal" style={{flex:1,background:T.alt,border:`1px solid ${T.border}`,borderRadius:8,padding:'8px 10px',color:T.txt,fontSize:11,outline:'none'}}/>
+              <button type="button"
+                onClick={() => notifyInfo('TradingView Webhook 연동은 곧 출시됩니다. 현재는 더보기 → 전략빌더의 자체 시그널만 동작합니다.')}
+                style={{background:A(T.cyn,'20'),color:T.cyn,border:`1px solid ${A(T.cyn,'40')}`,borderRadius:8,padding:'9px 14px',minHeight:MIN_CONTROL_TARGET,fontSize:11,fontWeight:700,cursor:'pointer'}}>저장</button>
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* ── RISK ── */}
+      {group==='diagnostics'&&tab==='risk'&&(() => {
+        const rs = loadRiskSettings();
+        const modeInfo = MODE_LABEL[rs.mode];
+        return (
+        <div>
+          <Card style={{padding:'14px 16px',marginBottom:12, borderLeft:`3px solid ${modeInfo.color}`}}>
+            <div style={{display:'flex',alignItems:'center',gap:8,marginBottom:10}}>
+              <Shield size={16} strokeWidth={2.2} color={modeInfo.color}/>
+              <div style={{flex:1, minWidth:0}}>
+                <div style={{color:T.txt,fontWeight:700,fontSize:13}}>글로벌 리스크 설정</div>
+                <div style={{color:modeInfo.color, fontSize:10, fontWeight:700}}>{modeInfo.label} · {modeInfo.sub}</div>
+              </div>
+              <button onClick={() => onNav?.('risk_settings')}
+                aria-label="리스크 편집"
+                style={{display:'inline-flex',alignItems:'center',gap:4, background:T.acg, color:T.acl,
+                  border:`1px solid ${A(T.acl,'40')}`, borderRadius:8, padding:'6px 10px',
+                  fontSize:11, fontWeight:700, cursor:'pointer', minHeight:MIN_CONTROL_TARGET}}>
+                <Edit3 size={11} strokeWidth={2.4}/>편집
+                <ChevronRight size={12} strokeWidth={2.4}/>
+              </button>
+            </div>
+            {[
+              {l:'일일 최대 손실',v: rs.dailyMaxLossKRW === null ? '제한 없음' : cvt(rs.dailyMaxLossKRW, currency),sub:'초과 시 전체 자동매매 중단',c:T.red},
+              {l:'최대 드로다운',v: rs.maxDrawdownPct === null ? '제한 없음' : `${rs.maxDrawdownPct}%`,sub:'연속 손실 한도',c:T.ylw},
+              {l:'최대 레버리지',v:`${rs.maxLeverage}x`,sub:'전략별 레버리지 상한',c:T.ylw},
+              {l:'최대 동시 거래',v:`${rs.maxOpenPositions}개`,sub:'오픈 포지션 동시 한도',c:T.acl},
+              {l:'연속 손실 정지',v:`${rs.consecutiveLossLimit}회`,sub:'연속 손실 후 쿨다운',c:T.red},
+              {l:'쿨다운 시간',v:`${rs.cooldownMinutes}분`,sub:'손실 후 대기 시간',c:T.muted},
+            ].map((r,i)=>(
+              <div key={r.l} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'9px 0',borderBottom:i<5?`1px solid ${T.border}`:'none'}}>
+                <div><div style={{color:T.txt,fontSize:12,fontWeight:600}}>{r.l}</div><div style={{color:T.muted,fontSize:10}}>{r.sub}</div></div>
+                <span style={{background:`${r.c}20`,color:r.c,fontSize:11,fontWeight:700,padding:'3px 9px',borderRadius:8}}>{r.v}</span>
+              </div>
+            ))}
+          </Card>
+          {/* Risk events */}
+          <Card style={{padding:'14px 16px',marginBottom:12}}>
+            <div style={{color:T.txt,fontWeight:700,marginBottom:10}}>⚠️ 최근 리스크 이벤트</div>
+            {riskEvents.map((ev,i)=>(
+              <div key={ev.id} style={{padding:'10px 0',borderBottom:i<riskEvents.length-1?`1px solid ${T.border}`:'none'}}>
+                <div style={{display:'flex',gap:6,alignItems:'center',marginBottom:3}}>
+                  <span style={{background:(ev.severity==='critical'?T.red:ev.severity==='warning'?T.ylw:T.acl)+'20',color:ev.severity==='critical'?T.red:ev.severity==='warning'?T.ylw:T.acl,fontSize:9,fontWeight:700,padding:'1px 6px',borderRadius:99}}>{ev.severity==='critical'?'위험':ev.severity==='warning'?'주의':'정보'}</span>
+                  <span style={{color:T.muted,fontSize:9}}>{new Date(ev.timestamp).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}</span>
                 </div>
                 <div style={{color:T.txt,fontSize:11,lineHeight:1.5}}>{ev.message}</div>
               </div>
