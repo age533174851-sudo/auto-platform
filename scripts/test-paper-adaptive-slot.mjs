@@ -29,6 +29,8 @@ test('new separate registered research slot executes three exit policies; factor
  assert.equal(registry.PAPER_ADAPTIVE_RESEARCH_SLOT.id,P.id);assert.equal(registry.PAPER_RESEARCH_SLOTS[0].status,'DATA_REQUIRED');
  const c=compare();assert.equal(c.outOfSampleVerified,false);assert.equal(c.results.length,3);
  for(const r of c.results){assert.equal(r.provenance,'SYNTHETIC_FIXTURE');assert.equal(r.state.closed,true);assert.equal(r.state.sleeve.positions.SYNTHETIC??0,0);assert.equal(r.state.sleeve.allocated,10000);assert.ok(r.fees>0);assert.equal(r.winLossRatio,null);}
+ const entries=r=>r.decisions.filter(d=>d.kind==='ENTER'||d.kind==='ADD').map(d=>[d.at,d.kind,d.quantity]);
+ assert.deepEqual(entries(c.results[0]),entries(c.results[1]));assert.deepEqual(entries(c.results[1]),entries(c.results[2]));
  assert.ok(c.results.find(r=>r.mode==='ADAPTIVE').decisions.some(d=>d.kind==='TAKE_HALF'));
 });
 test('intent never credits a position, fee, cash debit or protection before a report',()=>{
@@ -74,9 +76,9 @@ test('planned entries are bounded, never average into loss or repeat on the same
  for(const i of [1,2]){s=execute(s,market(i));s=execute(s,market(i));s=execute(s,market(i));}
  assert.equal(s.entries,3);assert.equal(decide(s,market(3,{price:103})).decision.kind,'WAIT');
  assert.ok(s.boughtNotional<=s.capitalBudget);assert.ok(cash(s)>=0);
- const q=s.sleeve.positions.SYNTHETIC,a=s.sleeve.avgPrices.SYNTHETIC;
- const worst=q*(a-s.initialStop*(1-.0002)*(1-.0005))+s.sleeve.fees;
- assert.ok(worst<=s.riskBudget+1e-7);
+ const stop=market(3,{price:s.initialStop});const exit=decide(s,stop);
+ const closed=ack(exit.state,report(exit.state)).state;
+ assert.ok(closed.sleeve.allocated-cash(closed)<=s.riskBudget+1e-7,'actual adverse stop cash debit stays within planned total risk');
 });
 test('liquidity, volatility and spread constrain additional entries',()=>{
  const s=opened();for(const over of [{liquidNotional:1},{volatility:.10},{spread:.01},{support:120},{thesisValid:false}]){
@@ -181,4 +183,27 @@ test('missing active protection record or corrupt mark cannot be presented as a 
  const s=opened(),missing=clone(s);missing.protections=[];
  assert.match(decide(missing,market(1)).decision.reason,/STATE_REQUIRED/);
  const bad=clone(s);bad.sleeve.maxDrawdownPct=NaN;assert.match(decide(bad,market(1)).decision.reason,/STATE_REQUIRED/);
+});
+test('same observation WAIT is a no-op CAS; later evaluation still persists its time and mark',async()=>{
+ let state=decide(opened(),market()).state,writes=0;
+ const store={async load(){return clone(state);},async compareAndSwap(id,v,n){if(state.version!==v)return false;state=clone(n);writes++;return true;}};
+ const before=clone(state);await reserve('slot-a',market(),store);await reserve('slot-a',market(),store);
+ assert.equal(writes,0);assert.deepEqual(state,before);
+ const later=market(1,{signalValid:false});await reserve('slot-a',later,store);assert.equal(writes,1);assert.equal(state.evaluatedAt,later.at);
+ await reserve('slot-a',later,store);assert.equal(writes,1);
+});
+test('terminal report without average retains only already recorded cumulative fills',()=>{
+ let s=decide(opened(),market(1,{thesisValid:false})).state;
+ s=ack(s,report(s,{status:'PARTIAL'})).state;const before=clone(s);
+ const final=ack(s,report(s,{averagePrice:null}));assert.equal(final.code,'POSITION_CLOSED');
+ assert.equal(final.state.sleeve.realizedPnl,before.sleeve.realizedPnl);assert.equal(final.state.sleeve.fees,before.sleeve.fees);
+ const initial=decide(start(),market()).state;
+ assert.equal(ack(initial,report(initial,{averagePrice:null})).code,'FILL_CONTRACT_VIOLATION');
+});
+test('confirmed-flat cleanup does not consume a future quote/fact or cancel another slot',()=>{
+ const e=decide(opened(),market(1,{thesisValid:false})),s=ack(e.state,report(e.state)).state;
+ const m=market(2,{price:999999,priceAt:f.at+1e9,factsAt:f.at+1e9});
+ const d=decide(s,m);assert.equal(d.decision.kind,'CANCEL_STOP');
+ assert.equal(d.decision.intent.price,s.protections[0].stop);assert.equal(d.decision.intent.targetProtectionId,s.protections[0].id);
+ const bad=clone(opened());bad.stop=NaN;bad.protections[0].stop=NaN;assert.match(decide(bad,market(1)).decision.reason,/STATE_REQUIRED/);
 });

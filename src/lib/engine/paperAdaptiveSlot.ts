@@ -31,6 +31,7 @@ export interface AdaptivePaperState {
   highWater:number; stop:number|null; protectedQty:number; protectionId:string|null;
   protections:Array<{id:string;quantity:number;stop:number}>;
   halt:string|null; closed:boolean; sleeve:SleeveState; pending:AdaptiveIntent|null;
+  lastDecision:{at:number;kind:AdaptiveAction;reason:string}|null;
   reports:string[]; log:Array<{at:number;kind:string;reason:string;quantity:number;action?:AdaptiveAction}>;
 }
 export interface AdaptiveReport {
@@ -45,7 +46,8 @@ const qty=(s:AdaptivePaperState)=>s.sleeve.positions.SYNTHETIC??0;
 const avg=(s:AdaptivePaperState)=>s.sleeve.avgPrices?.SYNTHETIC??0;
 export const adaptivePaperCash=(s:AdaptivePaperState)=>s.sleeve.allocated+s.sleeve.realizedPnl-s.sleeve.fees-s.sleeve.reservedMargin;
 const cashCost=(price:number)=>applySlippage(price,'LONG',ADAPTIVE_PAPER_V1.slippagePct)*(1+ADAPTIVE_PAPER_V1.feeRate);
-const riskCost=(price:number,stop:number)=>cashCost(price)-stop*(1-ADAPTIVE_PAPER_V1.slippagePct/100)*(1-ADAPTIVE_PAPER_V1.feeRate);
+const netExitPrice=(price:number)=>applySlippage(price,'SHORT',ADAPTIVE_PAPER_V1.slippagePct)*(1-ADAPTIVE_PAPER_V1.feeRate);
+const riskCost=(price:number,stop:number)=>cashCost(price)-netExitPrice(stop);
 
 export function freshAdaptivePaperSlot(id:string, capital:number, at:number, entry:number, stop:number,mode:AdaptiveMode='ADAPTIVE'):AdaptivePaperState {
   if(!/^[A-Za-z0-9_-]{1,60}$/.test(id)||![capital,at,entry,stop].every(finite)||capital<=0||at<0||stop<=0||entry<=stop)
@@ -57,7 +59,7 @@ export function freshAdaptivePaperSlot(id:string, capital:number, at:number, ent
   return {id,mode,version:0,createdAt:at,evaluatedAt:at,lastEntryAt:-1,anchor:entry,initialStop:stop,
     riskBudget,capitalBudget:capital,plannedQuantity:quantity,entries:0,boughtNotional:0,partialTaken:false,
     highWater:entry,stop:null,protectedQty:0,protectionId:null,protections:[],halt:null,closed:false,
-    sleeve:freshSleeve({id,label:ADAPTIVE_PAPER_V1.id,allocated:capital}),pending:null,reports:[],log:[]};
+    sleeve:freshSleeve({id,label:ADAPTIVE_PAPER_V1.id,allocated:capital}),pending:null,lastDecision:null,reports:[],log:[]};
 }
 function validState(s:AdaptivePaperState):boolean {
   if(!s?.sleeve?.positions||!Array.isArray(s.reports)||!Array.isArray(s.log)||!Array.isArray(s.protections))return false;
@@ -70,6 +72,7 @@ function validState(s:AdaptivePaperState):boolean {
     &&s.riskBudget>0&&s.riskBudget<=s.capitalBudget*ADAPTIVE_PAPER_V1.riskFraction+1e-8
     &&Number.isSafeInteger(qty(s))&&qty(s)>=0&&Number.isSafeInteger(s.entries)&&s.entries>=0&&s.entries<=ADAPTIVE_PAPER_V1.maxEntries
     &&Number.isSafeInteger(s.protectedQty)&&s.protectedQty>=0
+    &&(s.stop===null||(finite(s.stop)&&s.stop>=s.initialStop))
     &&s.protections.every(p=>!!p.id&&Number.isSafeInteger(p.quantity)&&p.quantity>0&&finite(p.stop)&&p.stop>=s.initialStop)
     &&new Set(s.protections.map(p=>p.id)).size===s.protections.length
     &&(s.protectionId==null?s.protectedQty===0:s.protections.some(p=>p.id===s.protectionId&&p.quantity===s.protectedQty&&p.stop===s.stop));
@@ -78,7 +81,7 @@ function validState(s:AdaptivePaperState):boolean {
  * Realized profit is not used to lower this protection below the remaining cost basis. */
 export function adaptiveBreakEven(s:AdaptivePaperState):number|null {
   if(!validState(s)||qty(s)<=0)return null;
-  return (avg(s)+s.sleeve.fees/qty(s))/((1-ADAPTIVE_PAPER_V1.slippagePct/100)*(1-ADAPTIVE_PAPER_V1.feeRate));
+  return (avg(s)+s.sleeve.fees/qty(s))/netExitPrice(1);
 }
 export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{state:AdaptivePaperState;decision:AdaptiveDecision} {
   const wait=(reason:string)=>({state:s,decision:{kind:'WAIT' as const,reason,intent:null}});
@@ -92,6 +95,7 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
     n.pending={id:`${n.id}:${n.version}:CANCEL_STOP`,kind:'CANCEL_STOP',quantity:0,price:old.stop,
       targetProtectionId:old.id,at:m.at,filled:0,notional:0,fee:0,reason:'보유 종료 확인 뒤 이 슬롯의 보호 주문 1개만 정리'};
     n.log.push({at:m.at,kind:'CANCEL_STOP',reason:n.pending.reason,quantity:0});
+    n.lastDecision={at:m.at,kind:'CANCEL_STOP',reason:n.pending.reason};
     return {state:n,decision:{kind:'CANCEL_STOP',reason:n.pending.reason,intent:n.pending}};
   }
   if(![m.priceAt,m.factsAt,m.price].every(finite)||m.priceAt>m.at||m.factsAt>m.at||m.at-m.priceAt>ADAPTIVE_PAPER_V1.maxPriceAgeMs||m.price<=0)
@@ -99,9 +103,18 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
   const n=copy(s),position=qty(n),price=m.price;n.version++;
   n.evaluatedAt=m.at;n.highWater=Math.max(n.highWater,price);
   n.sleeve.unrealizedPnl=position*(price-avg(n));n.sleeve=applyRealized(n.sleeve,0);
+  const waitMarked=(reason:string)=>{
+    const last=s.lastDecision;
+    if(n.evaluatedAt===s.evaluatedAt&&n.highWater===s.highWater&&n.sleeve.unrealizedPnl===s.sleeve.unrealizedPnl
+      &&n.sleeve.peakEquity===s.sleeve.peakEquity&&n.sleeve.maxDrawdownPct===s.sleeve.maxDrawdownPct
+      &&last?.kind==='WAIT'&&last.at===m.at&&last.reason===reason)return wait(reason);
+    n.lastDecision={at:m.at,kind:'WAIT',reason};
+    return {state:n,decision:{kind:'WAIT' as const,reason,intent:null}};
+  };
   const issue=(kind:Exclude<AdaptiveAction,'WAIT'>,quantity:number,orderPrice:number,reason:string)=>{
     n.pending={id:`${n.id}:${n.version}:${kind}`,kind,quantity,price:orderPrice,at:m.at,filled:0,notional:0,fee:0,reason};
     if(kind==='ENTER'||kind==='ADD'){n.entries++;n.lastEntryAt=m.at;}
+    n.lastDecision={at:m.at,kind,reason};
     n.log.push({at:m.at,kind,reason,quantity});return {state:n,decision:{kind,reason,intent:n.pending}};
   };
   const holding=fillBasis({avgPrice:avg(n),filledQty:position,settled:true});
@@ -141,13 +154,13 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
     &&finite(m.spread)&&m.spread>=0&&m.spread<=ADAPTIVE_PAPER_V1.maxSpread&&finite(m.liquidNotional)&&m.liquidNotional>0;
   if(!canEnter||n.halt||n.partialTaken||n.entries>=ADAPTIVE_PAPER_V1.maxEntries||n.lastEntryAt===m.at
     ||(position>0&&(price<avg(n)||n.protectedQty!==position)))
-    return {state:n,decision:{kind:'WAIT',reason:'추가 진입 대기 — 추세·지지·유동성·변동성·보호·분할 한도 확인',intent:null}};
-  const reserved=position*Math.max(0,avg(n)-n.initialStop*(1-ADAPTIVE_PAPER_V1.slippagePct/100)*(1-ADAPTIVE_PAPER_V1.feeRate))+n.sleeve.fees;
+    return waitMarked('추가 진입 대기 — 추세·지지·유동성·변동성·보호·분할 한도 확인');
+  const reserved=position*Math.max(0,avg(n)-netExitPrice(n.initialStop))+n.sleeve.fees;
   const base=Math.floor(n.plannedQuantity/ADAPTIVE_PAPER_V1.maxEntries);
   const amount=Math.floor(Math.min(base,(n.riskBudget-reserved)/riskCost(price,n.initialStop),
     adaptivePaperCash(n)/cashCost(price),(n.capitalBudget-n.boughtNotional)/cashCost(price),
     m.liquidNotional!*ADAPTIVE_PAPER_V1.maxParticipation/cashCost(price)));
-  if(amount<1)return {state:n,decision:{kind:'WAIT',reason:'추가 진입 금지 — 남은 총 위험·현금·유동성 예산 부족',intent:null}};
+  if(amount<1)return waitMarked('추가 진입 금지 — 남은 총 위험·현금·유동성 예산 부족');
   return issue(position?'ADD':'ENTER',amount,price,position?'추세·지지 유지와 남은 위험 예산 확인 — 계획된 다음 분할':'기존 확정 신호와 사전 예산으로 첫 분할');
 }
 
@@ -178,7 +191,9 @@ export function acknowledgeAdaptivePaper(s:AdaptivePaperState,r:AdaptiveReport):
     else return unchanged('PROTECTION_READBACK_REQUIRED');
   }else{
     if(r.status==='ACTIVE'||(r.status==='FILLED'&&r.filled!==o.quantity))return unchanged('INVALID_REPORT');
-    const notional=r.filled*(r.averagePrice??0),delta=r.filled-o.filled,fee=r.fee-o.fee;
+    const delta=r.filled-o.filled,fee=r.fee-o.fee;
+    const knownTerminal=delta===0&&fee===0&&r.averagePrice===null&&['FILLED','CANCELLED','REJECTED'].includes(r.status);
+    const notional=knownTerminal?o.notional:r.filled*(r.averagePrice??0);
     if(delta===0&&(notional!==o.notional||fee!==0))return unchanged('FILL_CORRECTION_REQUIRED');
     if(delta>0){
       const price=(notional-o.notional)/delta,buy=o.kind==='ENTER'||o.kind==='ADD';
