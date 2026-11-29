@@ -324,3 +324,27 @@ test('Anthropic 본문이 없으면 공개 종료 메타데이터만 남기고 �
   assert.match(r.error,/stop_reason=max_tokens/);assert.match(r.error,/output_tokens=1600/);
   assert.doesNotMatch(r.error,/PRIVATE_THOUGHT/);
 });
+
+test('Sonnet 5.5 budget yields a text review without increasing tokens or generation calls', async () => {
+  const calls=[];
+  const out=await runCouncil(ctx(),{env:{ANTHROPIC_API_KEY:'fixture',AI_COUNCIL_ANTHROPIC_MODEL:'claude-sonnet-5-5'},
+    fetchImpl:async(_url,init)=>{
+      const body=JSON.parse(init.body);calls.push(body);
+      // Observed default: stop_reason=max_tokens /1600, thinking only. The
+      // official 5.5 contract turns off up-front thinking with between_tools.
+      return {ok:true,json:async()=>body.thinking?.type==='between_tools' && body.output_config?.effort==='high'
+        ? {content:[{type:'text',text:'fixture review'}],stop_reason:'end_turn',usage:{output_tokens:50}}
+        : {content:[{type:'thinking',thinking:'private fixture reasoning'}],stop_reason:'max_tokens',usage:{output_tokens:1600}}};
+    }});
+  assert.equal(out.rounds[0].results[0].text,'fixture review');
+  assert.equal(calls.length,1);assert.equal(calls[0].max_tokens,1600);
+  assert.equal(calls[0].tools,undefined,'this review has no tool calls');
+});
+test('Sonnet 5.5-specific thinking compatibility does not alter explicit other model requests', async () => {
+  for(const model of ['claude-sonnet-4-20250514','claude-sonnet-5','explicit-model']) {
+    const f=fakeFetch();await runCouncil(ctx(),{env:{ANTHROPIC_API_KEY:'fixture',AI_COUNCIL_ANTHROPIC_MODEL:model},fetchImpl:f.impl});
+    assert.equal(f.metadata.length,0);assert.equal(f.calls.length,1);
+    assert.equal(f.calls[0].body.model,model);assert.equal(f.calls[0].body.max_tokens,1600);
+    assert.equal(f.calls[0].body.thinking,undefined);assert.equal(f.calls[0].body.output_config,undefined);
+  }
+});
