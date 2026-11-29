@@ -15,10 +15,12 @@ import { entrySignal, ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL,
   VOLATILITY_BREAKOUT_K,
   type EntrySignalId } from './entrySignals';
 import type { Bar } from '../risk/bars';
+import { planEntry, planExits, type EntryInput } from './paperRunner';
+import { PAPER_SWING_RECLAIM, SWING_DAY_MS } from './paperSwingReclaim';
 import type { RegimeView } from '../risk/regime';
 
 const bar = (o: Partial<Bar> & { close: number }): Bar => ({
-  openTime: 0, open: o.open ?? o.close, high: o.high ?? o.close,
+  openTime: o.openTime ?? 0, open: o.open ?? o.close, high: o.high ?? o.close,
   low: o.low ?? o.close, close: o.close, volume: o.volume ?? 100,
 });
 
@@ -56,6 +58,42 @@ export function runEntryBarSignalsTests() {
       const v = entrySignal(id, { trend: 'uptrend', view: view({}), markPrice: 200, bars: few });
       eq(v.side, null, `${id}가 봉 1개로 진입했습니다`);
     }
+  });
+
+  const swingDay = SWING_DAY_MS * 100;
+  const swingBars = [
+    ...Array.from({ length: 20 }, (_, i) => bar({ openTime: swingDay - (21 - i) * SWING_DAY_MS,
+      close: 100, low: 98 })),
+    bar({ openTime: swingDay - SWING_DAY_MS, open: 100, high: 103, low: 97, close: 102 }),
+  ];
+  const swingInput: EntryInput = {
+    regimeStatus: 'ok', regimeReason: '', trend: 'uptrend', symbol: 'BTCUSDT',
+    signal: PAPER_SWING_RECLAIM, bars: swingBars, nowMs: swingDay,
+    markPrice: 100, availableUsd: 1000, openCount: 0, cfg: { leverage: 1 },
+  };
+  test('일봉 저점 회복 스윙은 LONG을 위험 한도 내에서 열고 손절 또는 2R에서 닫는다', () => {
+    const planned = planEntry(swingInput);
+    eq(planned.kind, 'OPEN');
+    eq(planned.side, 'LONG');
+    eq(planned.signalDay, swingDay);
+    assert(Math.abs((planned.quantity ?? 0) * (100 - (planned.stopPrice ?? 0)) - 10) < 0.00001);
+    eq(planned.stopPrice, 96.806);
+    eq(planned.takeProfit, 106.388);
+    const pos = { id: 'swing', symbol: 'BTCUSDT', side: 'LONG' as const, fillPrice: 100,
+      quantity: planned.quantity!, stopLoss: planned.stopPrice!, takeProfit: planned.takeProfit!,
+      liquidationPrice: null, openedAt: swingDay };
+    eq(planExits([pos], 96, swingDay + SWING_DAY_MS)[0].exitReason, 'SL');
+    eq(planExits([pos], 107, swingDay + SWING_DAY_MS)[0].exitReason, 'TP');
+  });
+
+  test('진행 중인 봉·누락 일봉·회복 실패·과다 손절 거리에서 현금 대기한다', () => {
+    const forming = { ...swingBars[20], openTime: swingDay };
+    eq(planEntry({ ...swingInput, bars: [...swingBars.slice(0, 20), forming] }).kind, 'NONE');
+    eq(planEntry({ ...swingInput, bars: swingBars.filter((_, i) => i !== 6) }).kind, 'NONE');
+    eq(planEntry({ ...swingInput, markPrice: 97 }).kind, 'NONE');
+    eq(planEntry({ ...swingInput, markPrice: 106 }).kind, 'NONE');
+    const down = [...swingBars.slice(0, 20), { ...swingBars[20], close: 98 }];
+    eq(planEntry({ ...swingInput, bars: down }).kind, 'NONE');
   });
 
   // ── 거래량 확인 돌파 ──

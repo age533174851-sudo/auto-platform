@@ -79,6 +79,7 @@ export interface RunnerAction {
   takeProfit?: number;
   /** CLOSE */
   positionId?: string;
+  signalDay?: number;
   exitReason?: 'SL' | 'TP' | 'LIQUIDATION' | 'MAX_HOLD';
 }
 
@@ -141,6 +142,7 @@ export interface EntryInput {
   view?: RegimeView | null;
   /** 국면이 쓴 봉 전체. **없으면 null** — 봉이 필요한 전략은 쉰다 */
   bars?: Bar[] | null;
+  nowMs?: number;
   /**
    * 어느 진입 전략으로 판정할지. 없으면 지금까지 돌던 추세 추종이다.
    *
@@ -182,7 +184,7 @@ export function planEntry(i: EntryInput): RunnerAction {
   // 방향은 **전략이** 정한다. 수량·손절·익절은 아래에서 전략과 무관하게
   // 같은 식으로 정한다 — 그래야 전략들의 성적표를 비교할 수 있다.
   const signalId = i.signal ?? DEFAULT_ENTRY_SIGNAL;
-  const sig = entrySignal(signalId, { trend: i.trend, view: i.view, markPrice: i.markPrice, bars: i.bars });
+  const sig = entrySignal(signalId, { trend: i.trend, view: i.view, markPrice: i.markPrice, bars: i.bars, nowMs: i.nowMs });
   if (!sig.side) {
     return { kind: 'NONE',
       reason: signalId === DEFAULT_ENTRY_SIGNAL
@@ -205,7 +207,7 @@ export function planEntry(i: EntryInput): RunnerAction {
   // 배율로 곱해 최대치를 잡지 않는다. "잔고 × 배율"로 크기를 정하면 손절이
   // 얼마나 먼지와 무관하게 같은 수량이 나오고, 그건 위험을 정한 것이 아니다.
   const riskUsd = Number(avail) * (cfg.riskPctPerTrade / 100);
-  const stopDist = price * (cfg.stopPct / 100);
+  const stopDist = sig.stopPrice == null ? price * (cfg.stopPct / 100) : Math.abs(price - sig.stopPrice);
   if (stopDist <= 0) return { kind: 'NONE', reason: '손절 폭이 0입니다' };
   let qty = riskUsd / stopDist;
 
@@ -218,20 +220,22 @@ export function planEntry(i: EntryInput): RunnerAction {
     return { kind: 'NONE', reason: `잔고가 작아 주문 수량이 0입니다 (가용 ${Number(avail).toFixed(2)})` };
   }
 
-  const stopPrice = side === 'LONG'
+  const stopPrice = sig.stopPrice ?? (side === 'LONG'
     ? price * (1 - cfg.stopPct / 100)
-    : price * (1 + cfg.stopPct / 100);
-  const takeProfit = cfg.takeProfitPct > 0
+    : price * (1 + cfg.stopPct / 100));
+  const takeProfit = sig.takeProfit ?? (cfg.takeProfitPct > 0
     ? (side === 'LONG'
         ? price * (1 + cfg.takeProfitPct / 100)
         : price * (1 - cfg.takeProfitPct / 100))
-    : undefined;
+    : undefined);
 
   return {
     kind: 'OPEN', side, quantity: qty,
     stopPrice: Number(stopPrice.toFixed(6)),
     takeProfit: takeProfit != null ? Number(takeProfit.toFixed(6)) : undefined,
-    reason: `${sig.reason} (위험 ${cfg.riskPctPerTrade}% · 손절 ${cfg.stopPct}%)`,
+    ...(sig.signalDay != null ? { signalDay: sig.signalDay } : {}),
+    reason: `${sig.reason} (위험 ${cfg.riskPctPerTrade}% · 손절 ${sig.stopPrice == null
+      ? cfg.stopPct : +(stopDist / price * 100).toFixed(2)}%)`,
   };
 }
 
