@@ -293,3 +293,8 @@ test('pending first submission must win durable CAS before any broker side effec
   assert.equal(f.submits.length,0,'losing state ownership must not submit before discovering the CAS conflict');
   assert.deepEqual(f.state,before);
 });
+test('reserved limit buy rechecks marked name exposure when the quote rises above its old limit',async()=>{
+  const {f,later}=await reserveThirdName();later.quotes.find(q=>q.id==='C').price=140;
+  const r=await f.tick(later);assert.equal(f.submits.length,2);
+  assert.equal(r.code,'RISK_BLOCKED');assert.match(r.reason,/BUY_BUDGET_CHANGED/);
+});

@@ -187,7 +187,8 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
           if (s.sleeve.maxDrawdownPct>=P.maxDrawdownPct)
             return save('RISK_BLOCKED','MAX_DRAWDOWN — 예약 후 낙폭 한도 초과, 신규 전송 보류');
           const {spendable,nameBudget}=buyBudgets(s,s.pending.securityId,target.weight,quote.price);
-          if (s.pending.quantity*s.pending.limitPrice*(1+paperFeeRate(P.feePct))>Math.min(spendable,nameBudget)+1e-7)
+          if (s.pending.quantity*s.pending.limitPrice*(1+paperFeeRate(P.feePct))>Math.min(spendable,nameBudget)+1e-7
+            || s.pending.quantity*quote.price>nameBudget+1e-7)
             return save('RISK_BLOCKED','BUY_BUDGET_CHANGED — 현재 현금·종목 예산으로 예약 주문을 전송할 수 없습니다');
           if (s.pending.quantity*s.pending.limitPrice>quote.averageDailyDollarVolume*P.maxParticipation+1e-7)
             return save('RISK_BLOCKED','LIQUIDITY_CHANGED — 예약 후 유동성 참여 한도 초과');
