@@ -65,7 +65,7 @@ export function runEntryBarSignalsTests() {
     bar({ openTime: swingDay - SWING_DAY_MS, open: 100, high: 103, low: 97, close: 102 }),
   ];
   const swingInput: EntryInput = {
-    regimeStatus: 'ok' as const, trend: 'uptrend' as const, symbol: 'BTCUSDT',
+    regimeStatus: 'ok', regimeReason: '', trend: 'uptrend', symbol: 'BTCUSDT',
     signal: PAPER_SWING_RECLAIM, bars: swingBars, nowMs: swingDay,
     markPrice: 100, availableUsd: 1000, openCount: 0, cfg: { leverage: 1 },
   };
