@@ -6,8 +6,10 @@ import { redact, redactionNotice } from './redact';
 export const staffJson = (body: unknown, status = 200) => Response.json(body, {
   status, headers: { 'Cache-Control': 'no-store' },
 });
-export const feedbackId = (id: unknown): id is string => typeof id === 'string'
-  && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
+// PostgreSQL uuid output is canonical lowercase. Normalize accepted UUIDs once
+// so a retried public request compares equal to its committed row.
+export const feedbackId = (id: unknown): string | null => typeof id === 'string'
+  && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ? id.toLowerCase() : null;
 
 export async function feedbackStaffContext(auth: string | null) {
   const guard = await requireAdmin(auth);
@@ -31,9 +33,10 @@ const MESSAGE_COLUMNS = 'id,report_id,author,internal,body,created_at';
 /** A stable request ID is the existing comment primary key, not a new ledger. */
 export async function saveStaffReply(sb: any, id: string, raw: unknown) {
   const input = raw as { requestId?: unknown; body?: unknown } | null;
+  const requestId = feedbackId(input?.requestId);
   if (!input || typeof input !== 'object' || Array.isArray(input)
     || Object.keys(input).some(k => k !== 'requestId' && k !== 'body')
-    || !feedbackId(input.requestId) || typeof input.body !== 'string'
+    || !requestId || typeof input.body !== 'string'
     || !input.body.trim() || input.body.trim().length > BODY_MAX) {
     return staffJson({ ok: false, message: '답변 내용과 전송 번호를 확인해 주세요' }, 400);
   }
@@ -42,7 +45,6 @@ export async function saveStaffReply(sb: any, id: string, raw: unknown) {
   if (over) return staffJson({ ok: false, message: redactedOverflowMessage(over) }, 400);
   const report = await staffReport(sb, id);
   if (report instanceof Response) return report;
-  const requestId = input.requestId;
   const existing = async () => sb.from('feedback_comments').select(MESSAGE_COLUMNS)
     .eq('id', requestId).maybeSingle();
   const replay = (row: any) => row.report_id === id && row.author === 'STAFF'

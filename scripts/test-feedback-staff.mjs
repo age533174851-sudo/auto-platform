@@ -6,8 +6,8 @@ import { resolve, dirname } from 'node:path';
 
 const require=createRequire(import.meta.url),ts=require('typescript');
 const root=resolve(import.meta.dirname,'..');
-const id='10000000-0000-4000-8000-000000000001';
-const key='20000000-0000-4000-8000-000000000001';
+const id='a0000000-0000-4000-8000-00000000000a';
+const key='b0000000-0000-4000-8000-00000000000b';
 const uid='30000000-0000-4000-8000-000000000001';
 function fixture(options={}) {
   const reports=[{id,user_id:uid,ref:1,title:'문의',status:options.closed?'CLOSED':'RECEIVED'}],comments=[];
@@ -15,7 +15,7 @@ function fixture(options={}) {
   const sb={auth:{getUser:async token=>({data:{user:token==='valid'?{id:uid}:null},error:null})},from(table){
     calls.push(table);let payload,filters=[],orderBy=null,limit=Infinity;
     const rows=()=>table==='profiles'?[{id:uid,role:options.role??'admin'}]:table==='feedback_reports'?reports:comments;
-    const matches=r=>filters.every(([k,v])=>r[k]===v);
+    const matches=r=>filters.every(([k,v])=>['id','report_id','user_id'].includes(k)&&typeof r[k]==='string'&&typeof v==='string'?r[k].toLowerCase()===v.toLowerCase():r[k]===v);
     const read=()=>rows().filter(matches).slice().sort((a,b)=>orderBy?(orderBy.ascending?1:-1)*String(a[orderBy.key]).localeCompare(String(b[orderBy.key])):0).slice(0,limit);
     const query={select(){return query},eq(k,v){filters.push([k,v]);return query},order(k,v){orderBy={key:k,...v};return query},limit(n){limit=n;return query},
       insert(v){payload=v;return query},update(v){payload={update:v};return query},
@@ -23,8 +23,8 @@ function fixture(options={}) {
         if(options.failRead&&payload===undefined&&table!=='profiles')return {data:null,error:{message:'fixture read failed'}};
         if(payload?.update){for(const r of read())Object.assign(r,payload.update);return {data:null,error:null}}
         if(payload){
-          if(comments.some(r=>r.id===payload.id))return {data:null,error:{code:'23505'}};
-          const row={id:payload.id??crypto.randomUUID(),created_at:new Date().toISOString(),...payload};comments.push(row);
+          if(comments.some(r=>r.id.toLowerCase()===String(payload.id).toLowerCase()))return {data:null,error:{code:'23505'}};
+          const row={id:payload.id??crypto.randomUUID(),created_at:new Date().toISOString(),...payload};for(const k of ['id','report_id','user_id'])if(typeof row[k]==='string')row[k]=row[k].toLowerCase();comments.push(row);
           if(lose){lose=false;return {data:null,error:{message:'reply lost after commit'}}}
           return {data:{...row},error:null};
         }
@@ -104,11 +104,18 @@ test('종료된 문의 새 답변은409, 이미 저장한 답변 재확인은200
   f.reports[0].status='RECEIVED';await f.post();f.reports[0].status='CLOSED';assert.equal((await f.post()).status,200);
 });
 test('지원팀 상세에도 내부 메모를 섞지 않는다',async()=>{
-  const f=fixture();await f.post();f.comments.push({id:'internal',report_id:id,author:'STAFF',internal:true,body:'PRIVATE',created_at:'2026-01-01'});
+  const f=fixture();await f.post();f.comments.push({id:'c0000000-0000-4000-8000-00000000000c',report_id:id,author:'STAFF',internal:true,body:'PRIVATE',created_at:'2026-01-01'});
   const r=await f.detail.GET(f.req(),{params:{id}});assert.equal(r.status,200);
   const d=await r.json();assert.equal(d.messages.length,1);assert.ok(d.messages.every(m=>m.body!=='PRIVATE'));
 });
 test('기존 사용자 후속 답장 API와 같은 문의·메시지 장부를 쓴다',async()=>{
   const f=fixture();await f.post();const r=await f.user.POST(f.req({body:'사용자 후속 문의'}),{params:{id}});
   assert.equal(r.status,201);assert.equal(f.comments.length,2);assert.equal(f.comments[1].author,'USER');assert.equal(f.reports.length,1);
+});
+
+test('PostgreSQL UUID 표준화: 허용한 대문자 UUID도 같은 전송을 재확인한다',async()=>{
+  const f=fixture(),input={requestId:key.toUpperCase(),body:'UUID reply'},params={id:id.toUpperCase()};
+  assert.equal((await f.detail.POST(f.req(input),{params})).status,201);
+  const retry=await f.detail.POST(f.req(input),{params});assert.equal(retry.status,200);
+  assert.equal((await retry.json()).replayed,true);assert.equal(f.comments.length,1);assert.equal(f.comments[0].id,key);
 });
