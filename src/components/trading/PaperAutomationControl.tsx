@@ -6,9 +6,11 @@ import {
   refreshStart, refreshOk, refreshFailed, refreshCleared, type RefreshState,
 } from '@/lib/ui/refreshState';
 import { assess } from '@/lib/engine/dataQuality';
+import type { PaperBotRuntime } from '@/lib/engine/paperBotRuntime';
 import type { PaperRunnerStatus } from '@/lib/engine/paperRunnerStatus';
 import { ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL, DEFAULT_ENTRY_SIGNAL, type EntrySignalId } from '@/lib/engine/entrySignals';
 import { derivePaperBotId, DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
+import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
 import { BAR_INTERVALS, BAR_INTERVAL_LABEL, DEFAULT_BAR_INTERVAL, type BarInterval } from '@/lib/risk/bars';
 import { nextRunText, parseAt } from '@/lib/ui/nextRunText';
 import { perfView, type BotPerf } from '@/lib/engine/paperBotPerf';
@@ -38,7 +40,7 @@ interface Status {
     perf?: BotPerf | null;
     evaluation?: { at: string; code: string | null; message: string | null } | null;
     evaluationUnreadable?: boolean;
-    execution?: PaperRunnerStatus }[];
+    execution?: PaperRunnerStatus; runtime?: PaperBotRuntime }[];
 }
 const money = (v: unknown) => v == null || !Number.isFinite(Number(v)) ? '확인 불가' : Number(v).toLocaleString('en-US',{maximumFractionDigits:4});
 const time = (v: string | null | undefined) => v ? new Date(v).toLocaleString('ko-KR') : '아직 없음';
@@ -161,6 +163,7 @@ export function PaperAutomationControl() {
   const warnBots = bots.filter(b => b.signalWarning != null || b.timeframeWarning != null || b.leverageWarning != null).length;
   // 새 봇 이름은 종목·전략에서 만든다. 같은 조합이면 같은 이름이라
   // 같은 봇의 기록이 쪼개지지 않는다. 못 만들면 null이다.
+  const newBotIsSwing = newSignal === PAPER_SWING_RECLAIM;
   const newBotId = derivePaperBotId(newSymbol, newSignal, newTimeframe);
   const newBotExists = newBotId != null && bots.some(b => b.bot_id === newBotId);
   // 주기 수신(15초)으로 본다. 모의 장부라도 **조회 자체는 서버에서 당겨오는
@@ -248,7 +251,7 @@ export function PaperAutomationControl() {
         const pv = perfView(b.perf);
         const blocked = b.execution?.running && Boolean(b.evaluation?.code
           && b.evaluation.code !== 'WAIT' && b.evaluation.code !== 'ENTERED');
-        const active = b.enabled && b.execution?.running && !blocked && !b.evaluationUnreadable;
+        const active = b.enabled && ['WAIT','ENTERED','EVALUATING'].includes(b.runtime?.code ?? '') && !blocked && !b.evaluationUnreadable;
         const stateColor = !b.enabled ? T.muted : active ? T.grn : T.ylw;
         const open = detailOpen === b.bot_id;
         const fills = (status?.positions ?? []).filter(x => x.strategy_id === b.bot_id);
@@ -270,7 +273,7 @@ export function PaperAutomationControl() {
                 background: b.enabled ? `${warn ? T.ylw : stateColor}1A` : 'transparent',
                 border:`1px solid ${warn ? T.ylw : stateColor}`}}>
               {warn ? '⚠ 설정 오류' : !b.enabled ? '■ 정지됨' : b.evaluationUnreadable
-                ? '평가 기록 조회 실패' : active ? '● 최근 평가 확인됨' : blocked ? '진입 보류' : b.execution?.headline ?? '평가 확인 대기'}
+                ? '평가 기록 조회 실패' : b.runtime?.label ?? '평가 확인 대기'}
             </span>
             {/* 환경 배지는 **테두리 모양**으로 구분한다. 상태 배지와 같은
                 모양이면 두 축이 한 종류로 읽힌다. */}
@@ -282,9 +285,11 @@ export function PaperAutomationControl() {
             {!wide && <span style={{...F.numS,marginLeft:'auto',whiteSpace:'nowrap'}}>{b.symbol}</span>}
           </div>
           <div data-testid={`paper-bot-evaluation-${b.bot_id}`} style={{...F.body,color:T.sub}}>
-            마지막 평가 {b.evaluationUnreadable ? '확인 불가' : time(b.evaluation?.at)}
-            {b.evaluation?.code && <div>{b.evaluation.code === 'ENTERED' ? '모의 진입 기록됨'
-              : `${b.evaluation.code}${b.evaluation.message ? ` · ${b.evaluation.message}` : ''}`}</div>}
+            <div data-testid={`paper-bot-runtime-${b.bot_id}`} style={{whiteSpace:'normal',overflowWrap:'anywhere'}} aria-live="polite">
+              <strong>{b.runtime?.label ?? '평가 상태 확인 전'}</strong>
+              <div>마지막 평가: {b.runtime?.code === 'UNKNOWN' ? '확인 불가' : time(b.runtime?.lastEvaluatedAt)}</div>
+              <div>{b.runtime?.reason ?? '봇별 서버 평가 결과를 아직 받지 못했습니다.'}</div>
+            </div>
           </div>
           {/* ② 전략 이름 — 한 줄로 자르고 전체는 title로. 320px에서 긴
               이름이 카드를 세 줄로 밀던 자리다. */}
@@ -390,15 +395,19 @@ export function PaperAutomationControl() {
           <option value="SOLUSDT">SOL / USDT</option>
         </select>
         <select aria-label="새 봇 전략" value={newSignal} disabled={busy}
-          onChange={e=>setNewSignal(e.target.value as EntrySignalId)}>
+          onChange={e=>{
+            const signal = e.target.value as EntrySignalId;
+            setNewSignal(signal);
+            if (signal === PAPER_SWING_RECLAIM) { setNewTimeframe('1d'); setNewLeverage(1); }
+          }}>
           {ENTRY_SIGNAL_IDS.map(id=><option key={id} value={id}>{ENTRY_SIGNAL_LABEL[id]}</option>)}
         </select>
-        <select aria-label="새 봇 봉 주기" value={newTimeframe} disabled={busy}
+        <select aria-label="새 봇 봉 주기" value={newTimeframe} disabled={busy || newBotIsSwing}
           onChange={e=>setNewTimeframe(e.target.value as BarInterval)}>
           {BAR_INTERVALS.map(tf=><option key={tf} value={tf}>{BAR_INTERVAL_LABEL[tf]}</option>)}
         </select>
         <select aria-label="새 봇 배율" data-testid="paper-bot-new-leverage"
-          value={newLeverage} disabled={busy}
+          value={newLeverage} disabled={busy || newBotIsSwing}
           onChange={e=>setNewLeverage(Number(e.target.value))}>
           {BOT_LEVERAGE_CHOICES.map(x=><option key={x} value={x}>{x}배</option>)}
         </select>

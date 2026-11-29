@@ -25,6 +25,10 @@
 name: auto-merge
 
 on:
+  # Required gate must also run on the PR HEAD. The target event remains for
+  # trusted maintenance; the job below always checks out the default branch.
+  pull_request:
+    types: [opened, labeled, unlabeled, synchronize, reopened, ready_for_review, edited]
   # 검사가 끝났을 때. 자동 머지가 실제로 발동하는 주 신호다.
   check_suite:
     types: [completed]
@@ -86,8 +90,11 @@ on:
 #
 # 이 요구는 `scripts/check-workflow-concurrency.mjs` 가 고정한다.
 concurrency:
+  # Keep the PR HEAD gate separate from maintenance events: GitHub otherwise
+  # replaces its pending run before a required check can be reported. Repeated
+  # events of the same kind still serialize; merge/rebase uses expected HEAD CAS.
   group: >-
-    auto-merge-${{ github.event.pull_request.head.sha
+    auto-merge-${{ github.event_name }}-${{ github.event.pull_request.head.sha
     || github.event.check_suite.head_sha
     || github.event.workflow_run.head_sha
     || github.event.sha
