@@ -34,7 +34,10 @@ interface Status {
     /** 이 봇이 거는 배율. 서버가 판정해서 보낸다 — 화면이 계정값을 그리지 않는다 */
     leverage?: number; leverageWarning?: string;
     /** 서버가 실제 체결에서 센 성과. **없으면 null이고 0이 아니다** */
-    perf?: BotPerf | null }[];
+    perf?: BotPerf | null;
+    evaluation?: { at: string; code: string | null; message: string | null } | null;
+    evaluationUnreadable?: boolean;
+    execution?: PaperRunnerStatus }[];
 }
 const money = (v: unknown) => v == null || !Number.isFinite(Number(v)) ? '확인 불가' : Number(v).toLocaleString('en-US',{maximumFractionDigits:4});
 const time = (v: string | null | undefined) => v ? new Date(v).toLocaleString('ko-KR') : '아직 없음';
@@ -242,6 +245,10 @@ export function PaperAutomationControl() {
           atMs: parseAt(b.next_run_at), nowMs,
         });
         const pv = perfView(b.perf);
+        const blocked = b.execution?.running && Boolean(b.evaluation?.code
+          && b.evaluation.code !== 'WAIT' && b.evaluation.code !== 'ENTERED');
+        const active = b.enabled && b.execution?.running && !blocked && !b.evaluationUnreadable;
+        const stateColor = !b.enabled ? T.muted : active ? T.grn : T.ylw;
         const open = detailOpen === b.bot_id;
         const fills = (status?.positions ?? []).filter(x => x.strategy_id === b.bot_id);
         const pnlColor = !pv.measured ? T.muted
@@ -258,10 +265,11 @@ export function PaperAutomationControl() {
             ...(wide ? { flex:'0 0 auto' } : {})}}>
             <span data-testid={`paper-bot-state-${b.bot_id}`}
               style={{...F.btnSm,padding:'2px 7px',borderRadius:R.pill,whiteSpace:'nowrap',
-                color: warn ? T.ylw : b.enabled ? T.grn : T.muted,
-                background: warn ? `${T.ylw}1A` : b.enabled ? `${T.grn}1A` : 'transparent',
-                border:`1px solid ${warn ? T.ylw : b.enabled ? T.grn : T.border}`}}>
-              {warn ? '⚠ 설정 오류' : b.enabled ? '● 실행 중' : '■ 정지됨'}
+                color: warn ? T.ylw : stateColor,
+                background: b.enabled ? `${warn ? T.ylw : stateColor}1A` : 'transparent',
+                border:`1px solid ${warn ? T.ylw : stateColor}`}}>
+              {warn ? '⚠ 설정 오류' : !b.enabled ? '■ 정지됨' : b.evaluationUnreadable
+                ? '평가 기록 조회 실패' : active ? '● 최근 평가 확인됨' : blocked ? '진입 보류' : b.execution?.headline ?? '평가 확인 대기'}
             </span>
             {/* 환경 배지는 **테두리 모양**으로 구분한다. 상태 배지와 같은
                 모양이면 두 축이 한 종류로 읽힌다. */}
@@ -271,6 +279,11 @@ export function PaperAutomationControl() {
               {envView('MOCK').label}
             </span>
             {!wide && <span style={{...F.numS,marginLeft:'auto',whiteSpace:'nowrap'}}>{b.symbol}</span>}
+          </div>
+          <div data-testid={`paper-bot-evaluation-${b.bot_id}`} style={{...F.body,color:T.sub}}>
+            마지막 평가 {b.evaluationUnreadable ? '확인 불가' : time(b.evaluation?.at)}
+            {b.evaluation?.code && <div>{b.evaluation.code === 'ENTERED' ? '모의 진입 기록됨'
+              : `${b.evaluation.code}${b.evaluation.message ? ` · ${b.evaluation.message}` : ''}`}</div>}
           </div>
           {/* ② 전략 이름 — 한 줄로 자르고 전체는 title로. 320px에서 긴
               이름이 카드를 세 줄로 밀던 자리다. */}
