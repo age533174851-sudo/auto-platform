@@ -237,6 +237,11 @@ async function callOpenAI(prompt, model, key, fetchImpl) {
 }
 
 async function callAnthropic(prompt, model, key, fetchImpl) {
+  // Sonnet 5.5 defaults to thinking and rejects type:disabled. This bounded,
+  // tool-free review needs its existing token budget for the visible answer.
+  // https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting
+  const thinking = /^claude-sonnet-5-5(?:-\d{8})?$/.test(model)
+    ? { thinking: { type: 'between_tools' }, output_config: { effort: 'high' } } : {};
   const r = await fetchImpl('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -246,6 +251,7 @@ async function callAnthropic(prompt, model, key, fetchImpl) {
     },
     body: JSON.stringify({
       model, max_tokens: MAX_OUTPUT_TOKENS,
+      ...thinking,
       messages: [{ role: 'user', content: prompt }],
     }),
   });
