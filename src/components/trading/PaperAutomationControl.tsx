@@ -1,5 +1,6 @@
 'use client';
 import React,{ useCallback,useEffect,useState } from 'react';
+import PaperResearchSlots from './PaperResearchSlots';
 import { watchAuthToken } from '@/lib/auth/authToken';
 import {
   refreshStart, refreshOk, refreshFailed, refreshCleared, type RefreshState,
@@ -424,5 +425,6 @@ export function PaperAutomationControl() {
       {' · '}손절 {money(p.stop_loss)} · 익절 {money(p.take_profit)} · 청산가 {money(p.liquidation_price)}
       {p.status==='closed' && <> · 청산 체결가 {money(p.exit_price)} · 실현 손익 {money(p.realized_pnl)} USDT</>}
     </li>)}</ul>
+    <PaperResearchSlots />
   </section>;
 }
