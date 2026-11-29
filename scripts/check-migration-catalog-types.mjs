@@ -77,9 +77,21 @@ function stripSql(src) {
       i += 2; continue;
     }
     if (s[i] === "'") {
-      out += s[i]; i += 1;
-      while (i < s.length && s[i] !== "'") { out += s[i]; i += 1; }
-      out += "'"; i += 1; continue;
+      // **문자열 내용은 가린다 — 값이지 구문이 아니다.**
+      //
+      // 내용을 그대로 남겼더니 문자열 안의 `)`가 괄호 세기에 들어갔다.
+      //   WHERE con.conname <> ')' ) = ARRAY['symbol','user_id']
+      // 이 한 줄 때문에 서브쿼리의 짝이 엉뚱한 자리에서 닫혀 비교를 못 찾고
+      // **거짓 초록**이 됐다. 이 검사의 어떤 규칙도 문자열 **값**을 읽지
+      // 않으므로 가려도 잃는 것이 없다. 길이와 개행은 보존한다.
+      out += "'"; i += 1;
+      while (i < s.length) {
+        if (s[i] === "'" && s[i + 1] === "'") { out += '  '; i += 2; continue; }
+        if (s[i] === "'") { out += "'"; i += 1; break; }
+        out += s[i] === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+      continue;
     }
     out += s[i]; i += 1;
   }
@@ -94,12 +106,22 @@ function stripSql(src) {
  */
 const NAME_COLUMNS = ['attname', 'relname', 'conname', 'nspname', 'proname', 'indexname', 'typname'];
 
-/** 괄호를 세어 `(`의 짝을 찾는다 */
+/**
+ * 괄호를 세어 `(`의 짝을 찾는다.
+ *
+ * `"큰따옴표 식별자"` 안은 건너뛴다 — 내용을 **지우지는 않는다.** 표·칸
+ * 이름은 구문의 일부라서(`array_agg("attname")`도 잡아야 한다) 지우면
+ * 칸을 못 찾는다. 홑따옴표 문자열은 `stripSql`이 이미 가렸다.
+ *
+ * 짝을 못 찾으면 `-1`이고, 호출부는 그것을 **구간 없음**으로 다룬다.
+ */
 function matchParen(src, openIdx) {
   let depth = 0;
   for (let i = openIdx; i < src.length; i += 1) {
-    if (src[i] === '(') depth += 1;
-    else if (src[i] === ')') { depth -= 1; if (depth === 0) return i; }
+    const c = src[i];
+    if (c === '"') { i += 1; while (i < src.length && src[i] !== '"') i += 1; continue; }
+    if (c === '(') depth += 1;
+    else if (c === ')') { depth -= 1; if (depth === 0) return i; }
   }
   return -1;
 }
@@ -111,34 +133,64 @@ function argOf(src, openIdx) {
 }
 
 /**
- * 이 `array_agg(...)`를 감싼 서브쿼리 괄호의 짝 뒤를 돌려준다.
+ * 이 `array_agg(...)`를 감싼 괄호들의 짝 뒤를 **안쪽부터 전부** 돌려준다.
  *
- * **여기서 한 번 뚫렸다.** 처음엔 `array_agg(...)`의 닫는 괄호 **바로 뒤**에
- * 비교가 오는 줄 알고 그 자리만 봤다. 그런데 실제 모양은 이렇다:
+ * **여기서 두 번 뚫렸다.**
  *
- *   AND ( SELECT array_agg(att.attname …)
- *           FROM unnest(con.conkey) … ) = ARRAY['symbol','user_id']
+ *   ① 처음엔 `array_agg(...)`의 닫는 괄호 **바로 뒤**에 비교가 오는 줄
+ *      알고 그 자리만 봤다. 그런데 실제 모양은 사이에 FROM 절이 통째로
+ *      들어간다:
  *
- * 사이에 FROM 절이 통째로 들어간다. 그래서 검사가 비교를 못 찾고 조용히
- * 넘어갔고 — **버그를 그대로 되돌려 넣어도 통과했다.** 감싼 괄호를 거슬러
- * 올라가 그 짝 뒤를 봐야 한다.
+ *        AND ( SELECT array_agg(att.attname …)
+ *                FROM unnest(con.conkey) … ) = ARRAY['symbol','user_id']
+ *
+ *      그래서 감싼 괄호를 거슬러 올라가 그 짝 뒤를 보게 했다.
+ *   ② 그런데 **한 겹만** 올라갔다. 괄호가 두 겹이면
+ *
+ *        WHERE (( SELECT array_agg(att.attname …) FROM … )) = ARRAY[…]
+ *
+ *      한 겹 뒤에는 `)`가 먼저 와서 `^\s*=` 앵커가 막히고, 검사는 비교를
+ *      못 찾고 조용히 넘어갔다 — **버그를 그대로 넣어도 통과했다.**
+ *      실제로 돌려 확인한 거짓 초록이다.
+ *
+ * 그래서 겹 수를 추측하지 않고 **바깥까지 전부** 올라가며 후보를 모은다.
+ * 각 겹의 닫는 괄호는 **빼고** 돌려준다 — 포함하면 `^\s*=`가 그 `)`에
+ * 막힌다(①을 고칠 때 겪었다).
  */
-function afterEnclosing(src, aggStart) {
+function enclosingTails(src, aggStart) {
+  const tails = [];
   let depth = 0;
   for (let i = aggStart - 1; i >= 0; i -= 1) {
-    if (src[i] === ')') depth += 1;
-    else if (src[i] === '(') {
-      if (depth === 0) {
-        const close = matchParen(src, i);
-        // **닫는 괄호는 빼고 돌려준다.** 포함해서 돌려줬더니 뒤에서 쓰는
-        // `^\s*=` 앵커가 그 `)`에 막혀 한 번도 안 맞았다 — 검사가 조용히
-        // 아무것도 안 잡았다.
-        return close < 0 ? '' : src.slice(close + 1);
-      }
-      depth -= 1;
-    }
+    const c = src[i];
+    if (c === ')') { depth += 1; continue; }
+    if (c !== '(') continue;
+    if (depth > 0) { depth -= 1; continue; }
+    const close = matchParen(src, i);
+    if (close < 0) break;             // 짝을 못 찾으면 더 올라가도 의미가 없다
+    tails.push(src.slice(close + 1));
   }
-  return '';
+  return tails;
+}
+
+/**
+ * 집계식 안에서 이 칸이 `name`을 벗어났는가.
+ *
+ * 세 가지 **정당한** 모양을 전부 받는다. 처음에는 `col::text` 하나만
+ * 봤는데, 그것은 아래 둘을 **거짓 빨강**으로 막았다 — 실제로 돌려
+ * 확인했다. 둘 다 `name`을 벗어나므로 막을 이유가 없다:
+ *
+ *   att.attname::text          ← 원래 보던 모양
+ *   (att.attname)::text        ← 괄호가 끼면 못 봤다
+ *   CAST(att.attname AS text)  ← 표준 SQL 캐스트인데 못 봤다
+ *
+ * 캐스트는 **그 칸에 묶어서** 본다. 식 어딘가에 캐스트가 있다는 이유로
+ * 통과시키면, 정렬 쪽 캐스트를 보고 통과시킨 옛 구멍이 되돌아온다.
+ */
+const CAST_TYPE = '(?:text|varchar|character\\s+varying)';
+function castedAway(aggExpr, col) {
+  return new RegExp(`\\b${col}\\s*::\\s*${CAST_TYPE}`, 'i').test(aggExpr)
+    || new RegExp(`\\(\\s*(?:\\w+\\s*\\.\\s*)?${col}\\s*\\)\\s*::\\s*${CAST_TYPE}`, 'i').test(aggExpr)
+    || new RegExp(`\\bCAST\\s*\\(\\s*(?:\\w+\\s*\\.\\s*)?${col}\\s+AS\\s+${CAST_TYPE}\\s*\\)`, 'i').test(aggExpr);
 }
 
 const files = readdirSync(DIR).filter(n => n.endsWith('.sql')).sort();
@@ -166,16 +218,16 @@ for (const name of files) {
     scanned += 1;
 
     // 집계식 안에서 `name`을 벗어났는가. `att.attname::text` 형태를 본다.
-    const casted = new RegExp(`\\b${col}\\s*::\\s*(?:text|varchar|character\\s+varying)`, 'i').test(aggExpr);
+    const casted = castedAway(aggExpr, col);
 
     // 이 array_agg 결과를 `ARRAY[ … ]` 리터럴과 비교하는가.
     //
     // 두 자리를 본다: array_agg의 닫는 괄호 바로 뒤(직접 비교), 그리고
     // 이것을 감싼 서브쿼리 괄호의 짝 뒤(050의 실제 모양).
-    const rightAfter = sql.slice(matchParen(sql, open) + 1);   // array_agg(...) 바로 뒤
-    const afterSubquery = afterEnclosing(sql, m.index);          // 감싼 서브쿼리 뒤
+    const aggClose = matchParen(sql, open);
+    const rightAfter = aggClose < 0 ? '' : sql.slice(aggClose + 1);  // array_agg(...) 바로 뒤
     let cmp = null;
-    for (const after of [rightAfter, afterSubquery]) {
+    for (const after of [rightAfter, ...enclosingTails(sql, m.index)]) {
       const hit = /^\s*(?:=|<>|!=)\s*(ARRAY\s*\[[^\]]*\]\s*(?:::\s*\w+\s*\[\s*\])?)/i.exec(after);
       if (hit) { cmp = hit[1]; break; }
     }
