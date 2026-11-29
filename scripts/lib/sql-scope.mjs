@@ -198,17 +198,64 @@ export function someStatement(sql, re) {
 }
 
 /**
- * **구문에서** 한 문장 안에 맞는 것이 있는가 — 문자열에 적어 둔 글은 세지 않는다.
+ * 문장의 **명령 키워드** — `CREATE` · `ALTER` · `DO` · `UPDATE` …
  *
- * DDL 계약(`CREATE … INDEX`, `FOREIGN KEY …`)은 전부 이쪽을 쓴다. `'…'` 안의
- * 글자로 계약이 성립했다고 적을 수는 없다.
+ * 그 문장이 **무엇을 하는 문장인지**를 정한다. 못 읽으면 `''`를 돌려준다.
+ * 요구 계약에서 `''`는 "맞는 문장이 아니다"로 읽혀 빨개진다 — 모르는 것을
+ * 통과로 적지 않는다. `WITH … UPDATE`처럼 머리가 CTE인 문장도 `''`가 아니라
+ * `WITH`로 읽히므로, 그런 문장으로 계약을 만족시키려면 호출자가 `WITH`를
+ * 명시해야 한다. 좁은 쪽이 안전한 방향이다.
+ */
+export function statementCommand(statement) {
+  const m = /^[A-Za-z_]+/.exec(stripSqlComments(String(statement ?? '')).trim());
+  return m ? m[0].toUpperCase() : '';
+}
+
+/**
+ * **그 일을 할 수 있는 문장 안에서** 구문에 맞는 것이 있는가.
+ *
+ * 세 관문을 동시에 통과해야 계약이 성립한다:
+ *
+ *   ① 한 **문장** 안에 있어야 한다 — 조각을 여러 문장에서 집어 오지 못한다.
+ *   ② `'…'` 문자열 **밖**이어야 한다 — 적어 둔 글은 구문이 아니다.
+ *   ③ 문장의 **명령**이 `commands` 안에 있어야 한다 — `SELECT`는 인덱스를
+ *      만들지 않는다.
+ *
+ * ③이 왜 따로 필요한가 (검토에서 들어온 반례, 재현해서 쟀다):
+ *
+ *     SELECT $fixture$CREATE UNIQUE INDEX … WHERE is_default$fixture$;
+ *
+ * 달러 인용 본문은 **코드로 남긴다** — plpgsql 본문에 진짜 DDL이 들어 있고
+ * (`081`의 `DO $$ … ALTER TABLE … FOREIGN KEY … $$`), 일괄로 가리면 그 계약이
+ * 조용히 통과한다. 그래서 ②만으로는 위 한 줄을 막지 못한다. 막는 것은
+ * **문장의 명령**이다. 실제 인덱스 문장을 1개 제거하고 위 한 줄만 넣었을 때
+ * 고치기 전 검사기는 `rc=0`이었다.
+ *
+ * `commands`는 선택이 아니라 **필수**다. 빠뜨리면 `TypeError`로 시끄럽게
+ * 죽는다 — DDL 계약을 쓰면서 "무엇이 이것을 만족시킬 수 있는가"를 적지
+ * 않고 넘어갈 수 없게 한다. 동적 DDL 때문에 `DO`를 함께 넣는 자리가 많다.
+ *
+ * 남는 한계 (닫혔다고 적지 않는다):
+ *   · `EXECUTE 'CREATE …'`처럼 홑따옴표 안의 동적 DDL은 ②에 가려 **맞지
+ *     않는다** → 요구 계약에서는 빨강, 즉 안전한 방향이다. 이 저장소에
+ *     그 형태가 실제로 있다(`081:103` `EXECUTE format('ALTER TABLE …')`),
+ *     다만 5개 계약 중 어느 것도 그 문장을 겨냥하지 않아 지금 노출은 0이다.
+ *   · `DO $$ … RAISE NOTICE $x$CREATE UNIQUE INDEX …$x$ … $$;`처럼 **DO 본문
+ *     안에 중첩 달러 인용**으로 적어 둔 글은 ③을 통과한다. 본문을 가리지
+ *     않기로 한 대가다. 측정하지 않은 것을 막았다고 적지 않는다.
  *
  * `someStatement()`는 남겨 둔다 — 문자열 **내용**을 봐야 하는 판정(값이
  * 무엇인지 보는 것)에는 그쪽이 맞고, `--`가 주석인지 값인지 가리는 대조도
  * 그쪽으로 잰다.
+ *
+ * @param {string} sql
+ * @param {string[]} commands  이 계약을 만족시킬 수 있는 명령들 (`['CREATE','DO']`)
+ * @param {RegExp} re
  */
-export function someCodeStatement(sql, re) {
+export function someCommandStatement(sql, commands, re) {
+  const allow = new Set(commands.map((c) => String(c).toUpperCase()));
   return sqlStatements(sql).some((st) => {
+    if (!allow.has(statementCommand(st))) return false;
     re.lastIndex = 0;
     return re.test(maskSqlStrings(st));
   });
@@ -244,22 +291,54 @@ export function selfTest() {
       "SELECT 'it''s; here' AS a; SELECT 2;",
       /'it''s; here' AS a/, true],
   ];
-  // ── 구문 전용 판정: 문자열에 적어 둔 계약은 계약이 아니다 ──
+  // ── 구문 + 명령 판정: 적어 둔 글도, 그 일을 못 하는 문장도 계약이 아니다 ──
   //
-  // 검토에서 들어온 반례 세 대조를 여기 박아 둔다.
-  const codeCases = [
+  // 검토에서 들어온 반례를 전부 여기 박아 둔다. [설명, SQL, 명령, 정규식, 기대]
+  const IDX = /CREATE UNIQUE INDEX[\s\S]*?paper_accounts[\s\S]*?\(user_id\)[\s\S]*?WHERE is_default/i;
+  const DOLLAR_SELECT =
+    'SELECT $fixture$CREATE UNIQUE INDEX IF NOT EXISTS paper_accounts_one_default_per_user'
+    + ' ON public.paper_accounts (user_id) WHERE is_default$fixture$;';
+  const commandCases = [
     ['실제 문장이면 맞다',
       'CREATE UNIQUE INDEX i ON public.paper_accounts (user_id) WHERE is_default;',
-      /CREATE UNIQUE INDEX[\s\S]*?paper_accounts[\s\S]*?\(user_id\)[\s\S]*?WHERE is_default/i, true],
-    ['문자열 안에 적어 둔 것은 아니다',
+      ['CREATE'], IDX, true],
+    ['홑따옴표 문자열 안에 적어 둔 것은 아니다 (같은 명령을 허용해도)',
       "SELECT 'CREATE UNIQUE INDEX i ON public.paper_accounts (user_id) WHERE is_default';",
-      /CREATE UNIQUE INDEX[\s\S]*?paper_accounts[\s\S]*?\(user_id\)[\s\S]*?WHERE is_default/i, false],
+      ['SELECT'], IDX, false],
     ['달러 인용 본문은 코드다 — 가리지 않는다',
       'CREATE FUNCTION f() RETURNS void AS $$ BEGIN IF is_default THEN ELSE p_x; END IF; END $$ LANGUAGE plpgsql;',
-      /is_default[\s\S]*?ELSE[\s\S]*?p_x/i, true],
+      ['CREATE'], /is_default[\s\S]*?ELSE[\s\S]*?p_x/i, true],
     ['인용 식별자는 구문이다 — 가리지 않는다',
       'CREATE UNIQUE INDEX i ON public."paper_accounts" (user_id) WHERE is_default;',
-      /paper_accounts/i, true],
+      ['CREATE'], /paper_accounts/i, true],
+    // ↓ 검토 반례: 달러 인용 SELECT. 문자열 가리기로는 못 막는다.
+    ['달러 인용 SELECT는 인덱스를 만들지 않는다',
+      DOLLAR_SELECT, ['CREATE', 'DO'], IDX, false],
+    ['대조 — 그 SELECT를 막는 것은 명령 관문뿐이다 (SELECT를 허용하면 맞는다)',
+      DOLLAR_SELECT, ['SELECT'], IDX, true],
+    // ↓ 진짜 DDL이 달러 인용 본문에 있는 형태 (081의 FK가 이 모양이다)
+    ['DO 본문의 실제 DDL은 계약이다',
+      'DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint) THEN'
+      + ' ALTER TABLE public.paper_positions ADD CONSTRAINT c'
+      + ' FOREIGN KEY (paper_account_id, user_id)'
+      + ' REFERENCES public.paper_accounts (id, user_id); END IF; END $$;',
+      ['DO'],
+      /FOREIGN KEY \(paper_account_id, user_id\)[\s\S]*?REFERENCES[\s\S]*?paper_accounts \(id, user_id\)/i,
+      true],
+    ['명령이 다르면 아니다 — COMMENT는 인덱스를 만들지 않는다',
+      "COMMENT ON TABLE public.paper_accounts IS 'CREATE UNIQUE INDEX … WHERE is_default';",
+      ['CREATE', 'DO'], IDX, false],
+    // ↓ 머리를 못 읽는 문장은 통과가 아니다 (좁은 쪽 = 안전한 방향)
+    ['CTE로 시작하는 문장은 UPDATE 허용만으로는 맞지 않는다',
+      'WITH x AS (SELECT 1) UPDATE public.paper_positions SET paper_account_id = NULL;',
+      ['UPDATE'], /UPDATE public\.paper_positions[\s\S]*?SET paper_account_id/i, false],
+  ];
+  // 명령 키워드 자체도 센다
+  const cmdReads = [
+    ['CREATE UNIQUE INDEX i ON t (c);', 'CREATE'],
+    ['-- CREATE\nDO $$ BEGIN END $$;', 'DO'],
+    ['   \n  update t set c = 1;', 'UPDATE'],
+    ['(SELECT 1);', ''],
   ];
   let pass = 0;
   const bad = [];
@@ -268,13 +347,18 @@ export function selfTest() {
     if (got === want) pass += 1;
     else bad.push(`${label}: ${got} (기대 ${want})`);
   }
-  for (const [label, sql, re, want] of codeCases) {
-    const got = someCodeStatement(sql, re);
+  for (const [label, sql, commands, re, want] of commandCases) {
+    const got = someCommandStatement(sql, commands, re);
     if (got === want) pass += 1;
-    else bad.push(`[구문] ${label}: ${got} (기대 ${want})`);
+    else bad.push(`[구문·명령] ${label}: ${got} (기대 ${want})`);
+  }
+  for (const [sql, want] of cmdReads) {
+    const got = statementCommand(sql);
+    if (got === want) pass += 1;
+    else bad.push(`[명령] ${JSON.stringify(sql)}: ${JSON.stringify(got)} (기대 ${JSON.stringify(want)})`);
   }
   // 문장 쪼개기 자체도 센다
   const n = sqlStatements('SELECT 1; SELECT 2; CREATE FUNCTION f() AS $$ a; b; $$ LANGUAGE sql;').length;
   if (n === 3) pass += 1; else bad.push(`문장 수 ${n} (기대 3)`);
-  return { pass, total: cases.length + codeCases.length + 1, bad };
+  return { pass, total: cases.length + commandCases.length + cmdReads.length + 1, bad };
 }

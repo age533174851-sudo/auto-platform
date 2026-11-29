@@ -32,7 +32,8 @@ import {
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import {
-  someStatement, someCodeStatement, maskSqlStrings, sqlStatements, stripSqlComments, selfTest,
+  someStatement, someCommandStatement, statementCommand,
+  maskSqlStrings, sqlStatements, stripSqlComments, selfTest,
 } from './lib/sql-scope.mjs';
 
 const REPO = join(dirname(new URL(import.meta.url).pathname), '..');
@@ -195,6 +196,47 @@ test('반례 대조 ③ — 지운 뒤 SELECT 문자열만 더해도 잡는다 (
   assert.match(out, /기본 계좌가 둘이 되는 것을 DB가 막지 않습니다/);
 });
 
+// ── 구멍 ④: 달러 인용 문자열에 적어 둔 계약 ──
+//
+// 같은 검토의 **후속** 반례다. 홑따옴표는 `maskSqlStrings()` 가 가렸지만
+// 달러 인용은 **일부러 코드로 남긴다** — plpgsql 본문에 진짜 DDL 이 들어
+// 있어서(`081` 의 FK 가 `DO $$ … ALTER TABLE … $$` 모양이다) 일괄로 가리면
+// 그 계약이 조용히 통과한다. 그래서 문자열 가리기로는 아래 한 줄을 막지
+// 못한다. 막는 것은 **문장의 명령**이다 — `SELECT` 는 인덱스를 만들지 않는다.
+const DOLLAR_DDL = 'SELECT $fixture$CREATE UNIQUE INDEX IF NOT EXISTS '
+  + IDX + ' ON public.paper_accounts (user_id) WHERE is_default$fixture$;';
+
+test('반례 대조 ④ — 지운 뒤 달러 인용 SELECT 를 더해도 잡는다 (rc=1)', () => {
+  const { rc, out } = sandbox((edit) => edit((s) => {
+    const gone = dropIndex(s);
+    const withDollar = `${gone}\n${DOLLAR_DDL}\n`;
+    const real = withDollar.split('\n').filter((l) => /^CREATE UNIQUE INDEX/i.test(l)).length;
+    assert.equal(real, 0, '실제 인덱스 문장이 남아 있다 — 반례가 성립하지 않는다');
+    return withDollar;
+  }));
+  assert.equal(rc, 1,
+    '달러 인용 문자열에 적어 둔 DDL이 계약을 대신했다 — 인덱스가 없는데 CI가 초록이다');
+  assert.match(out, /기본 계좌가 둘이 되는 것을 DB가 막지 않습니다/);
+});
+
+test('대조 — 그 한 줄을 막는 것은 명령 관문뿐이다 (문자열 가리기로는 못 막는다)', () => {
+  const re = new RegExp(`CREATE UNIQUE INDEX[\\s\\S]*?paper_accounts[\\s\\S]*?\\(user_id\\)[\\s\\S]*?WHERE is_default`, 'i');
+  // 명령을 `SELECT` 로 허용하면 맞는다 → 가리기가 막은 것이 아니다
+  assert.equal(someCommandStatement(DOLLAR_DDL, ['SELECT'], re), true,
+    '달러 인용 본문이 가려졌다 — plpgsql 계약이 조용히 통과하게 된다');
+  // 검사기가 쓰는 명령 집합에서는 맞지 않는다 → 이 관문이 유일한 관문이다
+  assert.equal(someCommandStatement(DOLLAR_DDL, ['CREATE', 'DO'], re), false);
+});
+
+test('명령 키워드를 실제로 읽는다 — 못 읽으면 통과로 적지 않는다', () => {
+  assert.equal(statementCommand('CREATE UNIQUE INDEX i ON t (c);'), 'CREATE');
+  assert.equal(statementCommand('-- CREATE\nDO $$ BEGIN END $$;'), 'DO', '주석을 명령으로 읽었다');
+  assert.equal(statementCommand('  \n  update t set c = 1;'), 'UPDATE');
+  assert.equal(statementCommand('(SELECT 1);'), '', '머리를 못 읽으면 빈 문자열이어야 한다');
+  // 빈 문자열은 어떤 명령 목록에도 들지 않는다 → 요구 계약은 빨개진다
+  assert.equal(someCommandStatement('(SELECT 1);', ['SELECT'], /SELECT 1/), false);
+});
+
 // ── 가리는 것과 남기는 것 ──
 test('문자열 내용만 가린다 — 길이와 개행은 보존한다', () => {
   const sql = "SELECT 'abc', x;";
@@ -207,20 +249,20 @@ test('문자열 내용만 가린다 — 길이와 개행은 보존한다', () =>
 
 test('달러 인용 본문은 가리지 않는다 — plpgsql 은 코드다', () => {
   const sql = 'CREATE FUNCTION f() RETURNS void AS $$ BEGIN IF is_default THEN ELSE p_paper_account_id; END IF; END $$ LANGUAGE plpgsql;';
-  assert.equal(someCodeStatement(sql, /is_default[\s\S]*?ELSE[\s\S]*?p_paper_account_id/i), true,
+  assert.equal(someCommandStatement(sql, ['CREATE'], /is_default[\s\S]*?ELSE[\s\S]*?p_paper_account_id/i), true,
     '달러 인용 본문을 가려서 plpgsql 규칙이 조용히 통과하게 됐다');
 });
 
 test('인용 식별자는 가리지 않는다 — 표 이름은 구문이다', () => {
-  assert.equal(someCodeStatement(
+  assert.equal(someCommandStatement(
     'CREATE UNIQUE INDEX i ON public."paper_accounts" (user_id) WHERE is_default;',
-    /paper_accounts/i), true);
+    ['CREATE'], /paper_accounts/i), true);
 });
 
 test('someStatement 는 문자열 내용을 그대로 본다 — 둘을 섞지 않는다', () => {
   // `--` 가 주석인지 값인지 가리는 대조는 이쪽으로 잰다.
   assert.equal(someStatement("INSERT INTO t (c) VALUES ('a -- b');", /VALUES \('a -- b'\)/), true);
-  assert.equal(someCodeStatement("INSERT INTO t (c) VALUES ('a -- b');", /VALUES \('a -- b'\)/), false,
+  assert.equal(someCommandStatement("INSERT INTO t (c) VALUES ('a -- b');", ['INSERT'], /VALUES \('a -- b'\)/), false,
     '구문 전용 판정이 문자열 내용을 봤다');
 });
 
@@ -259,8 +301,12 @@ test('SQL 판정은 공용 모듈을 쓴다 — 원문 글자를 그대로 보�
     '`.sql` 을 읽을 때 주석을 벗기지 않는다');
   // **구문 전용** 판정을 쓴다. `someStatement()`(문자열 내용을 보는 쪽)로
   // DDL 계약을 보면 문자열에 적어 둔 글이 계약을 대신한다 — 위 반례 대조 ③.
-  const wrapped = (code.match(/someCodeStatement\(/g) || []).length;
-  assert.ok(wrapped >= 5, `someCodeStatement 로 감싼 자리가 ${wrapped}곳뿐이다 (5곳 기대)`);
+  const wrapped = (code.match(/someCommandStatement\(/g) || []).length;
+  assert.ok(wrapped >= 5, `someCommandStatement 로 감싼 자리가 ${wrapped}곳뿐이다 (5곳 기대)`);
+  // 약한 쪽을 남겨 두지 않았다 — `someCodeStatement` 는 삭제했고, 명령 목록은
+  // 선택이 아니라 필수다. 빠뜨리면 `TypeError` 로 시끄럽게 죽는다.
+  assert.doesNotMatch(code, /someCodeStatement\(/,
+    '명령 관문이 없는 옛 판정이 남아 있다');
   assert.doesNotMatch(code, /[^e]someStatement\(s[,)]/,
     'DDL 계약을 문자열 내용까지 보는 someStatement 로 판정하는 자리가 남아 있다');
 });

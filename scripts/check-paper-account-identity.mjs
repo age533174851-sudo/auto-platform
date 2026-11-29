@@ -27,7 +27,7 @@
 //   · 거짓 초록 — 그 정규식의 네 조각을 **서로 무관한 네 문장**에서 하나씩
 //     집어 와도 맞았다. 어느 문장도 그 인덱스를 만들지 않는데 초록이다.
 //
-// 그래서 `scripts/lib/sql-scope.mjs`의 `someCodeStatement()`로 **한 문장의
+// 그래서 `scripts/lib/sql-scope.mjs`의 `someCommandStatement()`로 **한 문장의
 // 구문에서** 맞는지 본다. 그 모듈이 주석을 벗기고 문장으로 쪼개고(문자열·인용
 // 식별자·달러 인용 안의 세미콜론은 경계가 아니다 — plpgsql 본문이 쪼개지면 안
 // 된다) **문자열 리터럴의 내용을 가린다.**
@@ -48,7 +48,7 @@
 // 않는다.** SQL 계약(복합 외래키·부분 유니크·정산이 포지션을 따라감)은
 // 여기서 본다.
 import { readFileSync, existsSync } from 'node:fs';
-import { someCodeStatement, stripSqlComments, selfTest as sqlScopeSelfTest } from './lib/sql-scope.mjs';
+import { someCommandStatement, stripSqlComments, selfTest as sqlScopeSelfTest } from './lib/sql-scope.mjs';
 
 const fails = [];
 const notes = [];
@@ -81,7 +81,7 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
     // **사용자당 기본 계좌는 최대 하나.** 코드가 실수해도 두 개가 될 수
     // 없어야 한다 — 부분 유니크 인덱스가 그것만 DB에서 막는다.
     // **0개는 이 인덱스가 막지 못한다.** 그쪽은 아래 규칙 2.5/2.6/2.7이 본다.
-    if (!someCodeStatement(s, /CREATE UNIQUE INDEX[\s\S]*?paper_accounts[\s\S]*?\(user_id\)[\s\S]*?WHERE is_default/i)) {
+    if (!someCommandStatement(s, ['CREATE', 'DO'], /CREATE UNIQUE INDEX[\s\S]*?paper_accounts[\s\S]*?\(user_id\)[\s\S]*?WHERE is_default/i)) {
       fail('기본 계좌가 둘이 되는 것을 DB가 막지 않습니다 (부분 유니크 인덱스 없음)');
     } else notes.push('기본 계좌 2개 이상 — 부분 유니크 인덱스가 막는다 (0개는 못 막는다)');
 
@@ -96,7 +96,7 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
     //
     // `paper_account_id` 하나만 두면 계좌 id만 알면 남의 계좌에 포지션을
     // 붙일 수 있다. 서비스 계층 검사 하나에 기대지 않는다.
-    if (!someCodeStatement(s, /FOREIGN KEY \(paper_account_id, user_id\)[\s\S]*?REFERENCES[\s\S]*?paper_accounts \(id, user_id\)/i)) {
+    if (!someCommandStatement(s, ['ALTER', 'CREATE', 'DO'], /FOREIGN KEY \(paper_account_id, user_id\)[\s\S]*?REFERENCES[\s\S]*?paper_accounts \(id, user_id\)/i)) {
       fail('포지션의 복합 외래키가 없습니다 — 다른 사용자 계좌에 붙일 수 있습니다');
     } else notes.push('cross-user binding은 복합 외래키가 DB에서 막는다');
 
@@ -104,7 +104,7 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
     if (!/UPDATE public\.paper_accounts SET is_default = TRUE/i.test(s)) {
       fail('기존 계좌를 기본 계좌로 표시하는 backfill이 없습니다');
     }
-    if (!someCodeStatement(s, /UPDATE public\.paper_positions[\s\S]*?SET paper_account_id/i)) {
+    if (!someCommandStatement(s, ['UPDATE', 'DO'], /UPDATE public\.paper_positions[\s\S]*?SET paper_account_id/i)) {
       fail('기존 포지션의 계좌 backfill이 없습니다');
     } else notes.push('기존 계좌·포지션 backfill 있음');
   }
@@ -125,12 +125,12 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
     else notes.push(`계좌 인자는 전부 기본값 NULL (${defaults}곳) — 기존 호출 호환`);
 
     // 지정 안 하면 기본 계좌로
-    if (!someCodeStatement(s, /is_default[\s\S]*?ELSE[\s\S]*?p_paper_account_id/i)) {
+    if (!someCommandStatement(s, ['CREATE', 'DO'], /is_default[\s\S]*?ELSE[\s\S]*?p_paper_account_id/i)) {
       fail('계좌를 지정하지 않았을 때 기본 계좌로 가는 분기가 없습니다');
     }
 
     // **소유자까지 함께 본다.** 남의 계좌 id를 넣어도 못 찾아야 한다.
-    if (!someCodeStatement(s, /WHERE a\.user_id = p_user_id[\s\S]*?p_paper_account_id/i)) {
+    if (!someCommandStatement(s, ['CREATE', 'DO'], /WHERE a\.user_id = p_user_id[\s\S]*?p_paper_account_id/i)) {
       fail('RPC가 계좌를 고를 때 소유자를 함께 보지 않습니다');
     } else notes.push('RPC가 소유자까지 함께 보고 계좌를 고른다');
 
@@ -294,7 +294,7 @@ const MIG_RPC = 'supabase/migrations/082_paper_rpc_account_id.sql';
   const st = sqlScopeSelfTest();
   if (st.pass !== st.total) {
     for (const b of st.bad) fail(`SQL 범위 판단 자기 점검 실패: ${b}`);
-  } else notes.push(`SQL 범위 판단 자기 점검 ${st.pass}/${st.total} (주석·문장 경계)`);
+  } else notes.push(`SQL 범위 판단 자기 점검 ${st.pass}/${st.total} (주석·문장·문자열·명령)`);
 }
 
 console.log('모의 계좌 정체 확인');
