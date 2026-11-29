@@ -229,3 +229,12 @@ test('malformed recovery fields are rejected before a pending or cleanup action 
   const s=opened();change(s);assert.match(decide(s,market(1)).decision.reason,/STATE_REQUIRED/);
  }
 });
+test('partial risk exit then cancelled remainder never reopens building when entry facts recover',()=>{
+ let s=decide(opened(),market(1,{price:90,thesisValid:false})).state;
+ const partial=report(s,{status:'PARTIAL',filled:2});partial.fee=2*partial.averagePrice*P.feeRate;
+ const filled=ack(s,partial);assert.equal(filled.code,'PARTIAL');s=filled.state;
+ const cancelled=ack(s,report(s,{status:'CANCELLED',filled:2,averagePrice:partial.averagePrice,fee:partial.fee}));
+ assert.equal(cancelled.code,'CANCELLED');s=cancelled.state;
+ const resumed=decide(s,market(2));assert.equal(resumed.decision.kind,'EXIT');
+ assert.equal(resumed.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);assert.equal(resumed.state.entries,s.entries);
+});
