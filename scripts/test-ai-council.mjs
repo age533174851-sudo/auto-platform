@@ -20,7 +20,14 @@ const KEYS = { OPENAI_API_KEY: 'k-openai', ANTHROPIC_API_KEY: 'k-anthropic', GEM
 /** 부른 횟수를 세는 가짜 fetch. 본문은 공급자 모양에 맞춰 돌려준다 */
 function fakeFetch(opts = {}) {
   const calls = [];
+  const metadata = [];
   const impl = async (url, init) => {
+    if (!init?.method && String(url).includes('/models?')) {
+      metadata.push(String(url));
+      return { ok:true, status:200, json:async()=>String(url).includes('anthropic.com')
+        ? {data:[{id:'claude-sonnet-fixture'}]}
+        : {models:[{name:'models/gemini-fixture-flash',supportedGenerationMethods:['generateContent']}]} };
+    }
     calls.push({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')) });
     if (opts.failFor && opts.failFor(String(url))) {
       return { ok: false, status: 400, json: async () => ({ error: { message: '가짜 거절' } }) };
@@ -34,7 +41,7 @@ function fakeFetch(opts = {}) {
     }
     return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text }] } }] }) };
   };
-  return { impl, calls };
+  return { impl, calls, metadata };
 }
 
 const ctx = () => ({ title: 't', sha: 'abc', description: '', diff: 'diff' });
@@ -252,4 +259,37 @@ test('fixture ⑧ PR 본문이 비어도 터지지 않는다', () => {
   assert.equal(fixture.description, '');
   assert.deepEqual(fixture.files, []);
   assert.match(fixture.title, /^#\?/, '번호를 모르면 ? 로 적는다 — 0이나 1로 지어내지 않는다');
+});
+
+
+test('퇴역 기본 ID 대신 실제 Sonnet/Flash 목록을 한 번 읽고 생성 상한을 유지한다', async () => {
+  const f=fakeFetch();
+  const out=await runCouncil(ctx(),{env:{...KEYS},fetchImpl:f.impl});
+  assert.equal(f.metadata.length,2);
+  assert.equal(f.calls.length,6,'생성 요청은 기존 3자리×2라운드 상한 그대로');
+  for (const r of out.rounds) {
+    assert.equal(r.results.find(x=>x.id==='claude').model,'claude-sonnet-fixture');
+    assert.equal(r.results.find(x=>x.id==='gemini').model,'gemini-fixture-flash');
+  }
+  assert.ok(f.calls.filter(x=>x.url.includes('anthropic.com')).every(x=>x.body.max_tokens===1600));
+  assert.ok(f.calls.filter(x=>x.url.includes('generativelanguage')).every(x=>x.body.generationConfig.maxOutputTokens===1600));
+});
+
+test('명시 모델은 바꾸거나 새 모델을 찾아 재시도하지 않는다', async () => {
+  const f=fakeFetch({failFor:()=>true});
+  const out=await runCouncil(ctx(),{env:{ANTHROPIC_API_KEY:'fixture',AI_COUNCIL_ANTHROPIC_MODEL:'explicit-retired'},fetchImpl:f.impl});
+  assert.equal(f.metadata.length,0);assert.equal(f.calls.length,1);
+  assert.equal(out.rounds[0].results[0].model,'explicit-retired');
+  assert.ok(out.rounds[0].results[0].error);
+});
+
+test('목록 실패·지원 계열 없음은 생성하지 않고 실패를 보고한다', async () => {
+  for (const provider of ['claude','gemini']) for (const ok of [true,false]) {
+    const calls=[];
+    const fetchImpl=async (_url,init)=>{calls.push(init.method);
+      return {ok,status:ok?200:403,json:async()=>({data:[{id:'claude-opus-fixture'}],models:[{name:'models/gemini-pro',supportedGenerationMethods:['generateContent']}],error:{message:'fixture denied'}})};};
+    const out=await runCouncil(ctx(),{env:{[provider==='claude'?'ANTHROPIC_API_KEY':'GEMINI_API_KEY']:'fixture'},fetchImpl});
+    assert.deepEqual(calls,[undefined]);assert.equal(out.rounds.length,1);
+    assert.ok(out.rounds[0].results[0].error);assert.equal(out.rounds[0].results[0].text,undefined);
+  }
 });
