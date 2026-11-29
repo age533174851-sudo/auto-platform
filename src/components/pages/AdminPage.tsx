@@ -83,6 +83,8 @@ function AdminPage() {
         </div>
       </div>
 
+      <a href="/support/staff" style={{display:'inline-flex',alignItems:'center',minHeight:44,color:T.acl,fontWeight:700,marginBottom:12}}>지원팀 문의 답변</a>
+
       {/* Tab bar */}
       <div style={{display:'flex',gap:4,overflowX:'auto',marginBottom:12,paddingBottom:2}}>
         {TABS.map(tb=>(
