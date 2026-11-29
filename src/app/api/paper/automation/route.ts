@@ -41,7 +41,7 @@ export async function GET(req: NextRequest) {
     // 예전 화면이 깨지지 않는다.
     // `config`까지 읽는다 — 봇이 **어느 전략으로** 도는지는 화면이 꼭 알아야
     // 한다. 이름만 보여 주면 역추세 봇인지 돌파 봇인지 구분할 수 없다.
-    sb.from('paper_automation_settings').select('bot_id,enabled,symbol,interval_seconds,config,next_run_at,updated_at')
+    sb.from('paper_automation_settings').select('bot_id,generation,enabled,symbol,interval_seconds,config,next_run_at,updated_at')
       .eq('user_id',uid).order('bot_id'),
   ]);
   // **`bots.error`도 본다.** 보지 않으면 `bots.data`가 null이 되고, 아래
@@ -62,16 +62,22 @@ export async function GET(req: NextRequest) {
     .in('strategy_id',bots.data.map((b:any)=>String(b.bot_id)).concat(DEFAULT_PAPER_BOT))
     .order('opened_at',{ascending:false}).limit(10) : { data:[],error:null };
   if (positions.error) return json({ok:false,error:'positions_unreadable',message:'모의 체결 이력을 읽지 못했습니다'},503);
-  // ── 누가 이 회차를 깨우는가 ──
-  //
-  // 모의 자동매매를 깨우는 것은 **Fly 워커 하나뿐**이다
-  // (`worker/src/index.ts` → `/api/paper/exit-monitor` → `runDuePaperAutomation`).
-  // `vercel.json`의 cron에도, GitHub Actions cron에도 이 경로를 부르는 것이
-  // 없다. 워커가 꺼져 있으면 봇을 켜 두어도 **한 건도 돌지 않는데**, 화면은
-  // "반복 실행 중"까지만 말했다.
-  //
-  // **이 조회가 실패해도 503으로 만들지 않는다.** 나머지 화면은 그대로
-  // 쓸모 있고, 못 읽은 사실은 판정기가 `RUNNER_UNKNOWN`으로 적는다.
+  // Fly와 GitHub Actions 모두 PAPER 회차를 깨운다.
+  const completed = new Map<string, { at: string; code: string | null; message: string | null } | null>();
+  const unreadable = new Set<string>();
+  await Promise.all(bots.data.map(async (bot: { bot_id: string; generation: number }) => {
+    try {
+      const latest = await sb.from('paper_automation_runs').select('finished_at,result')
+        .eq('user_id',uid).eq('bot_id',bot.bot_id).eq('generation',bot.generation)
+        .eq('state','DONE').order('created_at',{ascending:false}).limit(1).maybeSingle();
+      if (latest.error) { unreadable.add(bot.bot_id); return; }
+      completed.set(bot.bot_id, latest.data ? {
+        at: latest.data.finished_at,
+        code: latest.data.result?.code ?? null,
+        message: latest.data.result?.message ?? null,
+      } : null);
+    } catch { unreadable.add(bot.bot_id); }
+  }));
   let beat: any = null, heartbeatReadFailed = false;
   try {
     const hb = await sb.from('worker_heartbeat')
@@ -87,7 +93,8 @@ export async function GET(req: NextRequest) {
     enabledBots: enabledBotRows.length,
     workerLastSeen: beat?.last_seen ?? null,
     heartbeatReadFailed,
-    lastRunAt: runs.data[0]?.created_at ?? null,
+    lastRunAt: enabledBotRows.map((b: { bot_id: string }) => completed.get(b.bot_id)?.at ?? '').sort().at(-1) || null,
+    allowScheduledFallback: true,
     shortestIntervalSec: intervals.length ? Math.min(...intervals) : null,
   });
   const { id: _accountId,...accountView } = account.data ?? {};
@@ -124,9 +131,17 @@ export async function GET(req: NextRequest) {
     // 배율도 **판정하는 쪽과 같은 함수로** 읽는다. 화면이 계정 설정값을
     // 그리면 "화면에는 5배인데 20배가 도는" 상태가 된다.
     const lev = readBotLeverage(b.config, defaultLeverage());
-    const { config: _cfg,...rest } = b;
+    const { config: _cfg,generation: _generation,...rest } = b;
+    const evaluation = completed.get(b.bot_id) ?? null;
+    const execution = paperRunnerStatus({
+      nowMs: Date.now(), enabledBots: b.enabled === true ? 1 : 0,
+      workerLastSeen: beat?.last_seen ?? null, heartbeatReadFailed,
+      lastRunAt: evaluation?.at ?? null, shortestIntervalSec: b.interval_seconds,
+      allowScheduledFallback: true,
+    });
     return { ...rest,signal,signalLabel:ENTRY_SIGNAL_LABEL[signal],
       perf: perf[String(b.bot_id)] ?? null,
+      evaluation, evaluationUnreadable: unreadable.has(b.bot_id), execution,
       timeframe:tf.timeframe,timeframeLabel:barIntervalLabel(tf.timeframe),
       leverage:lev.leverage,
       ...(bad ? { signalWarning:bad } : {}),

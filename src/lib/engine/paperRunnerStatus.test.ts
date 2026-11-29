@@ -26,6 +26,13 @@ export function runPaperRunnerStatusTests() {
     eq(s.enabledBots, 2);
   });
 
+  test('정기 실행의 최근 완료 회차를 Fly 심장박동 없이 표시한다', () => {
+    const scheduled = { ...base, workerLastSeen: null, allowScheduledFallback: true };
+    eq(paperRunnerStatus({ ...scheduled, lastRunAt: NOW - 15 * 60_000 }).running, true);
+    eq(paperRunnerStatus({ ...scheduled, lastRunAt: null }).code, 'NEVER_RAN');
+    eq(paperRunnerStatus({ ...scheduled, lastRunAt: NOW - 4 * 60 * 60_000 }).code, 'OVERDUE');
+  });
+
   // ★ 이 시험이 이 파일의 이유다.
   test('★ 심장박동 조회가 실패하면 running은 false다 — 정상이라 말하지 않는다', () => {
     const s = paperRunnerStatus({ ...base, workerLastSeen: null, heartbeatReadFailed: true });

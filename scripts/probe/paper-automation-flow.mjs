@@ -44,19 +44,23 @@ server-port = ${restPort}
 // Preload changes only this offline child process. Unexpected network is denied.
 const quoteFile=join(tmp,'quotes.json');
 let offset=0;
-const quote=(mark=3000,trend='up')=>{offset+=46000;writeFileSync(quoteFile+'.next',JSON.stringify({mark,trend,offset}));renameSync(quoteFile+'.next',quoteFile);};quote();
+const quote=(mark=3000,trend='up',unavailableSymbol=null)=>{offset+=46000;writeFileSync(quoteFile+'.next',JSON.stringify({mark,trend,offset,unavailableSymbol}));renameSync(quoteFile+'.next',quoteFile);};quote();
 const preload=join(tmp,'fixture.cjs');
 writeFileSync(preload,`const fs=require('node:fs');const original=globalThis.fetch;const now=Date.now;
 Date.now=()=>now()+JSON.parse(fs.readFileSync(process.env.PAPER_FLOW_QUOTES,'utf8')).offset;
 globalThis.fetch=async(input,init)=>{const u=new URL(typeof input==='string'?input:input.url||String(input));
 if(u.hostname.endsWith('binance.com')){if((init?.method||'GET')!=='GET')throw Error('VENUE WRITE FORBIDDEN');
 const q=JSON.parse(fs.readFileSync(process.env.PAPER_FLOW_QUOTES,'utf8'));
-if(u.pathname.endsWith('/premiumIndex'))return q.mark===null?Response.json({error:'offline price unavailable'},{status:503}):Response.json({symbol:'BTCUSDT',markPrice:String(q.mark),time:Date.now()});
+if(u.pathname.endsWith('/premiumIndex')){
+const symbol=u.searchParams.get('symbol');
+return q.mark===null||symbol===q.unavailableSymbol?Response.json({error:'offline price unavailable'},{status:503}):Response.json({symbol,markPrice:String(q.mark),time:Date.now()});}
+
 if(u.pathname.endsWith('/klines'))return Response.json(Array.from({length:120},(_,i)=>{
   // **말이 되는 봉을 준다.** 전에는 고가·저가를 '1'로 두고 종가만 100~220으로
   // 줬다 — 고가 1에 종가 150인 봉은 거래소가 줄 수 없는 모양이다. 종가만
   // 읽던 시절에는 아무도 몰랐고, 봉 전체를 읽기 시작하자 파서가 옳게 버렸다.
-  const c=q.trend==='up'?100+i:q.trend==='down'?220-i:100;
+  const trend=u.searchParams.get('symbol')==='ETHUSDT'&&u.searchParams.get('interval')!=='1h'?'flat':q.trend;
+  const c=trend==='up'?100+i:trend==='down'?220-i:100;
   return [i*86400000,String(c),String(c+1),String(c-1),String(c),'10'];
 }));
 throw Error('Unexpected venue read '+u.pathname);}
@@ -224,6 +228,30 @@ try {
   assert.equal((await call('/api/paper/close',{positionId:manualPosition.id})).body.ok,true);
   assert.equal(q(`SELECT status FROM paper_positions WHERE id='${manualPosition.id}'`)[0],'closed');
   await after.screenshot({path:join(out,'manual-short.png'),fullPage:true});
+
+  // A missing mark in one account must not stall a different account.
+  const otherUid = '659faaba-cd38-44e2-a95d-4c7f9663eeac';
+  q(`INSERT INTO paper_accounts(user_id,is_default,balance,initial_balance,started_at)
+      VALUES('${otherUid}',true,10000,10000,now());`);
+  assert.equal((await call('/api/paper/automation',{action:'start',symbol:'BTCUSDT',interval:60})).status,200);
+  const ownEntry = await wake();
+  assert.equal(ownEntry.body.automation.code,'ENTERED',JSON.stringify(ownEntry));
+  quote(3000,'up','BTCUSDT');
+  due();
+  const blocked = await wake();
+  assert.equal(blocked.body.automation.code,'EXIT_MARKS_UNKNOWN',JSON.stringify(blocked));
+  const blockedStatus = await call('/api/paper/automation');
+  assert.equal(blockedStatus.body.bots[0].evaluation.code,'EXIT_MARKS_UNKNOWN');
+  assert.ok(blockedStatus.body.bots[0].evaluation.at);
+  await after.getByTestId('paper-bot-evaluation-paper-auto-v1').getByText(/EXIT_MARKS_UNKNOWN/).waitFor();
+  q(`SELECT paper_auto_control('${otherUid}','paper-auto-v1',true,'ETHUSDT',60,'{"timeframe":"1h"}'::jsonb)`);
+  const otherEntry = await call('/api/paper/exit-monitor',undefined,{'x-admin-secret':admin,'x-traigo-source':'github-actions'});
+  assert.equal(otherEntry.body.unknownMarks,1,JSON.stringify(otherEntry));
+  assert.equal(otherEntry.body.automation.code,'ENTERED',JSON.stringify(otherEntry));
+  assert.equal(q(`SELECT count(*) FROM paper_positions WHERE user_id='${otherUid}' AND status='open'`)[0],'1');
+  assert.equal(q(`SELECT count(*) FROM paper_automation_runs WHERE user_id='${otherUid}' AND result->>'code'='ENTERED'`)[0],'1');
+  console.log('PASS PAPER: timed-out exits persist EXIT_MARKS_UNKNOWN for their account; cron evaluates/opens/records a different account');
+
   await resumed.close();
   writeFileSync(join(out,'evidence.json'),JSON.stringify({localPostgres:true,officialPostgrest:true,fixtureAuth:true,fixtureQuotes:true,browserClosedBeforeTicks:true,serverProcessRestarted:true,firstTick:tick.body,finalStatus:status.body,missingQuotes:noPrice.body,exits,manualShort:{positionId:manualPosition.id,side:manualPosition.side,stopLoss:manualPosition.stop_loss,reply:manualBody}},null,2));
   console.log('PASS browser start -> real API/PostgREST/PG -> browser closed -> server restarted -> repeated cycles -> virtual fill/fee -> stop -> protective SL/TP/LIQUIDATION; MAX_HOLD; history; stale quotes blocked; manual SHORT UI/API/DB/close');
