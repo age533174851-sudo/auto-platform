@@ -3,7 +3,9 @@ import { getSupabaseAdmin,resolveUserId } from '@/lib/supabase/admin';
 import { parsePaperAutomationControl,readBotSignal,readBotTimeframe,readBotLeverage,DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
 import { barIntervalLabel,DEFAULT_BAR_INTERVAL } from '@/lib/risk/bars';
 import { ENTRY_SIGNAL_LABEL,DEFAULT_ENTRY_SIGNAL } from '@/lib/engine/entrySignals';
+import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
 import { readRunnerConfig } from '@/lib/engine/paperRunner';
+import { paperBotRuntime } from '@/lib/engine/paperBotRuntime';
 import { paperRunnerStatus } from '@/lib/engine/paperRunnerStatus';
 import { summarizeBotPerf, PERF_ROW_CAP } from '@/lib/engine/paperBotPerf';
 
@@ -35,7 +37,7 @@ export async function GET(req: NextRequest) {
     // 죽는다 — 화면 전체가 503이 된다.
     sb.from('paper_automation_settings').select('enabled,symbol,interval_seconds,config,next_run_at,updated_at')
       .eq('user_id',uid).eq('bot_id',DEFAULT_PAPER_BOT).maybeSingle(),
-    sb.from('paper_automation_runs').select('id,state,result,entry_position_id,created_at,finished_at').eq('user_id',uid).order('created_at',{ascending:false}).limit(20),
+    sb.from('paper_automation_runs').select('id,bot_id,state,result,entry_position_id,created_at,finished_at').eq('user_id',uid).order('created_at',{ascending:false}).limit(20),
     sb.from('paper_accounts').select('id,balance,total_pnl,total_fees,started_at').eq('user_id',uid).eq('is_default',true).maybeSingle(),
     // 봇 전부. **더하기만 한다** — 위 `settings`의 모양은 그대로 둬서
     // 예전 화면이 깨지지 않는다.
@@ -123,7 +125,16 @@ export async function GET(req: NextRequest) {
     perfRows = [];
   }
   const perf = summarizeBotPerf({ rows: perfRows, botIds, unreadable: perfUnreadable });
-  const botView = bots.data.map((b:any) => {
+  const latest = await Promise.all(bots.data.map(async (b:any) => {
+    try {
+      const r = await sb.from('paper_automation_runs')
+        .select('state,result,created_at,finished_at,lease_until')
+        .eq('user_id',uid).eq('bot_id',b.bot_id).eq('generation',b.generation)
+        .order('created_at',{ascending:false}).limit(1).maybeSingle();
+      return { run:r.data ?? null, unreadable:!!r.error };
+    } catch { return { run:null,unreadable:true }; }
+  }));
+  const botView = bots.data.map((b:any, i:number) => {
     const { signal,bad } = readBotSignal(b.config);
     // 주기도 **판정하는 쪽과 같은 함수로** 읽는다. 화면이 따로 해석하면
     // "화면에는 1분봉인데 일봉이 도는" 상태가 된다.
@@ -141,6 +152,9 @@ export async function GET(req: NextRequest) {
     });
     return { ...rest,signal,signalLabel:ENTRY_SIGNAL_LABEL[signal],
       perf: perf[String(b.bot_id)] ?? null,
+      runtime:paperBotRuntime({ enabled:b.enabled === true,nextRunAt:b.next_run_at,
+        intervalSec:Number(b.interval_seconds),nowMs:Date.now(),
+        lastCompletedAt:evaluation?.at ?? null,...latest[i] }),
       evaluation, evaluationUnreadable: unreadable.has(b.bot_id), execution,
       timeframe:tf.timeframe,timeframeLabel:barIntervalLabel(tf.timeframe),
       leverage:lev.leverage,
@@ -193,6 +207,8 @@ export async function POST(req: NextRequest) {
       ? readBotLeverage(prev.data.config, defaultLeverage()).leverage
       : defaultLeverage();
   }
+  if (input.enabled && signal === PAPER_SWING_RECLAIM && (timeframe !== '1d' || leverage !== 1))
+    return json({ok:false,error:'invalid_swing_control',message:'일봉 저점 회복 스윙에는 일봉과 1배를 사용하세요'},400);
   const result = await sb.rpc('paper_auto_control',{ p_user_id:uid,p_bot_id:input.botId,p_enabled:input.enabled,
     p_symbol:input.symbol,p_interval:input.interval,
     p_config:{...readRunnerConfig(k=>process.env[k]),maxOpenPositions:1,signal,timeframe,leverage} });
