@@ -23,9 +23,8 @@
 #
 # ── 이 워크플로가 가질 수 없는 것 ──
 #
-#   `contents: read` 뿐이다. 머지·푸시·배포·릴리스가 토큰 수준에서 막혀
-#   있다. 쓰기는 **코멘트 한 곳**(`issues: write`)뿐이다.
-#   금지를 프롬프트에만 적으면 언젠가 지켜지지 않는다.
+#   모델 실행 job은 읽기 권한만 가진다. PR 댓글 게시 job만 별도
+#   pull-requests: write를 받으며 PR 코드·모델 키 없이 보고서만 게시한다.
 
 name: ai-council
 
@@ -38,10 +37,11 @@ on:
 permissions:
   contents: read
   pull-requests: read
-  issues: write
 
 jobs:
   council:
+    outputs:
+      pr: ${{ steps.pick.outputs.pr }}
     # ★ **봇이 단 코멘트로는 돌지 않는다.** 이 줄이 무한 루프를 막는다.
     if: >-
       github.actor != 'github-actions[bot]'
@@ -66,6 +66,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -111,14 +112,8 @@ jobs:
           AI_COUNCIL_OUTPUT: /tmp/report.md
         run: node scripts/ai-council.mjs --fixture /tmp/fixture.json
 
-      # 보고서가 없으면 **코멘트를 올리지 않는다.** 빈 코멘트를 올리면
-      # 사람은 "돌았고 할 말이 없었다"로 읽는다 — 그건 거짓이다.
-      - name: 결과를 PR 코멘트로
+      - name: 게시할 보고서 준비
         if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR: ${{ steps.pick.outputs.pr }}
-          REPO: ${{ github.repository }}
         run: |
           if [ ! -s /tmp/report.md ]; then
             printf '%s\n' \
@@ -127,5 +122,37 @@ jobs:
               '실행 로그를 보세요. **의견이 없는 것이지 "문제 없음"이 아닙니다.**' \
               > /tmp/report.md
           fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ai-council-report-${{ github.run_id }}
+          path: /tmp/report.md
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  publish:
+    needs: council
+    if: always() && needs.council.result != 'skipped' && needs.council.outputs.pr != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # PR discussion comments require PR write access. The model job above does
+    # not receive this token; this job does not check out any repository code.
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ai-council-report-${{ github.run_id }}
+          path: /tmp
+      - name: 결과를 PR 코멘트로
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ needs.council.outputs.pr }}
+          REPO: ${{ github.repository }}
+        run: |
+          test -s /tmp/report.md
           gh api "repos/$REPO/issues/$PR/comments" -F body=@/tmp/report.md > /dev/null
           echo "코멘트를 올렸습니다 (PR #$PR)"
