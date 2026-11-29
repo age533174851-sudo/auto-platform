@@ -217,3 +217,73 @@ test('settled dividend uses prior entitlement after shares sold; statement refer
   d.actions.push({...d.actions[0],id:'same-statement-again'});
   assert.equal((await f.tick(d)).code,'DATA_REQUIRED');assert.ok(Math.abs(factorCash(f.state)-before-17.1)<1e-8);
 });
+
+async function reserveThirdName() {
+  const f=fixture(),d=dataset();
+  for(const id of ['B','C']) {
+    d.universe.members.push({...d.universe.members[0],id,symbol:id});
+    d.statements.push({...d.statements[0],id});d.quotes.push({...d.quotes[0],id});
+  }
+  for(let n=0;n<6;n++)await f.tick(d);
+  assert.equal(f.state.pending.securityId,'C');assert.equal(f.submits.length,2);
+  const later=copy(d);later.at+=60000;later.actionsCompleteThrough=later.at;
+  for(const q of later.quotes)q.at=q.knownAt=later.at;
+  return {f,later,order:f.state.pending};
+}
+test('unsubmitted reserved buy revalues holdings and persists a breached existing drawdown limit',async()=>{
+  const {f,later,order}=await reserveThirdName();
+  for(const q of later.quotes)if(q.id!=='C')q.price=40;
+  const r=await f.tick(later);
+  assert.equal(f.submits.length,2,'must not first-submit after the portfolio lost its risk budget');
+  assert.equal(r.code,'RISK_BLOCKED');assert.match(r.reason,/MAX_DRAWDOWN/);
+  assert.ok(f.state.sleeve.maxDrawdownPct>=P.maxDrawdownPct);
+  assert.equal(f.state.pending.clientOrderId,order.clientOrderId);
+  assert.equal(f.state.ledger.length,2);
+  f.state=copy(f.state);await f.tick(later);assert.equal(f.submits.length,2);
+});
+test('reserved buy cannot spend an obsolete name budget even below the drawdown limit',async()=>{
+  const {f,later,order}=await reserveThirdName();
+  for(const q of later.quotes)if(q.id!=='C')q.price=80;
+  const r=await f.tick(later);
+  assert.equal(f.submits.length,2);assert.equal(r.code,'RISK_BLOCKED');
+  assert.match(r.reason,/BUY_BUDGET_CHANGED/);assert.ok(f.state.sleeve.maxDrawdownPct<P.maxDrawdownPct);
+  assert.deepEqual(f.state.pending,order,'an existing client ID must not be resized and resent');
+});
+test('reserved buy rechecks the same liquidity participation cap before its first submission',async()=>{
+  const {f,later}=await reserveThirdName();later.quotes.find(q=>q.id==='C').averageDailyDollarVolume=10000;
+  const r=await f.tick(later);assert.equal(f.submits.length,2);
+  assert.equal(r.code,'RISK_BLOCKED');assert.match(r.reason,/LIQUIDITY_CHANGED/);
+});
+test('NOT_FOUND after a recorded partial fill is a reconciliation gap, never permission to resubmit',async()=>{
+  const f=fixture();await f.tick();await f.tick();const order=f.state.pending;
+  f.reports.set(order.clientOrderId,{clientOrderId:order.clientOrderId,status:'PARTIAL',filled:8,averagePrice:99,fee:.396});
+  await f.tick();const before=f.state;f.reports.delete(order.clientOrderId);
+  const r=await f.tick();assert.equal(r.code,'RECOVERY_PENDING');assert.match(r.reason,/CONFIRMED_FILL/);
+  assert.equal(f.submits.length,0);assert.deepEqual(f.state,before);
+});
+test('a newly confirmed fill remains recordable after drawdown and liquidity worsened',async()=>{
+  const {f,later,order}=await reserveThirdName();
+  for(const q of later.quotes){q.price=40;q.averageDailyDollarVolume=1;}
+  f.reports.set(order.clientOrderId,{clientOrderId:order.clientOrderId,status:'FILLED',filled:order.quantity,
+    averagePrice:order.limitPrice,fee:order.quantity*order.limitPrice*P.feePct/100});
+  assert.equal((await f.tick(later)).code,'ORDER_RECORDED');
+  assert.equal(f.submits.length,2);assert.equal(f.state.sleeve.positions.C,order.quantity);
+  assert.equal(f.state.ledger.length,3);
+});
+test('entry drawdown limits never prevent first-submitting a reserved risk-reducing sale',async()=>{
+  const f=fixture();await cycle(f);const d=dataset(Date.parse('2026-07-02T15:00Z'));
+  d.statements[0].netIncomeTtm=-1;await f.tick(d);await f.tick(d);
+  assert.equal(f.state.pending.side,'SELL');const s=f.state;s.sleeve.maxDrawdownPct=50;f.state=s;
+  assert.equal((await f.tick(d)).code,'ORDER_RECORDED');assert.equal(f.submits.length,2);
+  assert.equal(f.state.sleeve.positions.A??0,0);
+});
+test('a missing broker record cannot resubmit the full sale after a partial exit',async()=>{
+  const f=fixture();await cycle(f);const d=dataset(Date.parse('2026-07-02T15:00Z'));
+  d.statements[0].netIncomeTtm=-1;await f.tick(d);await f.tick(d);const order=f.state.pending;
+  f.reports.set(order.clientOrderId,{clientOrderId:order.clientOrderId,status:'PARTIAL',filled:8,
+    averagePrice:order.limitPrice,fee:8*order.limitPrice*P.feePct/100});
+  await f.tick(d);assert.equal(f.state.sleeve.positions.A,11);
+  const before=f.state;f.reports.delete(order.clientOrderId);
+  assert.equal((await f.tick(d)).code,'RECOVERY_PENDING');assert.deepEqual(f.state,before);
+  assert.equal(f.submits.length,1,'only the original entry was submitted by this fixture');
+});

@@ -42,6 +42,14 @@ export function freshFactorSlot(id: string, cash: number): FactorState {
 }
 export const factorCash = (s: FactorState): number => s.sleeve.allocated
   + s.sleeve.realizedPnl - s.sleeve.fees - s.sleeve.reservedMargin;
+function buyBudgets(s: FactorState, name: string, weight: number, markPrice: number) {
+  const equity=equityOf(s.sleeve);
+  return {
+    spendable:Math.max(0,factorCash(s)-Math.max(0,equity)*P.cashReserve),
+    nameBudget:Math.max(0,Math.min(s.batch!.equity,equity)*weight
+      -(s.sleeve.positions[name]??0)*markPrice),
+  };
+}
 function mark(s: FactorState, d: FactorDataset): string | null {
   let cost = 0, unrealized = 0;
   for (const [id,qty] of Object.entries(s.sleeve.positions)) {
@@ -160,6 +168,8 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
       let r=await broker.lookup(s.pending.clientOrderId);
       if (r === 'UNKNOWN') return result('RECOVERY_PENDING','주문 조회 불명확 — 재제출 보류',original);
       if (r === 'NOT_FOUND') {
+        if (s.pending.filled>0) return result('RECOVERY_PENDING',
+          'CONFIRMED_FILL_WITH_MISSING_ORDER — 기록된 부분체결이 있으므로 재전송하지 않습니다',original);
         if (!data.calendarKnown || !data.regularSession || !finite(data.at) || data.at > s.pending.expiresAt || actionBlock)
           return result('RECOVERY_PENDING','미접수 주문 만료/장외/기업행위 — 제출하지 않고 복구 대기',original);
         if (s.pending.side === 'BUY') {
@@ -168,6 +178,17 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
           if (fresh.code !== 'REBALANCE' || fresh.quarter !== s.batch?.quarter || !target || !planned
             || Math.abs(target.weight-planned.weight)>1e-9)
             return result('RECOVERY_PENDING','예약 후 진입 근거 변경 — 새 전송은 보류하고 기존 주문만 대조합니다',original);
+          // This is a new submission, not fill recovery. Reuse the reservation
+          // budgets against current holdings; keep the existing intent immutable.
+          const markError=mark(s,data), quote=factorQuote(data,s.pending.securityId);
+          if (markError || !quote) return result('RECOVERY_PENDING',markError??'ENTRY_QUOTE_REQUIRED',original);
+          if (s.sleeve.maxDrawdownPct>=P.maxDrawdownPct)
+            return save('RISK_BLOCKED','MAX_DRAWDOWN — 예약 후 낙폭 한도 초과, 신규 전송 보류');
+          const {spendable,nameBudget}=buyBudgets(s,s.pending.securityId,target.weight,quote.price);
+          if (s.pending.quantity*s.pending.limitPrice*(1+paperFeeRate(P.feePct))>Math.min(spendable,nameBudget)+1e-7)
+            return save('RISK_BLOCKED','BUY_BUDGET_CHANGED — 현재 현금·종목 예산으로 예약 주문을 전송할 수 없습니다');
+          if (s.pending.quantity*s.pending.limitPrice>quote.averageDailyDollarVolume*P.maxParticipation+1e-7)
+            return save('RISK_BLOCKED','LIQUIDITY_CHANGED — 예약 후 유동성 참여 한도 초과');
         }
         r=await broker.submit(s.pending);
       }
@@ -224,8 +245,7 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
       return save('REPLAN_REQUIRED','공개 재무/유니버스 변경으로 진입 근거가 달라져 미제출 매수를 재평가합니다');
     }
     if (s.sleeve.maxDrawdownPct>=P.maxDrawdownPct) quantity=0;
-    const spendable=Math.max(0,factorCash(s)-Math.max(0,equityOf(s.sleeve))*P.cashReserve);
-    const nameBudget=Math.max(0,Math.min(s.batch.equity,equityOf(s.sleeve))*weight-owned*q.price);
+    const {spendable,nameBudget}=buyBudgets(s,name,weight,q.price);
     quantity=Math.min(quantity,Math.floor(Math.min(spendable,nameBudget)/(price*(1+paperFeeRate(P.feePct)))/member.lotSize)*member.lotSize);
     if (quantity && !canSpend([{strategyId:id,budgetUsd:spendable,usedUsd:0}],id,quantity*price*(1+paperFeeRate(P.feePct))).ok)
       return result('RISK_BLOCKED','슬롯 현금 예산 초과',original);
