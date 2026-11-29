@@ -13,7 +13,7 @@ import { test, eq, assert } from '../../test/harness';
 import { entrySignal, ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL,
   VOLUME_BREAKOUT_MULT, VOLUME_LOOKBACK, type EntrySignalId } from './entrySignals';
 import type { Bar } from '../risk/bars';
-import { planEntry, planExits } from './paperRunner';
+import { planEntry, planExits, type EntryInput } from './paperRunner';
 import { PAPER_SWING_RECLAIM, SWING_DAY_MS } from './paperSwingReclaim';
 import type { RegimeView } from '../risk/regime';
 
@@ -64,7 +64,7 @@ export function runEntryBarSignalsTests() {
       close: 100, low: 98 })),
     bar({ openTime: swingDay - SWING_DAY_MS, open: 100, high: 103, low: 97, close: 102 }),
   ];
-  const swingInput = {
+  const swingInput: EntryInput = {
     regimeStatus: 'ok' as const, trend: 'uptrend' as const, symbol: 'BTCUSDT',
     signal: PAPER_SWING_RECLAIM, bars: swingBars, nowMs: swingDay,
     markPrice: 100, availableUsd: 1000, openCount: 0, cfg: { leverage: 1 },
