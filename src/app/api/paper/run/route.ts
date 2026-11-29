@@ -28,6 +28,7 @@
 // 여기서 직접 openPaperPosition을 부르면 손절 필수·배율 상한·증거금·중복
 // 방지·일일 한도 검사가 **두 곳에 생긴다.** 둘은 반드시 어긋난다. 주문이
 // 나가는 길은 하나로 둔다.
+import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { planExits, planEntry, readRunnerConfig, type OpenPaperPos } from '@/lib/engine/paperRunner';
@@ -48,12 +49,13 @@ export const runtime = 'nodejs';
 function signalFrom(body: any): { signal: EntrySignalId; bad: string | null } {
   const raw = body?.signal ?? body?.strategy;
   if (raw == null || String(raw).trim() === '') return { signal: DEFAULT_ENTRY_SIGNAL, bad: null };
-  const got = parseEntrySignal(raw);
+  const parsed = parseEntrySignal(raw);
+  const got = parsed === PAPER_SWING_RECLAIM ? null : parsed;
   return got
     ? { signal: got, bad: null }
     : { signal: DEFAULT_ENTRY_SIGNAL,
         bad: `알 수 없는 진입 전략입니다: ${String(raw).slice(0, 40)} `
-           + `(가능: ${ENTRY_SIGNAL_IDS.join(' · ')})` };
+           + `(가능: ${ENTRY_SIGNAL_IDS.filter(id => id !== PAPER_SWING_RECLAIM).join(' · ')})` };
 }
 
 /** 데모가 볼 종목. PAPER_SYMBOLS로 바꾼다 */
@@ -226,7 +228,7 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
     // 돌려 나란히 보여 준다. 어느 전략이 지금 무엇을 보고 있는지 비교하는
     // 데 돈이 들지 않아야 한다.
     const signals = dryRun
-      ? ENTRY_SIGNAL_IDS.map(id => {
+      ? ENTRY_SIGNAL_IDS.filter(id => id !== PAPER_SWING_RECLAIM).map(id => {
           const p = planEntry({ ...common, signal: id });
           return { signal: id, label: ENTRY_SIGNAL_LABEL[id], kind: p.kind,
             side: p.side ?? null, reason: p.reason };
