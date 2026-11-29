@@ -31,7 +31,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { someStatement, sqlStatements, stripSqlComments, selfTest } from './lib/sql-scope.mjs';
+import {
+  someStatement, someCodeStatement, maskSqlStrings, sqlStatements, stripSqlComments, selfTest,
+} from './lib/sql-scope.mjs';
 
 const REPO = join(dirname(new URL(import.meta.url).pathname), '..');
 const CHECKER = 'scripts/check-paper-account-identity.mjs';
@@ -161,6 +163,67 @@ UPDATE public.paper_accounts SET is_default = TRUE WHERE is_default IS NULL;
   assert.match(out, /기본 계좌가 둘이 되는 것을 DB가 막지 않습니다/);
 });
 
+// ── 구멍 ③: 문자열에 적어 둔 계약은 계약이 아니다 ──
+//
+// 검토에서 들어온 반례다. 주석을 벗기고 문장으로 쪼개도, 문장 **안의 문자열**에
+// 계약을 적어 두면 정규식이 그것을 맞췄다. 그 SELECT 는 인덱스를 **만들지
+// 않는다.** 세 대조를 그대로 박아 둔다.
+const QUOTED_DDL = "SELECT 'CREATE UNIQUE INDEX IF NOT EXISTS "
+  + IDX + " ON public.paper_accounts (user_id) WHERE is_default';";
+
+test('반례 대조 ① — 원문 그대로는 통과한다 (rc=0)', () => {
+  const { rc } = sandbox(null);
+  assert.equal(rc, 0);
+});
+
+test('반례 대조 ② — 인덱스 문장을 지우면 잡는다 (rc=1)', () => {
+  const { rc } = sandbox((edit) => edit(dropIndex));
+  assert.equal(rc, 1);
+});
+
+test('반례 대조 ③ — 지운 뒤 SELECT 문자열만 더해도 잡는다 (rc=1)', () => {
+  const { rc, out } = sandbox((edit) => edit((s) => {
+    const gone = dropIndex(s);
+    const withQuoted = `${gone}\n${QUOTED_DDL}\n`;
+    // 줄 시작의 **실제** CREATE UNIQUE INDEX 문장이 0개임을 확인한다
+    const real = withQuoted.split('\n').filter((l) => /^CREATE UNIQUE INDEX/i.test(l)).length;
+    assert.equal(real, 0, '실제 인덱스 문장이 남아 있다 — 반례가 성립하지 않는다');
+    return withQuoted;
+  }));
+  assert.equal(rc, 1,
+    '문자열에 적어 둔 DDL이 계약을 대신했다 — 인덱스가 없는데 CI가 초록이다');
+  assert.match(out, /기본 계좌가 둘이 되는 것을 DB가 막지 않습니다/);
+});
+
+// ── 가리는 것과 남기는 것 ──
+test('문자열 내용만 가린다 — 길이와 개행은 보존한다', () => {
+  const sql = "SELECT 'abc', x;";
+  const m = maskSqlStrings(sql);
+  assert.equal(m.length, sql.length, '길이가 바뀌면 오프셋으로 자리를 짚을 수 없다');
+  assert.doesNotMatch(m, /abc/);
+  assert.match(m, /SELECT '.*', x;/);
+  assert.equal(maskSqlStrings("SELECT 'a\nb';").split('\n').length, 2, '개행이 사라졌다');
+});
+
+test('달러 인용 본문은 가리지 않는다 — plpgsql 은 코드다', () => {
+  const sql = 'CREATE FUNCTION f() RETURNS void AS $$ BEGIN IF is_default THEN ELSE p_paper_account_id; END IF; END $$ LANGUAGE plpgsql;';
+  assert.equal(someCodeStatement(sql, /is_default[\s\S]*?ELSE[\s\S]*?p_paper_account_id/i), true,
+    '달러 인용 본문을 가려서 plpgsql 규칙이 조용히 통과하게 됐다');
+});
+
+test('인용 식별자는 가리지 않는다 — 표 이름은 구문이다', () => {
+  assert.equal(someCodeStatement(
+    'CREATE UNIQUE INDEX i ON public."paper_accounts" (user_id) WHERE is_default;',
+    /paper_accounts/i), true);
+});
+
+test('someStatement 는 문자열 내용을 그대로 본다 — 둘을 섞지 않는다', () => {
+  // `--` 가 주석인지 값인지 가리는 대조는 이쪽으로 잰다.
+  assert.equal(someStatement("INSERT INTO t (c) VALUES ('a -- b');", /VALUES \('a -- b'\)/), true);
+  assert.equal(someCodeStatement("INSERT INTO t (c) VALUES ('a -- b');", /VALUES \('a -- b'\)/), false,
+    '구문 전용 판정이 문자열 내용을 봤다');
+});
+
 // ── 반대 방향: 진짜 계약은 그대로 통과한다 ──
 test('문장을 여러 줄로 쪼개 적어도 통과한다 (거짓 빨강 없음)', () => {
   const { rc, out } = sandbox((edit) => edit((s) => s.replace(
@@ -194,6 +257,10 @@ test('SQL 판정은 공용 모듈을 쓴다 — 원문 글자를 그대로 보�
   // 바꿨고, 이 시험이 그 빈틈을 잡았다.)
   assert.match(code, /endsWith\('\.sql'\)\s*\?\s*stripSqlComments/,
     '`.sql` 을 읽을 때 주석을 벗기지 않는다');
-  const wrapped = (code.match(/someStatement\(/g) || []).length;
-  assert.ok(wrapped >= 5, `someStatement 로 감싼 자리가 ${wrapped}곳뿐이다 (5곳 기대)`);
+  // **구문 전용** 판정을 쓴다. `someStatement()`(문자열 내용을 보는 쪽)로
+  // DDL 계약을 보면 문자열에 적어 둔 글이 계약을 대신한다 — 위 반례 대조 ③.
+  const wrapped = (code.match(/someCodeStatement\(/g) || []).length;
+  assert.ok(wrapped >= 5, `someCodeStatement 로 감싼 자리가 ${wrapped}곳뿐이다 (5곳 기대)`);
+  assert.doesNotMatch(code, /[^e]someStatement\(s[,)]/,
+    'DDL 계약을 문자열 내용까지 보는 someStatement 로 판정하는 자리가 남아 있다');
 });
