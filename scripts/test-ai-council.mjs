@@ -26,7 +26,7 @@ function fakeFetch(opts = {}) {
       metadata.push(String(url));
       return { ok:true, status:200, json:async()=>String(url).includes('anthropic.com')
         ? {data:[{id:'claude-sonnet-fixture'}]}
-        : {models:[{name:'models/gemini-fixture-flash',supportedGenerationMethods:['generateContent']}]} };
+        : {models:[{name:'models/gemini-3.8-flash',supportedGenerationMethods:['generateContent']}]} };
     }
     calls.push({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')) });
     if (opts.failFor && opts.failFor(String(url))) {
@@ -269,7 +269,7 @@ test('퇴역 기본 ID 대신 실제 Sonnet/Flash 목록을 한 번 읽고 생�
   assert.equal(f.calls.length,6,'생성 요청은 기존 3자리×2라운드 상한 그대로');
   for (const r of out.rounds) {
     assert.equal(r.results.find(x=>x.id==='claude').model,'claude-sonnet-fixture');
-    assert.equal(r.results.find(x=>x.id==='gemini').model,'gemini-fixture-flash');
+    assert.equal(r.results.find(x=>x.id==='gemini').model,'gemini-3.8-flash');
   }
   assert.ok(f.calls.filter(x=>x.url.includes('anthropic.com')).every(x=>x.body.max_tokens===1600));
   assert.ok(f.calls.filter(x=>x.url.includes('generativelanguage')).every(x=>x.body.generationConfig.maxOutputTokens===1600));
@@ -292,4 +292,35 @@ test('목록 실패·지원 계열 없음은 생성하지 않고 실패를 보�
     assert.deepEqual(calls,[undefined]);assert.equal(out.rounds.length,1);
     assert.ok(out.rounds[0].results[0].error);assert.equal(out.rounds[0].results[0].text,undefined);
   }
+});
+
+test('목록의 첫 퇴역 Flash 대신 제공된 최신 안정 Flash로 한 번만 생성한다', async () => {
+  const generated=[];
+  const fetchImpl=async (url,init)=> {
+    if (!init.method) return {ok:true,json:async()=>({models:[
+      {name:'models/gemini-2.5-flash',supportedGenerationMethods:['generateContent']},
+      {name:'models/gemini-9.0-flash-preview',supportedGenerationMethods:['generateContent']},
+      {name:'models/gemini-3.8-pro',supportedGenerationMethods:['generateContent']},
+      {name:'models/gemini-3.8-flash',supportedGenerationMethods:['generateContent']},
+      {name:'models/gemini-3.0-flash',supportedGenerationMethods:['generateContent']},
+    ]})};
+    generated.push(String(url));
+    if(String(url).includes('2.5-flash')) return {ok:false,status:404,json:async()=>({error:{message:'retired'}})};
+    return {ok:true,json:async()=>({candidates:[{content:{parts:[{text:'fixture opinion'}]}}]})};
+  };
+  const out=await runCouncil(ctx(),{env:{GEMINI_API_KEY:'fixture'},fetchImpl});
+  assert.equal(out.rounds[0].results[0].model,'gemini-3.8-flash');
+  assert.equal(out.rounds[0].results[0].text,'fixture opinion');
+  assert.equal(generated.length,1,'생성 재시도를 늘리지 않는다');
+});
+
+test('Anthropic 본문이 없으면 공개 종료 메타데이터만 남기고 재시도하지 않는다', async () => {
+  let calls=0;
+  const out=await runCouncil(ctx(),{env:{ANTHROPIC_API_KEY:'fixture',AI_COUNCIL_ANTHROPIC_MODEL:'explicit'},
+    fetchImpl:async()=>{calls++;return {ok:true,json:async()=>({stop_reason:'max_tokens',usage:{output_tokens:1600},
+      content:[{type:'thinking',thinking:'PRIVATE_THOUGHT_MUST_NOT_LOG'}]})};}});
+  const r=out.rounds[0].results[0];
+  assert.equal(calls,1);assert.equal(r.text,undefined);
+  assert.match(r.error,/stop_reason=max_tokens/);assert.match(r.error,/output_tokens=1600/);
+  assert.doesNotMatch(r.error,/PRIVATE_THOUGHT/);
 });

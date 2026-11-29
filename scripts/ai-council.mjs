@@ -252,7 +252,13 @@ async function callAnthropic(prompt, model, key, fetchImpl) {
   const j = await r.json().catch(() => null);
   if (!r.ok) throw new Error(`Anthropic ${r.status} — ${j?.error?.message || '응답을 읽지 못했습니다'}`);
   const t = Array.isArray(j?.content) ? j.content.map((c) => c?.text || '').join('') : '';
-  if (!t.trim()) throw new Error('Anthropic 응답에 본문이 없습니다');
+  if (!t.trim()) {
+    // Only public termination metadata; never log thinking blocks or raw JSON.
+    const stop = ['end_turn','max_tokens','stop_sequence','tool_use','pause_turn','refusal'].includes(j?.stop_reason)
+      ? j.stop_reason : 'unknown';
+    const tokens = Number.isSafeInteger(j?.usage?.output_tokens) ? j.usage.output_tokens : 'unknown';
+    throw new Error(`Anthropic 응답에 본문이 없습니다 (stop_reason=${stop}, output_tokens=${tokens})`);
+  }
   return t;
 }
 
@@ -296,9 +302,13 @@ async function resolveModel(seat, deps, key) {
   const names = anthropic ? (j?.data ?? []).map(m => m?.id)
     : (j?.models ?? []).filter(m => m?.supportedGenerationMethods?.includes('generateContent'))
       .map(m => m?.name?.replace(/^models\//, ''));
-  const model = names.find(id => typeof id === 'string' && (anthropic
+  // A list can include retired generations before current ones. Select only a
+  // listed stable Flash (no preview/pro/lite fallback), newest numeric version.
+  const candidates = names.filter(id => typeof id === 'string' && (anthropic
     ? /^claude-sonnet-[A-Za-z0-9.-]+$/.test(id)
-    : /^gemini-[A-Za-z0-9.-]*flash[A-Za-z0-9.-]*$/.test(id)));
+    : /^gemini-\d+(?:\.\d+)*-flash$/.test(id)));
+  if (!anthropic) candidates.sort((a,b) => b.localeCompare(a, 'en', {numeric:true}));
+  const model = candidates[0];
   if (!model) throw new Error('지원 Sonnet/Flash 모델이 목록에 없습니다 — 생성하지 않습니다');
   cache.set(seat.id, model);
   return model;
