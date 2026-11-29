@@ -1,10 +1,20 @@
 // src/lib/engine/paperRunnerStatus.test.ts
 //
-// **이 시험이 지키는 것: "모른다"가 "돌고 있다"로 바뀌지 않는다.**
+// **이 시험이 지키는 것:**
+// 1. "모른다"가 "돌고 있다"로 바뀌지 않는다 (예전 핵심).
+// 2. 회차가 실제로 신선하게 들어오면, 어느 깨우기 경로가 살아 있는지와
+//    상관없이 "돌고 있다"로 적는다 — paper-tick 워크플로가 생긴 뒤에도
+//    옛 판정이 "RUNNER_DOWN"이라고 거짓으로 적던 자리(2026-11-29).
 //
-// 2026-11-16에 "모의매매 돌고 있냐"는 질문에 답하지 못했다. 화면은
-// "켜져 있다"까지만 말했고, 그걸 깨우는 Fly 워커가 살아 있는지는 아무
-// 데도 없었다. 워커가 꺼져 있으면 봇을 켜 두어도 **한 건도 돌지 않는다.**
+// 두 깨우기 경로 (2026-11 이후)
+// ─────────────────────────────
+//   · Fly 워커 → /api/paper/exit-monitor
+//   · GitHub Actions paper-tick.yml → /api/paper/exit-monitor (15분마다)
+//
+// 두 경로 중 어느 쪽이 깨우더라도 `paper_automation_runs`에 같은 행이
+// 남는다. 그래서 "회차가 신선하다"는 사실은 **깨우기 경로를 특정하지
+// 않고도** RUNNING을 증명한다. 워커 심장박동은 "어느 쪽이 깨우는지" 라벨
+// (source)로만 쓴다.
 import { test, eq, assert } from '../../test/harness';
 import { paperRunnerStatus, UNKNOWN_INTERVAL_MS } from './paperRunnerStatus';
 
@@ -17,37 +27,77 @@ const base = {
 };
 
 export function runPaperRunnerStatusTests() {
-  console.log('[모의 자동매매 가동 — 모르는 것을 "돌고 있다"로 적지 않는다]');
+  console.log('[모의 자동매매 가동 — 깨우기 경로 둘(워커·외부 ticker)을 판정이 가린다]');
 
-  test('켜진 봇이 있고 실행기가 살아 있고 회차가 신선하면 돌고 있다', () => {
+  test('켜진 봇이 있고 워커가 살아 있고 회차가 신선하면 돌고 있다 (source=WORKER)', () => {
     const s = paperRunnerStatus(base);
     eq(s.code, 'RUNNING');
     eq(s.running, true);
+    eq(s.source, 'WORKER');
     eq(s.enabledBots, 2);
+    assert(/Fly 워커가 깨우고 있습니다/.test(s.reason), s.reason);
   });
 
-  // ★ 이 시험이 이 파일의 이유다.
-  test('★ 심장박동 조회가 실패하면 running은 false다 — 정상이라 말하지 않는다', () => {
-    const s = paperRunnerStatus({ ...base, workerLastSeen: null, heartbeatReadFailed: true });
+  // ★ 이 시험이 2026-11-29에 고친 버그의 회귀 보호다.
+  test('★ 워커가 죽어도 회차가 신선하면 외부 ticker로 돌고 있다 (source=EXTERNAL_TICKER)', () => {
+    // WORKER_STALE_MS보다 확실히 오래 — 하루 전
+    const s = paperRunnerStatus({
+      ...base, workerLastSeen: NOW - 86_400_000, lastRunAt: NOW - 20_000,
+    });
+    eq(s.code, 'RUNNING');
+    eq(s.running, true);
+    eq(s.source, 'EXTERNAL_TICKER');
+    assert(/외부 깨우기/.test(s.reason), s.reason);
+    assert(/Fly 워커는 안 오지만/.test(s.reason), s.reason);
+  });
+
+  test('★ 등록된 워커가 없어도 회차가 신선하면 외부 ticker로 돌고 있다', () => {
+    const s = paperRunnerStatus({ ...base, workerLastSeen: null, lastRunAt: NOW - 20_000 });
+    eq(s.code, 'RUNNING');
+    eq(s.running, true);
+    eq(s.source, 'EXTERNAL_TICKER');
+    assert(/등록된 Fly 워커는 없지만/.test(s.reason), s.reason);
+  });
+
+  test('심장박동 조회 실패 + 회차 신선 → RUNNING 이지만 source는 UNKNOWN', () => {
+    const s = paperRunnerStatus({
+      ...base, workerLastSeen: null, heartbeatReadFailed: true, lastRunAt: NOW - 20_000,
+    });
+    eq(s.code, 'RUNNING');
+    eq(s.running, true);
+    eq(s.source, 'UNKNOWN');
+    assert(/회차가 신선합니다/.test(s.reason), s.reason);
+  });
+
+  // ── "모른다"가 "돌고 있다"로 바뀌지 않는다: 회차가 안 신선할 때만 적용 ──
+
+  test('★ 심장박동 조회 실패 + 회차도 멈춤 → RUNNER_UNKNOWN (false)', () => {
+    const s = paperRunnerStatus({
+      ...base, workerLastSeen: null, heartbeatReadFailed: true,
+      lastRunAt: NOW - 86_400_000,  // 하루 전 = STALE
+    });
     eq(s.code, 'RUNNER_UNKNOWN');
     eq(s.running, false);
-    assert(/조회하지 못했습니다/.test(s.reason), s.reason);
+    assert(/확인하지 못했습니다/.test(s.reason), s.reason);
   });
 
-  // **"못 읽었다"와 "없다"는 다른 사실이다.** 같은 문장으로 적으면
-  // 둘 중 하나는 거짓말이 된다.
-  test('조회는 됐는데 워커 행이 없으면 "모름"이 아니라 "없음"이다', () => {
-    const s = paperRunnerStatus({ ...base, workerLastSeen: null });
+  test('★ 워커 등록 없음 + 회차도 멈춤 → RUNNER_DOWN (아무도 돌리지 않음)', () => {
+    const s = paperRunnerStatus({
+      ...base, workerLastSeen: null, lastRunAt: NOW - 86_400_000,
+    });
     eq(s.code, 'RUNNER_DOWN');
     eq(s.running, false);
-    assert(/등록되어 있지 않습니다/.test(s.reason), s.reason);
+    assert(/등록된 Fly 워커가 없고/.test(s.reason), s.reason);
+    assert(/아무도 돌리지 않습니다/.test(s.reason), s.reason);
   });
 
-  test('★ 실행기가 오지 않으면 켜 두어도 아무도 안 돌린다고 적는다', () => {
-    // WORKER_STALE_MS보다 확실히 오래 — 하루 전
-    const s = paperRunnerStatus({ ...base, workerLastSeen: NOW - 86_400_000 });
+  test('★ 워커 심장박동 밀림 + 회차도 멈춤 → RUNNER_DOWN', () => {
+    const s = paperRunnerStatus({
+      ...base, workerLastSeen: NOW - 86_400_000, lastRunAt: NOW - 86_400_000,
+    });
     eq(s.code, 'RUNNER_DOWN');
     eq(s.running, false);
+    assert(/Fly 워커 심장박동도 밀렸고/.test(s.reason), s.reason);
     assert(/아무도 돌리지 않습니다/.test(s.reason), s.reason);
   });
 
@@ -55,24 +105,27 @@ export function runPaperRunnerStatusTests() {
     const s = paperRunnerStatus({ ...base, enabledBots: 0, workerLastSeen: NOW - 86_400_000 });
     eq(s.code, 'OFF');
     eq(s.running, false);
+    eq(s.source, 'NONE');
     assert(/고장이 아닙니다/.test(s.reason), s.reason);
   });
 
-  test('실행기는 살아 있는데 회차 기록이 없으면 돌고 있다고 하지 않는다', () => {
+  test('워커는 살아 있는데 회차 기록이 없으면 NEVER_RAN이다', () => {
     const s = paperRunnerStatus({ ...base, lastRunAt: null });
     eq(s.code, 'NEVER_RAN');
     eq(s.running, false);
+    eq(s.source, 'WORKER');
     eq(s.ageMs, null);
   });
 
-  test('마지막 회차가 주기의 10배를 넘으면 밀린 것이다', () => {
+  test('마지막 회차가 주기의 10배를 넘고 워커는 살아 있으면 OVERDUE다', () => {
     // 주기 60초 → 600초를 넘으면 STALE
     const s = paperRunnerStatus({ ...base, lastRunAt: NOW - 601_000 });
     eq(s.code, 'OVERDUE');
     eq(s.running, false);
+    eq(s.source, 'WORKER');
   });
 
-  test('주기의 3배를 넘으면 늦었다고 적되 돌고 있는 것은 맞다', () => {
+  test('주기의 3배를 넘으면 늦었다고 적되 돌고 있는 것은 맞다 (LAGGING · RUNNING)', () => {
     const s = paperRunnerStatus({ ...base, lastRunAt: NOW - 200_000 });
     eq(s.code, 'RUNNING');
     eq(s.running, true);
@@ -98,14 +151,6 @@ export function runPaperRunnerStatusTests() {
       lastRunAt: new Date(NOW - 20_000).toISOString(),
     });
     eq(s.code, 'RUNNING');
-  });
-
-  // 순서: 실행기가 죽었으면 회차가 신선해 보여도 RUNNER_DOWN이 먼저다.
-  test('실행기가 죽었으면 회차가 신선해도 RUNNER_DOWN이다', () => {
-    const s = paperRunnerStatus({
-      ...base, workerLastSeen: NOW - 86_400_000, lastRunAt: NOW - 1_000,
-    });
-    eq(s.code, 'RUNNER_DOWN');
-    eq(s.running, false);
+    eq(s.source, 'WORKER');
   });
 }
