@@ -24,21 +24,24 @@ import type { RegimeView, TrendRegime } from '../risk/regime';
 import { wedomScaleIn } from '../strategies/wedomScaleIn';
 import { type Bar, lastBar, priorAvgVolume, body, inZone } from '../risk/bars';
 
+import { PAPER_SWING_RECLAIM, planSwingReclaim } from './paperSwingReclaim';
+
 export type EntrySignalId =
   | 'trend-follow' | 'mean-revert' | 'breakout'
   // ── 봉(고가·저가·거래량)을 보는 것들 ──
   // 종가만으로는 표현할 수 없어서 지금까지 만들 수 없던 쪽이다.
-  | 'volume-breakout' | 'liquidity-sweep' | 'fvg-fill' | 'order-block'
+  | 'volume-breakout' | 'liquidity-sweep' | 'fvg-fill' | 'order-block' | typeof PAPER_SWING_RECLAIM
   // ── 코인 단타가 아닌 쪽 ──
-  // 위 일곱은 전부 "지금 움직이는 것을 쫓는" 쪽이다. 아래는 **눌림을
-  // 기다려 단계로 들어가는** 쪽이고, 봉 간격을 길게 두면 스윙이 된다.
+  // 위 일곱은 전부 "지금 움직이는 것을 쫓는" 쪽이다. 아래 둘은 **기다리는**
+  // 쪽이고, 봉 간격을 길게 두면 스윙이 된다. 축이 서로 달라 **함께 등록한다**
+  // — `PAPER_SWING_RECLAIM`(#858)은 일봉 저점 회복, `wedom-pullback`은 눌림목.
   // 규칙은 `strategies/wedomScaleIn.ts`에 있다 (#724 작업 17번의 '분할').
   | 'wedom-pullback';
 
 export const ENTRY_SIGNAL_IDS: readonly EntrySignalId[] =
   ['trend-follow', 'mean-revert', 'breakout',
     'volume-breakout', 'liquidity-sweep', 'fvg-fill', 'order-block',
-    'wedom-pullback'] as const;
+    PAPER_SWING_RECLAIM, 'wedom-pullback'] as const;
 
 /**
  * 기본값은 지금 돌고 있는 그 전략이다.
@@ -56,6 +59,7 @@ export const ENTRY_SIGNAL_LABEL: Record<EntrySignalId, string> = {
   'liquidity-sweep': '유동성 사냥(전저점 회수)',
   'fvg-fill': '공정가치 갭 되메움',
   'order-block': '오더블록 되돌림',
+  [PAPER_SWING_RECLAIM]: '일봉 저점 회복 스윙',
   // **'분할'이라고 적지 않는다.** 공용 수량 계산이 단계 몫을 받지 못하고
   // `maxOpenPositions`가 1이라 실제로는 1단계 한 번만 들어간다 —
   // 실측과 근거는 `strategies/wedomScaleIn.ts` 머리말에 있다.
@@ -93,6 +97,7 @@ export interface SignalInput {
    * 신호를 낸다.
    */
   bars?: Bar[] | null;
+  nowMs?: number;
 }
 
 export interface SignalVerdict {
@@ -100,6 +105,9 @@ export interface SignalVerdict {
   side: 'LONG' | 'SHORT' | null;
   /** 들어가는 이유 또는 들어가지 않는 이유. 로그에 그대로 남는다 */
   reason: string;
+  stopPrice?: number;
+  takeProfit?: number;
+  signalDay?: number;
 }
 
 const num = (v: unknown): number | null =>
@@ -402,6 +410,10 @@ const SIGNALS: Record<EntrySignalId, (i: SignalInput) => SignalVerdict> = {
   'liquidity-sweep': liquiditySweep,
   'fvg-fill': fvgFill,
   'order-block': orderBlock,
+  [PAPER_SWING_RECLAIM]: i => {
+    const signal = planSwingReclaim(i.bars, i.markPrice, i.nowMs ?? NaN);
+    return { ...signal, side: signal.side ?? null };
+  },
   'wedom-pullback': wedomPullbackSignal,
 };
 
