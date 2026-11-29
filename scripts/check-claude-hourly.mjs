@@ -22,7 +22,12 @@
 // 실패한다.
 import { readFileSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { findOverrideKeys, selfTest, OAUTH_OVERRIDE_NAMES } from './lib/oauth-override-names.mjs';
+import {
+  OAUTH_OVERRIDE_NAMES,
+  findOverrideKeys,
+  selfTest,
+  settingsFilesIn,
+} from './lib/oauth-override-names.mjs';
 import {
   MUST_DENY_COMMANDS,
   denyCovers,
@@ -547,27 +552,40 @@ if (lane.mode === 'trading') {
 // 값은 읽지 않는다. **키 이름만** 센다 — 값이 토큰일 수 있고, 키·시크릿
 // 값은 로그·응답·커밋 어디에도 남기지 않는다.
 {
-  const SETTINGS_FILES = ['.claude/settings.json', '.claude/settings.local.json'];
-
+  // ★ 이 자리가 **루트의 두 경로로 고정**이었다:
+  //
+  //     const SETTINGS_FILES = ['.claude/settings.json', '.claude/settings.local.json'];
+  //
+  //   그래서 추적되는 설정 파일이 다른 곳에 있으면 **읽지 않고 "없음"으로
+  //   끝났다.** 격리 worktree 에서 실제로 돌려서 얻은 값
+  //   (대조 rc=0 · 루트 파일 대조 rc=1 로 탐침 유효):
+  //
+  //     .claude/settings.json            { apiKeyHelper }            rc=1  옳다
+  //     apps/web/.claude/settings.json   { apiKeyHelper }            rc=0  구멍
+  //     worker/.claude/settings.local.json { env.ANTHROPIC_API_KEY } rc=0  구멍
+  //
+  //   그래서 **추적되는 것 전부를 묻고** 설정 꼴만 고른다 — 깊이를 묻지
+  //   않는다. 고르는 판정은 `scripts/lib/oauth-override-names.mjs` 한 곳에
+  //   있다(이름 목록이 이미 거기 있다).
+  //
   // **추적되는 파일만** 본다. 개발자 각자의 추적되지 않는 개인 설정은
   // 체크아웃에 들어가지 않으므로 무인 회차와 무관하고, 그것까지 빨갛게
   // 만들면 사람이 이 검사기를 무시하게 된다.
-  let tracked = null;
+  let settings = null;
   try {
-    const out = execFileSync('git', ['ls-files', '-z', '--', ...SETTINGS_FILES],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    tracked = new Set(out.split('\0').filter(Boolean));
+    const out = execFileSync('git', ['ls-files', '-z'],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+    settings = settingsFilesIn(out.split('\0').filter(Boolean));
   } catch {
-    tracked = null;
+    settings = null;
   }
 
-  if (tracked == null) {
+  if (settings == null) {
     // 못 읽은 것을 "없음"으로 적지 않는다.
     err('추적되는 프로젝트 설정 파일 목록을 읽지 못했습니다 — '
       + 'git에게 물을 수 없으면 커밋된 설정이 인증을 바꿔치는지 셀 수 없습니다');
   } else {
-    for (const f of SETTINGS_FILES) {
-      if (!tracked.has(f)) continue;        // 체크아웃에 없다 — 볼 것이 없다
+    for (const f of settings) {
       if (!existsSync(f)) {
         err(`${f}이 추적되는데 작업 트리에 없습니다 — 체크아웃에서 무엇이 적용될지 셀 수 없습니다`);
         continue;
