@@ -11,7 +11,9 @@
 // 같으면 전략을 여럿 둔 뜻이 없다 — 이름만 다른 같은 기계가 된다.
 import { test, eq, assert } from '../../test/harness';
 import { entrySignal, ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL,
-  VOLUME_BREAKOUT_MULT, VOLUME_LOOKBACK, type EntrySignalId } from './entrySignals';
+  VOLUME_BREAKOUT_MULT, VOLUME_LOOKBACK,
+  VOLATILITY_BREAKOUT_K,
+  type EntrySignalId } from './entrySignals';
 import type { Bar } from '../risk/bars';
 import type { RegimeView } from '../risk/regime';
 
@@ -27,7 +29,7 @@ const view = (v: Partial<RegimeView>): RegimeView => ({
 
 /** 봉이 필요한 전략만 — 추세추종·역추세·돌파는 종가만으로 돈다 */
 const BAR_SIGNALS: EntrySignalId[] =
-  ['volume-breakout', 'liquidity-sweep', 'fvg-fill', 'order-block'];
+  ['volume-breakout', 'liquidity-sweep', 'fvg-fill', 'order-block', 'volatility-breakout'];
 
 export function runEntryBarSignalsTests() {
   console.log('[봉을 보는 전략 — 봉이 없으면 쉰다]');
@@ -190,13 +192,79 @@ export function runEntryBarSignalsTests() {
   });
 
   // 전략들이 서로 다른 조건에서 발동해야 봇을 나눈 뜻이 있다.
-  test('★ 같은 입력에서 네 전략이 한목소리로 움직이지 않는다', () => {
+  test('★ 같은 입력에서 봉 보는 전략이 한목소리로 움직이지 않는다', () => {
     const input = {
       trend: 'sideways' as const, view: view({ priorLow: 100, priorHigh: 130, atr: 4 }),
       markPrice: 103,
-      bars: [bar({ open: 102, high: 104, low: 95, close: 103 })],
+      bars: [
+        bar({ open: 100, high: 105, low: 95, close: 100 }),
+        bar({ open: 102, high: 104, low: 95, close: 103 }),
+      ],
     };
     const sides = BAR_SIGNALS.map(id => entrySignal(id, input).side);
-    assert(new Set(sides).size > 1, `네 전략이 모두 같은 답을 냈습니다: ${JSON.stringify(sides)}`);
+    assert(new Set(sides).size > 1, `전략이 모두 같은 답을 냈습니다: ${JSON.stringify(sides)}`);
+  });
+
+  // ── 변동성 돌파 (Larry Williams) ──
+  //
+  // 지표·국면·추세 전부 안 본다. "지금 봉이 시가에서 어제 폭 × k만큼
+  // 움직였느냐"만 본다. 다른 7개 전략과 축이 다르다 — 그쪽은 "방향이
+  // 맞느냐"를 맞추려 하고, 이 쪽은 "크기가 평소를 넘었느냐"만 센다.
+  // 그래서 같은 봉에서 다른 7개가 전부 쉴 때 이것 혼자 들어가는 조건이
+  // 분명히 존재한다.
+  test('변동성 돌파 — 시가에서 직전 폭의 k배 이상 오르면 LONG', () => {
+    const prev = bar({ open: 100, high: 110, low: 100, close: 108 }); // 폭 10
+    const now = bar({ open: 108, high: 115, low: 107, close: 114 }); // 시가+10×0.5=113 상회
+    const v = entrySignal('volatility-breakout', {
+      trend: null, view: null, markPrice: 114, bars: [prev, now],
+    });
+    eq(v.side, 'LONG');
+    assert(/상승/.test(v.reason), v.reason);
+    assert(new RegExp(String(VOLATILITY_BREAKOUT_K)).test(v.reason), v.reason);
+  });
+
+  test('변동성 돌파 — 시가에서 직전 폭의 k배 이상 내리면 SHORT', () => {
+    const prev = bar({ open: 100, high: 110, low: 100, close: 108 }); // 폭 10
+    const now = bar({ open: 108, high: 109, low: 100, close: 100 }); // 시가-5 이상 하락
+    const v = entrySignal('volatility-breakout', {
+      trend: null, view: null, markPrice: 100, bars: [prev, now],
+    });
+    eq(v.side, 'SHORT');
+    assert(/하락/.test(v.reason), v.reason);
+  });
+
+  test('★ 시가 근처에서 멈춰 있으면 변동성 돌파가 발동하지 않는다', () => {
+    const prev = bar({ open: 100, high: 110, low: 100, close: 108 });
+    const now = bar({ open: 108, high: 110, low: 106, close: 109 }); // 시가 ±1만 움직임
+    const v = entrySignal('volatility-breakout', {
+      trend: null, view: null, markPrice: 109, bars: [prev, now],
+    });
+    eq(v.side, null);
+    assert(/아직/.test(v.reason), v.reason);
+  });
+
+  test('★ 직전 봉 폭이 0이면 변동성 돌파가 들어가지 않는다 (0으로 나누지 않는다)', () => {
+    const prev = bar({ open: 100, high: 100, low: 100, close: 100 });
+    const now = bar({ open: 100, high: 105, low: 95, close: 102 });
+    const v = entrySignal('volatility-breakout', {
+      trend: null, view: null, markPrice: 102, bars: [prev, now],
+    });
+    eq(v.side, null);
+    assert(/변동폭이 0/.test(v.reason), v.reason);
+  });
+
+  test('★ 변동성 돌파는 국면·추세·view 없이도 돈다 — 축이 다르다', () => {
+    const prev = bar({ open: 100, high: 110, low: 100, close: 108 });
+    const now = bar({ open: 108, high: 115, low: 107, close: 114 });
+    // trend, view 전부 null — 다른 전략들은 전부 쉴 조건
+    const v = entrySignal('volatility-breakout', {
+      trend: null, view: null, markPrice: 114, bars: [prev, now],
+    });
+    eq(v.side, 'LONG', '변동성 돌파가 국면 없이 못 돌면 축이 같은 것이다');
+    // 대조: 같은 봉에서 추세·국면을 보는 전략은 쉰다
+    const tf = entrySignal('trend-follow', {
+      trend: null, view: null, markPrice: 114, bars: [prev, now],
+    });
+    eq(tf.side, null);
   });
 }
