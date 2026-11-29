@@ -18,6 +18,7 @@
 // 반복된 고장이 정확히 그것이다 — 만들어 놓고 배선을 안 함.
 // 그래서 배선은 파일에서 본다.
 import { readFileSync, existsSync } from 'node:fs';
+import { stripJsComments } from './lib/strip-comments.mjs';
 
 const ROUTE = 'src/app/api/autotrade/exit-monitor/route.ts';
 const LEASE = 'src/lib/engine/exitMonitorLease.ts';
@@ -32,8 +33,28 @@ const read = (p) => {
   if (!existsSync(p)) { err(`${p}가 없습니다 — 확인하지 못한 것을 통과로 적지 않습니다`); return ''; }
   return readFileSync(p, 'utf8');
 };
-/** 주석은 규율이 아니다 */
-const code = (s) => s.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+/**
+ * 주석은 규율이 아니다.
+ *
+ * 예전에는 **줄 맨 앞이 `//`·`*`·`/*`인 줄만** 지웠다. 그래서 세 가지가
+ * 조용히 틀렸다 — `scripts/test-exit-authority-comment-scope.mjs`가 실제
+ * 종료 코드로 잰다:
+ *
+ *   · 거짓 초록 — `exitLeaseStore`의 compare-and-set 조건을 **쿼리에서 떼고**
+ *     같은 줄 끝에 `// .eq('fence', prevFence)`로 적어 두면 ✅가 떴다. 그
+ *     상태에서 두 실행이 같은 울타리 번호로 둘 다 주인이 된다.
+ *   · 거짓 초록 — 별표로 시작하지 않는 블록 주석 본문도 코드로 읽혔다.
+ *   · 거짓 빨강 — 금지 패턴을 코드 줄의 행 끝 주석으로 **언급만** 해도 ❌가
+ *     떴다. 그러면 사람은 규칙을 지키는 대신 주석을 지우는 쪽으로 배운다.
+ *
+ * 그래서 인용 상태를 따라가는 **정본 하나**(`scripts/lib/strip-comments.mjs`)를
+ * 쓴다. 검사기마다 복사해 두면 언젠가 한쪽만 고쳐지고, 그때부터 그 검사기는
+ * 조용히 아무것도 막지 않는다.
+ *
+ * 남는 것: **문자열 리터럴**은 여전히 코드로 읽힌다. 별도 결함군이고 여기서
+ * 초록으로 덮지 않는다 — 위 시험이 "아직 열려 있다"를 기록한다.
+ */
+const code = (s) => stripJsComments(s);
 
 const route = code(read(ROUTE));
 const lease = code(read(LEASE));
