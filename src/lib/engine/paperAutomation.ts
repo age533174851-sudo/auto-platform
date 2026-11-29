@@ -1,5 +1,6 @@
 // Durable PAPER cycles. The existing worker's PAPER exit sweep supplies the wakeup.
 // No browser timers, user tokens, exchange adapters, or TESTNET scheduler changes.
+import { PAPER_SWING_RECLAIM, SWING_MAX_HOLD_HOURS } from './paperSwingReclaim';
 import { planEntry, planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 import { buildPaperPlan } from './paperPlan';
 import { dispatchPaperEntry } from './paperDispatch';
@@ -224,6 +225,12 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   const lev = readBotLeverage(run.config, DEFAULT_RUNNER.leverage);
   if (lev.bad) return { code: 'LEVERAGE_UNKNOWN', message: lev.bad };
   cfg.leverage = lev.leverage;
+  if (bot.signal === PAPER_SWING_RECLAIM) {
+    if (tf.timeframe !== '1d' || lev.leverage !== 1) {
+      return { code: 'SWING_SETTINGS_INVALID', message: '일봉 저점 회복 스윙은 일봉과 1배를 사용합니다' };
+    }
+    cfg.maxHoldHours = SWING_MAX_HOLD_HOURS;
+  }
   const rows = async () => {
     const r = await sb.from('paper_positions').select('*').eq('user_id',run.user_id)
       .eq('paper_account_id',run.paper_account_id).eq('status','open');
@@ -273,7 +280,7 @@ export async function evaluatePaperAutomation(sb: any, run: any,
     // 봉 전체도 그대로 넘긴다. 오더블록·FVG·유동성 사냥·거래량 확인 돌파는
     // 고가·저가·거래량이 있어야 표현된다 — 없으면 그 전략들은 쉰다.
     bars:verdict.regime?.dataOk ? (regime.bars ?? null) : null,
-    signal:bot.signal,
+    signal:bot.signal, nowMs:Date.now(),
     markPrice:quotes.get(run.symbol) ?? null,
     // **이 봇이 들고 있는 것만 센다.** 계좌 전체 한도는 `paper_auto_open`
     // (104번)이 "켜 둔 봇 수"로 지킨다. 여기서 계좌 전체를 세면 BTC 봇이
@@ -285,6 +292,14 @@ export async function evaluatePaperAutomation(sb: any, run: any,
     openCount:positions.filter(p => p.strategy_id === run.bot_id && p.market === 'USDM').length,
     cfg });
   if (entry.kind !== 'OPEN') return { code: 'WAIT', message: entry.reason };
+  if (entry.signalDay != null) {
+    const past = await sb.from('paper_positions').select('id').eq('user_id',run.user_id)
+      .eq('paper_account_id',run.paper_account_id).eq('strategy_id',run.bot_id)
+      .gte('opened_at',new Date(entry.signalDay).toISOString()).limit(1);
+    if (past.error || !Array.isArray(past.data))
+      return { code: 'EVALUATION_FAILED', message: '오늘의 스윙 진입 기록을 확인하지 못했습니다' };
+    if (past.data.length) return { code: 'WAIT', message: '오늘 확정 일봉 신호로 이미 진입했습니다' };
+  }
   const plan = buildPaperPlan({ symbol:run.symbol,side:entry.side!,market:'USDM',
     quantity:entry.quantity!,leverage:cfg.leverage,markPrice:quotes.get(run.symbol)!,
     stopPrice:entry.stopPrice,takeProfit:entry.takeProfit,availableBalance:available.available });
@@ -306,23 +321,57 @@ export async function evaluatePaperAutomation(sb: any, run: any,
     message:fill.reason,...(fill.positionId ? { positionId:fill.positionId } : {}) };
 }
 
-/** At most one user per wakeup; expired leases recover the SAME durable signal. */
-export async function runDuePaperAutomation(
-  sb: any,
-  sources = paperAutomationSources,
+/** Each claimed run retains the existing PostgreSQL lease/open/finish fences. */
+export const PAPER_WAKEUP_BATCH = 10;
+export async function runDuePaperAutomation(sb: any, sources = paperAutomationSources,
   protectionBlocks?: ReadonlyMap<string, PaperAutomationResult>,
-) {
-  const claim = await sb.rpc('paper_auto_claim');
-  if (claim.error || !Array.isArray(claim.data)) return { ok:false,code:'CLAIM_UNAVAILABLE' };
-  if (!claim.data.length) return { ok:true,code:'NOT_DUE' };
-  const run = claim.data[0];
-  let result: PaperAutomationResult;
-  try {
-    const block = protectionBlocks?.get(run.paper_account_id);
-    result = block && !run.entry_position_id ? block : await evaluatePaperAutomation(sb,run,sources);
+  now: () => number = Date.now) {
+  const started = now();
+  const results: { runId: string; botId: string; code: string; message: string }[] = [];
+  // Reuse public observations within this wakeup. Account, positions and daily
+  // loss remain fresh for EACH run, after any previous settlement/entry fee.
+  const prices = new Map<string, ReturnType<typeof sources.price>>();
+  const regimes = new Map<string, ReturnType<typeof sources.regime>>();
+  const shared: typeof sources = { ...sources,
+    price: (market, symbol) => {
+      const key = `${market}:${symbol}`;
+      if (!prices.has(key)) prices.set(key, sources.price(market, symbol));
+      return prices.get(key)!;
+    },
+    regime: args => {
+      const key = `${args.symbol}:${args.side}:${args.interval}`;
+      if (!regimes.has(key)) regimes.set(key, sources.regime(args));
+      return regimes.get(key)!;
+    },
+  };
+  const outcome = (ok: boolean, code: string) => ({ ok, code, processed: results.length, results });
+  for (let i = 0; i < PAPER_WAKEUP_BATCH; i++) {
+    // The worker allows 60s. Leave time for the last evaluation and response;
+    // never claim a lease we already know we cannot process this wakeup.
+    if (now() - started >= 30_000) return outcome(results.every(r => !runtimeFailure(r.code)), 'BATCH_TIME_LIMIT');
+    let claim;
+    try { claim = await sb.rpc('paper_auto_claim'); }
+    catch { return outcome(false, 'CLAIM_UNAVAILABLE'); }
+    if (claim.error || !Array.isArray(claim.data)) return outcome(false, 'CLAIM_UNAVAILABLE');
+    if (!claim.data.length) return outcome(results.every(r => !runtimeFailure(r.code)),
+      results.find(r => runtimeFailure(r.code))?.code ?? (results.length ? results[0].code : 'NOT_DUE'));
+    const run = claim.data[0];
+    let result: PaperAutomationResult;
+    try {
+      const block = protectionBlocks?.get(run.paper_account_id);
+      result = block && !run.entry_position_id ? block : await evaluatePaperAutomation(sb, run, shared);
+    }
+    catch { result = { code:'EVALUATION_FAILED',message:'평가 자료를 확인하지 못해 새 진입을 중단했습니다' }; }
+    results.push({ runId:run.id, botId:run.bot_id, ...result });
+    try {
+      const finish = await sb.rpc('paper_auto_finish',{
+        p_run_id:run.id,p_token:run.lease_token,p_result:result });
+      if (finish.error || finish.data !== true) return outcome(false, 'RECOVERY_PENDING');
+    } catch { return outcome(false, 'RECOVERY_PENDING'); }
   }
-  catch { result = { code:'EVALUATION_FAILED',message:'평가 자료를 확인하지 못해 새 진입을 중단했습니다' }; }
-  const finish = await sb.rpc('paper_auto_finish',{ p_run_id:run.id,p_token:run.lease_token,p_result:result });
-  return { ok:!finish.error && finish.data === true,code:finish.error || finish.data !== true
-    ? 'RECOVERY_PENDING' : result.code };
+  return outcome(results.every(r => !runtimeFailure(r.code)),
+    results.find(r => runtimeFailure(r.code))?.code ?? results[0].code);
+}
+function runtimeFailure(code: string) {
+  return ['EVALUATION_FAILED','ENTRY_FAILED','EXIT_FAILED'].includes(code);
 }
