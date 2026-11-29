@@ -22,6 +22,10 @@
 //
 // 이 시험을 main 에서 돌리면 그 덮어쓰기가 실패로 나온다.
 //
+// **범위** — 덮이는 상태는 허용 목록에 있는 것만 적는다. `CLOSED` 까지
+// REVIEWING 으로 되살아나는 것은 실제 허용 상태의 일이고, 허용 목록에 없는
+// 값으로 같은 것을 보이는 대조는 "운영에서 그 상태가 된다"는 뜻이 아니다.
+//
 // 왜 `ts.transpileModule` 인가 — 내가 틀렸던 자리
 // ───────────────────────────────────────────────────────────────────
 // 앞선 커밋에서 나는 "`scripts/test-*.mjs` 는 일반 Node 라 TS 라우트를
@@ -153,7 +157,21 @@ async function reply({ start, staffMovesTo = null, text = '추가 정보 드립�
 }
 
 // ── ★ 경합 — 직원이 옮긴 상태를 되돌리지 않는다 ──────────────────
-for (const target of ['RESOLVED', 'IN_PROGRESS', 'VERIFYING', 'ON_HOLD', 'CLOSED', 'REJECTED']) {
+//
+// 여기 쓰는 상태는 **실제로 허용된 것만** 이다. `src/lib/feedback/ticket.ts`
+// 의 `STATUSES` 와 `supabase/migrations/106_feedback_board.sql` 의
+// `status` CHECK 양쪽에 있는 값이다(둘 다 읽어 확인했다):
+//
+//   RECEIVED · REVIEWING · NEEDS_INFO · IN_PROGRESS · VERIFYING ·
+//   RESOLVED · ON_HOLD · DUPLICATE · CANNOT_REPRODUCE · CLOSED
+//
+// ★ 처음에는 여기에 `REJECTED` 를 넣고 "**반려**된 문의가 되살아난다"고
+//   적었다. **그 상태는 타입에도 DB CHECK 에도 없다** — Codex 가 짚었고
+//   원문 두 곳을 읽어 확인했다. 없는 상태로 운영 증거를 적은 것은 범위를
+//   넘은 것이므로, 허용된 `DUPLICATE` · `CANNOT_REPRODUCE` 로 바꿨다.
+//   비정상 상태를 넣는 경우는 아래에 **그렇게 이름 붙여** 따로 둔다.
+for (const target of ['RESOLVED', 'IN_PROGRESS', 'VERIFYING', 'ON_HOLD',
+                      'DUPLICATE', 'CANNOT_REPRODUCE', 'CLOSED']) {
   test(`★ 읽은 뒤 직원이 ${target} 로 옮기면 그 상태가 남는다`, async () => {
     const r = await reply({ start: 'NEEDS_INFO', staffMovesTo: target });
     assert.equal(r.res.status, 201, `답장 자체는 접수돼야 한다: ${JSON.stringify(r.res.body)}`);
@@ -162,6 +180,18 @@ for (const target of ['RESOLVED', 'IN_PROGRESS', 'VERIFYING', 'ON_HOLD', 'CLOSED
       `직원이 옮긴 상태를 낡은 스냅샷으로 덮었다: ${target} → ${r.status}`);
   });
 }
+
+// ── 비정상 상태 응답도 보존한다 (운영 증거가 아니다) ──────────────
+//
+// DB CHECK 가 막는 값이라 **운영에서 이 상태가 될 수는 없다.** 그래도 쓰기에
+// 조건이 걸렸는지를 재는 데는 쓸 수 있다 — 조건이 없으면 무엇이 들어 있어도
+// REVIEWING 으로 덮기 때문이다. 이것을 "그 상태가 운영에서 되살아난다"의
+// 증거로 쓰지 않는다.
+test('비정상 상태(허용 목록에 없는 값)도 덮어쓰지 않는다 — 운영 증거는 아니다', async () => {
+  const r = await reply({ start: 'NEEDS_INFO', staffMovesTo: 'NOT_A_REAL_STATUS' });
+  assert.equal(r.res.status, 201);
+  assert.equal(r.status, 'NOT_A_REAL_STATUS');
+});
 
 // ── 대조 — 정상 전이는 그대로다 ─────────────────────────────────
 test('대조 — 경합이 없으면 NEEDS_INFO 는 REVIEWING 으로 옮긴다', async () => {
