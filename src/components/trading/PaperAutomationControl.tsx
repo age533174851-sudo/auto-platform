@@ -9,6 +9,7 @@ import type { PaperBotRuntime } from '@/lib/engine/paperBotRuntime';
 import type { PaperRunnerStatus } from '@/lib/engine/paperRunnerStatus';
 import { ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL, DEFAULT_ENTRY_SIGNAL, type EntrySignalId } from '@/lib/engine/entrySignals';
 import { derivePaperBotId, DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
+import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
 import { BAR_INTERVALS, BAR_INTERVAL_LABEL, DEFAULT_BAR_INTERVAL, type BarInterval } from '@/lib/risk/bars';
 import { nextRunText, parseAt } from '@/lib/ui/nextRunText';
 import { perfView, type BotPerf } from '@/lib/engine/paperBotPerf';
@@ -161,6 +162,7 @@ export function PaperAutomationControl() {
   const warnBots = bots.filter(b => b.signalWarning != null || b.timeframeWarning != null || b.leverageWarning != null).length;
   // 새 봇 이름은 종목·전략에서 만든다. 같은 조합이면 같은 이름이라
   // 같은 봇의 기록이 쪼개지지 않는다. 못 만들면 null이다.
+  const newBotIsSwing = newSignal === PAPER_SWING_RECLAIM;
   const newBotId = derivePaperBotId(newSymbol, newSignal, newTimeframe);
   const newBotExists = newBotId != null && bots.some(b => b.bot_id === newBotId);
   // 주기 수신(15초)으로 본다. 모의 장부라도 **조회 자체는 서버에서 당겨오는
@@ -392,15 +394,19 @@ export function PaperAutomationControl() {
           <option value="SOLUSDT">SOL / USDT</option>
         </select>
         <select aria-label="새 봇 전략" value={newSignal} disabled={busy}
-          onChange={e=>setNewSignal(e.target.value as EntrySignalId)}>
+          onChange={e=>{
+            const signal = e.target.value as EntrySignalId;
+            setNewSignal(signal);
+            if (signal === PAPER_SWING_RECLAIM) { setNewTimeframe('1d'); setNewLeverage(1); }
+          }}>
           {ENTRY_SIGNAL_IDS.map(id=><option key={id} value={id}>{ENTRY_SIGNAL_LABEL[id]}</option>)}
         </select>
-        <select aria-label="새 봇 봉 주기" value={newTimeframe} disabled={busy}
+        <select aria-label="새 봇 봉 주기" value={newTimeframe} disabled={busy || newBotIsSwing}
           onChange={e=>setNewTimeframe(e.target.value as BarInterval)}>
           {BAR_INTERVALS.map(tf=><option key={tf} value={tf}>{BAR_INTERVAL_LABEL[tf]}</option>)}
         </select>
         <select aria-label="새 봇 배율" data-testid="paper-bot-new-leverage"
-          value={newLeverage} disabled={busy}
+          value={newLeverage} disabled={busy || newBotIsSwing}
           onChange={e=>setNewLeverage(Number(e.target.value))}>
           {BOT_LEVERAGE_CHOICES.map(x=><option key={x} value={x}>{x}배</option>)}
         </select>
