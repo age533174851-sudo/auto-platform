@@ -54,6 +54,7 @@ jobs:
       EXECUTION_CONTRACT_BASE: ${{ github.event.pull_request.base.sha }}
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
