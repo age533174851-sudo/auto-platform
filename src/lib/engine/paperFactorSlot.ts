@@ -148,6 +148,13 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
       if (r === 'NOT_FOUND') {
         if (!data.calendarKnown || !data.regularSession || !finite(data.at) || data.at > s.pending.expiresAt || actionBlock)
           return result('RECOVERY_PENDING','미접수 주문 만료/장외/기업행위 — 제출하지 않고 복구 대기',original);
+        if (s.pending.side === 'BUY') {
+          const fresh=planFinancialFactor(data,null), target=fresh.targets.find(t=>t.id===s.pending!.securityId);
+          const planned=s.batch?.targets.find(t=>t.id===s.pending!.securityId);
+          if (fresh.code !== 'REBALANCE' || fresh.quarter !== s.batch?.quarter || !target || !planned
+            || Math.abs(target.weight-planned.weight)>1e-9)
+            return result('RECOVERY_PENDING','예약 후 진입 근거 변경 — 새 전송은 보류하고 기존 주문만 대조합니다',original);
+        }
         r=await broker.submit(s.pending);
       }
       const error=reconcile(s,r,data.at);

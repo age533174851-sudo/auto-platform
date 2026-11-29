@@ -180,3 +180,17 @@ test('newly published failed fundamentals stop an unsubmitted buy; replans use n
   assert.ok(f.submits.length>1);assert.notEqual(f.submits[1].clientOrderId,firstId);
   assert.equal(new Set(f.submits.map(o=>o.clientOrderId)).size,f.submits.length);
 });
+test('financial change after reservation blocks first submission but never discards an existing fill',async()=>{
+  const f=fixture(),d=dataset();await f.tick(d);await f.tick(d);const order=f.state.pending;
+  const changed=copy(d);changed.at+=60000;changed.actionsCompleteThrough=changed.at;
+  changed.quotes[0].at=changed.quotes[0].knownAt=changed.at;
+  changed.statements.push({...changed.statements[0],revision:1,versionPublishedAt:changed.at-1,
+    ingestedAt:changed.at,netIncomeTtm:-1});
+  assert.equal((await f.tick(changed)).code,'RECOVERY_PENDING');
+  assert.equal(f.submits.length,0);assert.equal(f.state.ledger.length,0);
+  assert.equal(f.state.pending.clientOrderId,order.clientOrderId);
+  f.reports.set(order.clientOrderId,{clientOrderId:order.clientOrderId,status:'FILLED',filled:order.quantity,
+    averagePrice:order.limitPrice,fee:order.quantity*order.limitPrice*.0005});
+  assert.equal((await f.tick(changed)).code,'ORDER_RECORDED');
+  assert.equal(f.state.ledger.length,1);assert.equal(f.state.sleeve.positions.A,19);
+});
