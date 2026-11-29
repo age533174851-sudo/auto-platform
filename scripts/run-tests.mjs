@@ -111,6 +111,7 @@ import { runRecoveryCenterTests } from './src/lib/ops/recoveryCenter.test';
 import { runLeverageMathTests } from './src/lib/engine/leverageMath.test';
 import { runLiveTradingGateTests } from './src/lib/engine/liveTradingGate.test';
 import { runLadderGateTests } from './src/lib/strategies/ladderGate.test';
+import { runEntryEvidenceTests } from './src/lib/engine/entryEvidence.test';
 import { runStrategyRegistryTests } from './src/lib/strategies/registry.test';
 import { runCheckFlagTests } from './src/lib/strategies/checkFlag.test';
 import { runOriginalV1Tests } from './src/lib/strategies/originalV1.test';
@@ -524,7 +525,7 @@ runCachedReadTests(); runFeedbackContextTests(); runProtectiveOrderSupportTests(
 runAiResultSourceTests(); runReconcilePlanTests(); runPersistentRuntimeTests(); runWorkerPlanTests(); runWorkerIdentityTests(); runRuntimeHealthTests(); runSchedulerReportTests(); runDataLocationTests();
 runWalletScreenTests(); runStrategySyncTests(); runKillSwitchGateTests(); runEquityCurveTests(); runWalletDetailTests(); runWalletOverviewTests(); runPerformanceTests(); runExitMonitorTests();
 runExitMonitorScheduleTests(); runExitMonitorLeaseTests(); runOpsCommandTests(); runOpsQueueTests(); runOpsViewTests(); runSelfHealTests(); runAutoVerifyTests(); runSecretParityTests();
-runIncomeIngestTests(); runStrategyConflictGateTests(); runLeverageMathTests(); runLiveTradingGateTests(); runLadderGateTests(); runEdgeTypesTests(); runWalletTruthViewTests(); runSnapshotBucketTests();
+runIncomeIngestTests(); runStrategyConflictGateTests(); runLeverageMathTests(); runLiveTradingGateTests(); runLadderGateTests(); runEntryEvidenceTests(); runEdgeTypesTests(); runWalletTruthViewTests(); runSnapshotBucketTests();
 runFxRateTests(); runCoverageSetTests(); runExecutionRuntimeTests(); runRecoveryCenterTests(); runSecretSyncTests(); runWorkerAliveTests(); runHeartbeatVerifyTests(); runExecutorEvidenceTests();
 runVercelEnvTests(); runKillSwitchTruthTests(); runKillTargetsTests(); runKillClosePlanTests(); runKillCloseRunTests(); runKillAlertTests(); runManagedPositionTests(); runLifecycleActionTests();
 runMutationGuardTests(); runEntryExitSafetyTests(); runLifecycleRowsTests(); runPostEntryRiskTests(); runPositionRiskProvenanceTests(); runRiskObservationStoreTests(); runRiskObservationEligibilityTests(); runEscapeTelemetryTests();
