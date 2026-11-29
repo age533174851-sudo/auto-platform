@@ -25,12 +25,24 @@
 // 저장소 트리는 건드리지 않는다 — 검사기가 읽는 7개 파일과 **불러오는**
 // 모듈 둘을 경로 리터럴에서 그대로 열거해 임시 디렉터리에 복사한다.
 //
+// 복사만으로는 모자랐다 — 측정으로 확인한 실패:
+//
+//   `scripts/lib/function-body.mjs`가 `require('typescript')`를 한다.
+//   샌드박스에 `node_modules`가 없으면 `Cannot find module 'typescript'`로
+//   **대조군 ①(원본 rc=0)부터 깨지고**, 그러면 이 시험의 모든 rc=1 결과가
+//   무의미해진다. 작성자 기계에는 `NODE_PATH`에 전역 typescript가 걸려
+//   있어 10/10 초록이었고, CI 러너에서는 3통과/7실패였다.
+//   `env -u NODE_PATH`로 로컬에서도 같은 3/7을 재현했다.
+//   → `node_modules`를 심링크로 걸어 둔다. 로컬 초록을 CI 초록으로
+//     읽지 않는다.
+//
 // 이름이 `test-*.mjs`라서 `ci.yml`의 글롭에 자동으로 걸린다.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   mkdtempSync, mkdirSync, copyFileSync, readFileSync, writeFileSync, rmSync,
+  symlinkSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -61,6 +73,9 @@ function sandbox(mutate) {
       mkdirSync(join(dir, dirname(rel)), { recursive: true });
       copyFileSync(join(REPO, rel), join(dir, rel));
     }
+    // function-body.mjs가 `require('typescript')`를 한다 → tsc가 필요하다.
+    // 걸지 않으면 전역 typescript가 있는 기계에서만 초록이다 (머리말 참조).
+    symlinkSync(join(REPO, 'node_modules'), join(dir, 'node_modules'));
     const edit = (fn) => {
       const p = join(dir, AUTO);
       const before = readFileSync(p, 'utf8');
