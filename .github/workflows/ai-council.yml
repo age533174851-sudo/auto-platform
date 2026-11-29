@@ -40,12 +40,6 @@ permissions:
   pull-requests: read
   issues: write
 
-# 같은 PR에서 두 번 부르면 앞의 것을 취소한다. 두 토론이 겹쳐 돌면
-# 요금은 두 배인데 결론은 하나만 읽힌다.
-concurrency:
-  group: ai-council-${{ github.event.issue.number || github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   council:
     # ★ **봇이 단 코멘트로는 돌지 않는다.** 이 줄이 무한 루프를 막는다.
@@ -59,6 +53,11 @@ jobs:
         || (github.event_name == 'pull_request_target'
           && github.event.label.name == 'ai-review')
       )
+    # Job eligibility is checked before this lock. Unrelated comments and bot
+    # replies must not cancel a queued/running review before the if guard runs.
+    concurrency:
+      group: ai-council-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -128,5 +127,5 @@ jobs:
               '실행 로그를 보세요. **의견이 없는 것이지 "문제 없음"이 아닙니다.**' \
               > /tmp/report.md
           fi
-          gh api "repos/$REPO/issues/$PR/comments" -f body@/tmp/report.md > /dev/null
+          gh api "repos/$REPO/issues/$PR/comments" -F body=@/tmp/report.md > /dev/null
           echo "코멘트를 올렸습니다 (PR #$PR)"
