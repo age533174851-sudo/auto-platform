@@ -154,10 +154,12 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
     || ![s.sleeve.allocated,s.sleeve.realizedPnl,s.sleeve.fees,s.sleeve.reservedMargin,
       s.sleeve.unrealizedPnl,s.sleeve.maxDrawdownPct,s.sleeve.peakEquity].every(finite)
     || s.sleeve.allocated <= 0 || s.sleeve.fees < 0) return result('DATA_REQUIRED','SLOT_STATE_INVALID');
+  let version=original.version, committed=original;
   const save = async(code:string,reason:string):Promise<FactorTick>=>{
-    s.version=original.version+1;s.asOf=data.at;
-    return await store.compareAndSwap(id,original.version,s) ? result(code,reason,s)
-      : result('RETRY','다른 실행이 먼저 상태를 기록했습니다');
+    s.version=version+1;s.asOf=data.at;
+    if (!await store.compareAndSwap(id,version,s)) return result('RETRY','다른 실행이 먼저 상태를 기록했습니다');
+    version=s.version;committed=JSON.parse(JSON.stringify(s));
+    return result(code,reason,committed);
   };
   // Recovery reads do not require a new trading signal or a market-open claim.
   if (s.pending) {
@@ -190,12 +192,16 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
           if (s.pending.quantity*s.pending.limitPrice>quote.averageDailyDollarVolume*P.maxParticipation+1e-7)
             return save('RISK_BLOCKED','LIQUIDITY_CHANGED — 예약 후 유동성 참여 한도 초과');
         }
+        // Revalidation is an authorization decision. A losing CAS must stop
+        // before broker I/O, not discover the race after an order was sent.
+        const authorized=await save('SUBMISSION_AUTHORIZED','기존 의도의 전송 권한을 영속 확인했습니다');
+        if (authorized.code==='RETRY') return authorized;
         r=await broker.submit(s.pending);
       }
       const error=reconcile(s,r,data.at);
-      if (error) return result('RECOVERY_PENDING',error,original);
+      if (error) return result('RECOVERY_PENDING',error,committed);
       return save(s.pending?'PARTIAL_OR_OPEN':s.batch?.failed?'ORDER_FAILED':'ORDER_RECORDED',r.status);
-    } catch { return result('RECOVERY_PENDING','주문 응답 유실 — 기존 clientOrderId로 조회 필요',original); }
+    } catch { return result('RECOVERY_PENDING','주문 응답 유실 — 기존 clientOrderId로 조회 필요',committed); }
   }
   const corporateError=actions(s,data);
   if (corporateError) return result('DATA_REQUIRED',corporateError,original);

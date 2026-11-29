@@ -75,7 +75,7 @@ test('profitability/debt filters and max five 18% names leave cash; delisted nam
 test('order intent is persisted before I/O, response loss and restart recover the same fill once',async()=>{
   const f=fixture();await f.tick();assert.equal((await f.tick()).code,'ORDER_RESERVED');assert.equal(f.submits.length,0);
   const submit=f.broker.submit;f.broker.submit=async o=>{await submit(o);throw Error('reply lost')};
-  assert.equal((await f.tick()).code,'RECOVERY_PENDING');assert.equal(f.state.ledger.length,0);assert.equal(f.submits.length,1);
+  const lost=await f.tick();assert.equal(lost.code,'RECOVERY_PENDING');assert.equal(lost.state.version,f.state.version,'return the persisted authorization snapshot after response loss');assert.equal(f.state.ledger.length,0);assert.equal(f.submits.length,1);
   f.state=JSON.parse(JSON.stringify(f.state));f.broker.submit=submit;
   assert.equal((await f.tick()).code,'ORDER_RECORDED');const fee=f.state.sleeve.fees;
   await cycle(f);await f.tick();assert.equal(f.submits.length,1);assert.equal(f.state.sleeve.fees,fee);assert.equal(f.state.ledger.length,1);
@@ -286,4 +286,10 @@ test('a missing broker record cannot resubmit the full sale after a partial exit
   const before=f.state;f.reports.delete(order.clientOrderId);
   assert.equal((await f.tick(d)).code,'RECOVERY_PENDING');assert.deepEqual(f.state,before);
   assert.equal(f.submits.length,1,'only the original entry was submitted by this fixture');
+});
+test('pending first submission must win durable CAS before any broker side effect',async()=>{
+  const f=fixture();await f.tick();await f.tick();const before=f.state;f.conflict=true;
+  assert.equal((await f.tick()).code,'RETRY');
+  assert.equal(f.submits.length,0,'losing state ownership must not submit before discovering the CAS conflict');
+  assert.deepEqual(f.state,before);
 });
