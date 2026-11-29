@@ -127,5 +127,5 @@ jobs:
               '실행 로그를 보세요. **의견이 없는 것이지 "문제 없음"이 아닙니다.**' \
               > /tmp/report.md
           fi
-          gh api "repos/$REPO/issues/$PR/comments" -f body@/tmp/report.md > /dev/null
+          gh api "repos/$REPO/issues/$PR/comments" -F body=@/tmp/report.md > /dev/null
           echo "코멘트를 올렸습니다 (PR #$PR)"
