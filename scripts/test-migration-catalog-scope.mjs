@@ -155,11 +155,27 @@ END $$;`;
   assert.equal(rc, 0, '우변 캐스트도 정당한 해법인데 막았다');
 });
 
-// ── 옛 구멍이 되살아나지 않았는가 (셋째 대조) ──
+// ── 기대값은 **실제 PostgreSQL 이 정한다** ──
 //
-// 캐스트를 세 모양으로 넓혔다. 넓히면서 "식 어딘가에 캐스트가 있으면
-// 통과"로 흘러내리면, 아래 둘이 조용히 초록이 된다. 그 둘은 **집계식의
-// 결과 타입이 그대로 name[]** 이라서 실행되는 순간 실패한다.
+// 처음에는 "그 칸에 캐스트가 붙었는가"로 판정했다. 검토에서 반례가 왔고,
+// 실제 PostgreSQL 16.15 에 읽기 전용 SELECT 로 물어 확인했다. 아래 기대값은
+// 전부 `pg_typeof(array_agg(...))` 로 **측정한 결과 타입**에서 나왔다.
+//
+//   name[]  (막아야 한다)
+//     att.attname                             · ((att.attname)) · DISTINCT att.attname
+//     att.attname ORDER BY att.attname::text  ← 정렬은 결과 타입과 무관
+//     att.attname::name · CAST(att.attname AS name)
+//     COALESCE(att.attname,'z'::name) · NULLIF(…) · GREATEST(…) · CASE … END
+//
+//   text[]  (통과해야 한다)
+//     att.attname::text · (att.attname)::text · CAST(att.attname AS text)
+//     att.attname || CAST(con.conname AS text)  ← 검토 반례. 다른 칸의 캐스트라도
+//     att.attname || con.conname                  `||` 가 결과를 text 로 만든다
+//     lower/upper/btrim/replace/substring/concat/concat_ws/format/quote_ident(att.attname)
+//
+// 그래서 "그 칸에 캐스트" 모델을 버리고 **결과가 text 임을 보일 수 있을 때만**
+// 통과시킨다. 기본값은 막는 쪽이다 — 거짓 빨강은 캐스트 한 번으로 고쳐지지만,
+// 거짓 초록은 빈 DB 재생을 조용히 막는다.
 test('ORDER BY 쪽만 캐스트한 것은 통과하지 않는다 (rc=1)', () => {
   const { rc } = sandbox(`DO $$
 BEGIN
@@ -171,9 +187,59 @@ END $$;`);
   assert.equal(rc, 1, '정렬 쪽 캐스트를 보고 통과시켰다 — 옛 구멍이 되살아났다');
 });
 
-test('다른 칸만 캐스트한 것은 통과하지 않는다 (rc=1)', () => {
-  const { rc } = sandbox(shape({ agg: 'att.attname || CAST(con.conname AS text)' }));
-  assert.equal(rc, 1, '캐스트를 칸에 묶지 않아 엉뚱한 캐스트로 통과시켰다');
+test('검토 반례 — 다른 칸의 캐스트라도 || 가 결과를 text 로 만든다 (rc=0)', () => {
+  // 실측: pg_typeof(array_agg(att.attname || CAST(con.conname AS text))) = text[]
+  //       그리고 ARRAY['symbolx'] 와의 비교가 t 로 성립한다.
+  // 고치기 전에는 rc=1 이었다 — 정상 SQL 을 막는 거짓 빨강이었다.
+  const { rc, out } = sandbox(shape({ agg: 'att.attname || CAST(con.conname AS text)' }));
+  assert.equal(rc, 0, `|| 로 text 가 되는 식을 거짓 빨강으로 막았다:\n${out.slice(0, 700)}`);
+});
+
+test('캐스트가 하나도 없는 || 도 text 다 (rc=0)', () => {
+  // 실측: pg_typeof(array_agg(att.attname || con.conname)) = text[]
+  const { rc } = sandbox(shape({ agg: 'att.attname || con.conname' }));
+  assert.equal(rc, 0);
+});
+
+test('text 를 돌려주는 함수가 식 전체를 감싸면 통과한다 (rc=0)', () => {
+  // 실측: lower/upper/concat/quote_ident 전부 text[]
+  for (const agg of [
+    'lower(att.attname)', 'upper(att.attname)',
+    'concat(att.attname, con.conname)', 'quote_ident(att.attname)',
+  ]) {
+    const { rc, out } = sandbox(shape({ agg }));
+    assert.equal(rc, 0, `${agg} 는 text[] 인데 막았다:\n${out.slice(0, 400)}`);
+  }
+});
+
+// ── 그런데 **맨 칸이 아니어도 name[] 인 것들**은 계속 막아야 한다 ──
+//
+// "맨 칸만 잡자"로 좁히면 아래 넷을 잃는다. 넷 다 실측 name[] 이다.
+test('name 으로 되돌리는 캐스트는 통과하지 않는다 (rc=1)', () => {
+  for (const agg of ['att.attname::name', 'CAST(att.attname AS name)']) {
+    const { rc } = sandbox(shape({ agg }));
+    assert.equal(rc, 1, `${agg} 는 name[] 인데 통과시켰다`);
+  }
+});
+
+test('타입을 보존하는 구문은 통과하지 않는다 (rc=1)', () => {
+  // 실측: COALESCE·NULLIF·GREATEST·CASE 는 name 인자에 name[] 을 돌려준다
+  for (const agg of [
+    "COALESCE(att.attname, 'z'::name)",
+    "NULLIF(att.attname, 'z'::name)",
+    'GREATEST(att.attname, con.conname)',
+    'CASE WHEN true THEN att.attname ELSE con.conname END',
+  ]) {
+    const { rc } = sandbox(shape({ agg }));
+    assert.equal(rc, 1, `${agg} 는 name[] 인데 통과시켰다`);
+  }
+});
+
+test('겉괄호와 DISTINCT 는 맨 칸을 숨기지 못한다 (rc=1)', () => {
+  for (const agg of ['((att.attname))', 'DISTINCT att.attname']) {
+    const { rc } = sandbox(shape({ agg }));
+    assert.equal(rc, 1, `${agg} 는 name[] 인데 통과시켰다`);
+  }
 });
 
 // ── 검사기가 대상을 잃으면 통과로 적지 않는다 ──
@@ -195,5 +261,8 @@ test('구간 판정이 겹 수 추측으로 돌아가지 않았다', () => {
     .split('\n').filter((l) => !/^\s*(\/\/|\*)/.test(l)).join('\n');
   assert.match(code, /function enclosingTails\(/, '감싼 괄호를 전부 올라가는 함수가 없다');
   assert.doesNotMatch(code, /function afterEnclosing\(/, '한 겹만 올라가던 옛 함수가 남아 있다');
-  assert.match(code, /function castedAway\(/, '캐스트 판정이 한 곳에 모여 있지 않다');
+  assert.match(code, /function resultIsText\(/, '결과 타입 판정이 한 곳에 모여 있지 않다');
+  assert.doesNotMatch(code, /function castedAway\(/,
+    '"그 칸에 캐스트가 붙었는가" 모델이 남아 있다 — 실측으로 틀린 모델이다');
+  assert.match(code, /function aggExprOf\(/, 'ORDER BY·DISTINCT·겉괄호를 벗기는 자리가 없다');
 });

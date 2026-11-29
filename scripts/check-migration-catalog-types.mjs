@@ -173,24 +173,90 @@ function enclosingTails(src, aggStart) {
 }
 
 /**
- * 집계식 안에서 이 칸이 `name`을 벗어났는가.
+ * 집계식의 **결과 타입이 text인가.**
  *
- * 세 가지 **정당한** 모양을 전부 받는다. 처음에는 `col::text` 하나만
- * 봤는데, 그것은 아래 둘을 **거짓 빨강**으로 막았다 — 실제로 돌려
- * 확인했다. 둘 다 `name`을 벗어나므로 막을 이유가 없다:
+ * 처음에는 "그 칸에 캐스트가 붙었는가"를 봤다. 그 모델은 틀렸다 —
+ * **실제 PostgreSQL로 재서** 확인했다(16.15, 읽기 전용 SELECT):
  *
- *   att.attname::text          ← 원래 보던 모양
- *   (att.attname)::text        ← 괄호가 끼면 못 봤다
- *   CAST(att.attname AS text)  ← 표준 SQL 캐스트인데 못 봤다
+ *   array_agg(att.attname)                            name[]   ← 이 검사의 대상
+ *   array_agg(att.attname ORDER BY att.attname::text) name[]   ← 정렬은 결과와 무관
+ *   array_agg(att.attname::text)                      text[]
+ *   array_agg(CAST(att.attname AS text))              text[]
+ *   array_agg((att.attname)::text)                    text[]
+ *   array_agg(att.attname || CAST(con.conname AS text))  text[]  ← 검토 반례
+ *   array_agg(att.attname || con.conname)             text[]
+ *   array_agg(lower(att.attname))                     text[]
  *
- * 캐스트는 **그 칸에 묶어서** 본다. 식 어딘가에 캐스트가 있다는 이유로
- * 통과시키면, 정렬 쪽 캐스트를 보고 통과시킨 옛 구멍이 되돌아온다.
+ * 즉 **다른 칸의 캐스트라도 `||`가 결과를 text로 만든다.** 그 칸에 캐스트가
+ * 없다고 결과가 `name[]`인 것은 아니다. 고치기 전 이 세 줄은 거짓 빨강이었다
+ * — 정상 SQL을 "실행되는 순간 항상 실패한다"고 막았다.
+ *
+ * 반대로 **맨 칸이 아니면서도 `name[]`인 것들**이 있다. 같은 측정이다:
+ *
+ *   array_agg(att.attname::name)                      name[]
+ *   array_agg(CAST(att.attname AS name))              name[]
+ *   array_agg(COALESCE(att.attname, 'z'::name))       name[]
+ *   array_agg(NULLIF(att.attname, 'z'::name))         name[]
+ *   array_agg(GREATEST(att.attname, con.conname))     name[]
+ *   array_agg(CASE WHEN … THEN att.attname … END)     name[]
+ *   array_agg(DISTINCT att.attname) · array_agg(((att.attname)))  name[]
+ *
+ * 그래서 "맨 칸만 잡자"로 좁히면 **맞던 것 넷을 잃는다.** 정규식으로 SQL
+ * 타입 추론을 다 할 수는 없으므로, **기본값을 막는 쪽**으로 둔다: 결과가
+ * text임을 아래 셋 중 하나로 **보일 수 있을 때만** 통과시킨다. 거짓 빨강은
+ * 캐스트 한 번으로 즉시 고쳐지지만, 거짓 초록은 빈 DB 재생을 조용히 막는다.
+ *
+ *   ① 그 칸에 묶인 text 캐스트 — `col::text` · `(col)::text` · `CAST(col AS text)`
+ *   ② `||` 이어 붙이기 — `name || 무엇이든`은 text다 (실측)
+ *   ③ text를 돌려주는 함수가 식 **전체**를 감싼다 (아래 목록은 실측한 것만)
+ *
+ * **남는 한계 (닫혔다고 적지 않는다):** `COALESCE`·`NULLIF`·`GREATEST`·`CASE`
+ * 안에 섞인 `::text`는 결과를 text로 만들 수 있는데 이 판정은 그것을 보지
+ * 않는다 → 그쪽은 **거짓 빨강**이고, 캐스트를 바깥에 한 번 더 붙이면 통과한다.
+ * ③의 목록도 실측한 아홉 개뿐이다 — "모든 함수"가 아니다.
  */
 const CAST_TYPE = '(?:text|varchar|character\\s+varying)';
-function castedAway(aggExpr, col) {
-  return new RegExp(`\\b${col}\\s*::\\s*${CAST_TYPE}`, 'i').test(aggExpr)
+
+/** 실제 PostgreSQL에서 `name` 인자에 text를 돌려주는 것을 확인한 것만 적는다 */
+const TEXT_FUNCTIONS = [
+  'lower', 'upper', 'btrim', 'ltrim', 'rtrim', 'trim',
+  'replace', 'substring', 'substr',
+  'concat', 'concat_ws', 'format', 'quote_ident',
+];
+
+/** `ORDER BY`·`DISTINCT`·겉괄호를 벗겨 집계되는 식만 남긴다 */
+function aggExprOf(arg) {
+  let e = String(arg ?? '').split(/\bORDER\s+BY\b/i)[0].trim();
+  e = e.replace(/^DISTINCT\s+/i, '').trim();
+  for (;;) {
+    if (!e.startsWith('(')) break;
+    const close = matchParen(e, 0);
+    if (close !== e.length - 1) break;      // 겉괄호가 식 전체를 감싸지 않는다
+    e = e.slice(1, -1).trim();
+  }
+  return e;
+}
+
+function resultIsText(aggExpr, col) {
+  // ① 그 칸에 묶인 text 캐스트. **칸에 묶어서** 본다 — 식 어딘가에 캐스트가
+  //    있다는 이유로 통과시키면 정렬 쪽 캐스트를 보고 통과시킨 옛 구멍이
+  //    되돌아온다(`ORDER BY att.attname::text`는 결과가 name[]이다).
+  const tied = new RegExp(`\\b${col}\\s*::\\s*${CAST_TYPE}`, 'i').test(aggExpr)
     || new RegExp(`\\(\\s*(?:\\w+\\s*\\.\\s*)?${col}\\s*\\)\\s*::\\s*${CAST_TYPE}`, 'i').test(aggExpr)
     || new RegExp(`\\bCAST\\s*\\(\\s*(?:\\w+\\s*\\.\\s*)?${col}\\s+AS\\s+${CAST_TYPE}\\s*\\)`, 'i').test(aggExpr);
+  if (tied) return true;
+
+  // ② 이어 붙이기. `name || 무엇이든`은 text다 (실측).
+  if (aggExpr.includes('||')) return true;
+
+  // ③ text를 돌려주는 함수가 식 **전체**를 감싼다. 안쪽에만 있는 것은
+  //    세지 않는다 — `CASE WHEN lower(x)=… THEN att.attname END`은 name[]이다.
+  const call = new RegExp(`^(?:${TEXT_FUNCTIONS.join('|')})\\s*\\(`, 'i').exec(aggExpr);
+  if (call) {
+    const open = aggExpr.indexOf('(', call[0].length - 1);
+    if (open >= 0 && matchParen(aggExpr, open) === aggExpr.length - 1) return true;
+  }
+  return false;
 }
 
 const files = readdirSync(DIR).filter(n => n.endsWith('.sql')).sort();
@@ -212,13 +278,13 @@ for (const name of files) {
     // 가 통과했다 — 집계식은 캐스트가 없어 결과는 그대로 `name[]`인데,
     // 정렬 쪽 캐스트를 보고 "맞췄다"고 읽은 것이다. **되돌리기 검증에서
     // 이 구멍이 그대로 드러났다.**
-    const aggExpr = arg.split(/\bORDER\s+BY\b/i)[0];
+    const aggExpr = aggExprOf(arg);
     const col = NAME_COLUMNS.find(c => new RegExp(`\\b${c}\\b`).test(aggExpr));
     if (!col) continue;
     scanned += 1;
 
     // 집계식 안에서 `name`을 벗어났는가. `att.attname::text` 형태를 본다.
-    const casted = castedAway(aggExpr, col);
+    const casted = resultIsText(aggExpr, col);
 
     // 이 array_agg 결과를 `ARRAY[ … ]` 리터럴과 비교하는가.
     //
