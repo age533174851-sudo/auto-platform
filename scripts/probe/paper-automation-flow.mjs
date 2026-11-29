@@ -229,6 +229,26 @@ try {
   assert.equal(q(`SELECT status FROM paper_positions WHERE id='${manualPosition.id}'`)[0],'closed');
   await after.screenshot({path:join(out,'manual-short.png'),fullPage:true});
 
+  // C layout uses the same account and run records on production entry points.
+  const overviewPage = await resumed.newPage();
+  await overviewPage.route('**/*', dashboardRoute);
+  const paperOverview = overviewPage.getByTestId('paper-operations-overview');
+  for (const tab of ['auto','home','trading']) {
+    await overviewPage.goto(origin+'/?tab='+tab,{waitUntil:'domcontentloaded',timeout:120000});
+    await paperOverview.getByText('최근 자동 진입').waitFor();
+    await paperOverview.getByText('BTCUSDT 롱').waitFor();
+    if(tab !== 'trading') {
+      await paperOverview.getByText('가상 잔고').waitFor();
+      await paperOverview.getByText('누적 실현 손익').waitFor();
+      await paperOverview.getByText('모의 엔진',{exact:true}).waitFor();
+      assert.equal(await paperOverview.getByText(/ USDT$/).count(),2);
+    }
+    assert.ok(await paperOverview.evaluate(node=>node.scrollWidth<=node.clientWidth+1));
+    await overviewPage.screenshot({path:join(out,'c-plan-'+tab+'.png')});
+  }
+  await overviewPage.close();
+  console.log('PASS C layout: real PAPER account/entry on 390px auto, home and trade screens');
+
   // A missing mark in one account must not stall a different account.
   const otherUid = '659faaba-cd38-44e2-a95d-4c7f9663eeac';
   q(`INSERT INTO paper_accounts(user_id,is_default,balance,initial_balance,started_at)
