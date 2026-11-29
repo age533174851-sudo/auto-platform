@@ -135,6 +135,12 @@ const RULES: Record<MismatchCode, Rule> = {
     why: '포지션 수량을 읽지 못했습니다 — 노출을 모르는 채로 맞추거나 들여오지 않습니다',
     safeToAutomate: false, destructive: false,
   },
+  POSITION_SNAPSHOT_AMBIGUOUS: {
+    authority: 'UNKNOWN', action: 'MANUAL_ONLY',
+    label: '스냅샷 재조회 필요',
+    why: '중복 거래소 행 또는 서로 다른 앱 슬롯 설정이 있습니다 — 재조회·장부 대조 없이 한 값을 선택하거나 보호 주문을 바꾸지 않습니다',
+    safeToAutomate: false, destructive: false,
+  },
   LEVERAGE_DIFFERS: {
     authority: 'EXCHANGE', action: 'SYNC_LEVERAGE',
     label: '배율 맞추기',
@@ -221,9 +227,16 @@ export interface RecoveryPlan {
  * 급한 것부터 정렬한다. 보호 없는 포지션이 잔고 차이 뒤에 묻히면 안 된다.
  */
 export function recoveryPlan(mismatches: Mismatch[] | null | undefined): RecoveryPlan {
-  const steps = (Array.isArray(mismatches) ? mismatches : [])
+  const list=Array.isArray(mismatches)?mismatches:[];
+  const symbolKey=(value:string)=>value.toUpperCase().replace(/[^A-Z0-9]/g,'');
+  const ambiguousSymbols=new Set(list.filter(m=>m.code==='POSITION_SNAPSHOT_AMBIGUOUS')
+    .map(m=>symbolKey(m.symbol??'')));
+  const steps = list
     .map(recoveryStepOf)
     .filter(Boolean) as RecoveryStep[];
+  // Other diagnostics on an ambiguous symbol are not independent permission
+  // to adopt quantities, sync settings or replace protection. Other symbols run.
+  for(const st of steps)if(ambiguousSymbols.has(symbolKey(st.symbol)))st.safeToAutomate=false;
 
   const rank = (st: RecoveryStep) =>
     (st.action === 'ATTACH_STOP' ? 0

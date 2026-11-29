@@ -179,4 +179,63 @@ export function runStateReconcileTests() {
     const v = reconcileState({ appPositions: [pos()], exchangePositions: [pos()] });
     assert(!v.mismatches.some(x => String(x.code).startsWith('ORDER_')), '넘기지 않은 항목을 검사했다');
   });
+
+  console.log('[양방향·여러 슬롯 — 마지막 한 행으로 덮지 않는다]');
+  test('양방향 중 첫 LONG의 손절 소실을 정상 SHORT가 가리지 않는다', () => {
+    const v=reconcileState({appPositions:[pos(),pos({side:'SHORT'})],
+      exchangePositions:[pos({hasProtectiveStop:false}),pos({side:'SHORT'})]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='PROTECTIVE_ORDER_MISSING'));
+  });
+  test('한 방향이 거래소에 없으면 같은 종목 반대 방향으로 대체하지 않는다', () => {
+    const v=reconcileState({appPositions:[pos(),pos({side:'SHORT'})],exchangePositions:[pos({side:'SHORT'})]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_MISSING_ON_EXCHANGE'));
+  });
+  test('거래소의 추가 LONG을 앱의 같은 종목 SHORT가 숨기지 않는다', () => {
+    const v=reconcileState({appPositions:[pos({side:'SHORT'})],exchangePositions:[pos(),pos({side:'SHORT'})]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_MISSING_IN_APP'));
+  });
+  test('같은 방향 앱 슬롯은 합산 노출로 대조한다', () => {
+    const v=reconcileState({appPositions:[pos({symbol:'BTC/USDT',qty:.2}),pos({qty:.3})],exchangePositions:[pos()]});
+    eq(v.ok,true,v.summary);eq(v.blockNewOrders,false);
+  });
+  test('앞선 앱 슬롯의 미확정 수량을 뒤의 정상 수량으로 덮지 않는다', () => {
+    const v=reconcileState({appPositions:[pos({qty:NaN}),pos()],exchangePositions:[pos()]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_QTY_UNKNOWN'));
+  });
+  test('거래소 같은 방향 중복 행은 마지막 행과 일치해도 미확정이다', () => {
+    const v=reconcileState({appPositions:[pos()],exchangePositions:[pos(),pos()]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_SNAPSHOT_AMBIGUOUS'));
+  });
+  test('앱 슬롯의 서로 다른 배율·마진 관측을 임의로 한 값으로 합치지 않는다', () => {
+    for(const changed of [{leverage:20},{marginType:'cross'}]){
+      const v=reconcileState({appPositions:[pos({...changed,qty:.2}),pos({qty:.3})],exchangePositions:[pos()]});
+      eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_SNAPSHOT_AMBIGUOUS'));
+    }
+  });
+  test('양방향의 모든 입력 순서에서 같은 누락 손절을 확인한다', () => {
+    const a=[pos(),pos({side:'SHORT'})],e=[pos({hasProtectiveStop:false}),pos({side:'SHORT'})];
+    for(const appPositions of [a,[...a].reverse()])for(const exchangePositions of [e,[...e].reverse()]){
+      const v=reconcileState({appPositions,exchangePositions});eq(v.blockNewOrders,true);
+      eq(v.mismatches.filter(x=>x.code==='PROTECTIVE_ORDER_MISSING').length,1);
+    }
+  });
+  test('앱에 없는 거래소 중복 행에서 임의 수량을 가져오도록 표시하지 않는다', () => {
+    const v=reconcileState({appPositions:[],exchangePositions:[pos(),pos()]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_QTY_UNKNOWN'));
+    assert(!v.mismatches.some(x=>x.code==='POSITION_MISSING_IN_APP'));
+  });
+  test('앱 슬롯의 잘못된 부호를 다른 슬롯 수량과 상쇄하지 않는다', () => {
+    const v=reconcileState({appPositions:[pos({qty:-.2}),pos()],exchangePositions:[pos({qty:.3})]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_QTY_UNKNOWN'));
+  });
+  test('유한한 앱 슬롯 수량도 합산이 넘치면 모름이다', () => {
+    const v=reconcileState({appPositions:[pos({qty:1e308}),pos({qty:1e308})],exchangePositions:[pos({qty:1e308})]});
+    eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_QTY_UNKNOWN'));
+  });
+  test('원본 앱·거래소 스냅샷을 변경하지 않는다', () => {
+    const a=Object.freeze([Object.freeze(pos({qty:.2})),Object.freeze(pos({qty:.3}))]);
+    const e=Object.freeze([Object.freeze(pos())]);
+    const v=reconcileState({appPositions:a as unknown as PositionView[],exchangePositions:e as unknown as PositionView[]});
+    eq(v.ok,true);eq(a[0].qty,.2);eq(a[1].qty,.3);eq(e[0].qty,.5);
+  });
 }
