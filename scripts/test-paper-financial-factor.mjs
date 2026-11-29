@@ -147,3 +147,36 @@ test('risk/participation limits never borrow from other slots or add into a draw
   const h=fixture();const s=h.state;s.sleeve.maxDrawdownPct=21;h.state=s;await cycle(h);assert.equal(h.submits.length,0);
   const limited=fixture(),d=dataset();d.quotes[0].averageDailyDollarVolume=10000;await cycle(limited,d);assert.equal(limited.submits.length,0);
 });
+test('restart across a quarter never submits the remaining stale financial targets',async()=>{
+  const f=fixture(),d=dataset();
+  d.universe.members.push({...d.universe.members[0],id:'B',symbol:'BBB'});
+  d.statements.push({...d.statements[0],id:'B'});d.quotes.push({...d.quotes[0],id:'B'});
+  await f.tick(d);await f.tick(d);await f.tick(d); // A filled; B is not submitted.
+  const later=copy(d);later.at=Date.parse('2026-07-02T15:00Z');later.actionsCompleteThrough=later.at;
+  for(const q of later.quotes)q.at=q.knownAt=later.at;
+  for(const s of later.statements)s.netIncomeTtm=-1;
+  assert.equal((await f.tick(later)).code,'REPLAN_REQUIRED');
+  assert.equal(f.state.pending,null);assert.equal(f.state.sleeve.positions.A,19);
+  assert.equal(f.state.sleeve.positions.B??0,0);assert.equal(f.submits.length,1);
+  await cycle(f,later);assert.equal(f.state.sleeve.positions.A??0,0);
+  assert.ok(f.submits.every(o=>o.side!=='BUY'||o.securityId==='A'));
+});
+test('newly published failed fundamentals stop an unsubmitted buy; replans use new client IDs',async()=>{
+  const f=fixture(),d=dataset();
+  d.universe.members.push({...d.universe.members[0],id:'B',symbol:'BBB'});
+  d.statements.push({...d.statements[0],id:'B'});d.quotes.push({...d.quotes[0],id:'B'});
+  await f.tick(d);await f.tick(d);await f.tick(d);
+  const firstId=f.submits[0].clientOrderId,invalid=copy(d);
+  invalid.at+=60000;invalid.actionsCompleteThrough=invalid.at;
+  for(const q of invalid.quotes)q.at=q.knownAt=invalid.at;
+  invalid.statements.push({...d.statements[1],revision:1,versionPublishedAt:invalid.at-1,
+    ingestedAt:invalid.at,netIncomeTtm:-1});
+  assert.equal((await f.tick(invalid)).code,'REPLAN_REQUIRED');assert.equal(f.state.pending,null);
+  const changed=copy(invalid);changed.at+=60000;changed.actionsCompleteThrough=changed.at;
+  for(const q of changed.quotes)q.at=q.knownAt=changed.at;
+  changed.statements.push({...d.statements[1],revision:2,versionPublishedAt:changed.at-1,ingestedAt:changed.at});
+  changed.quotes[0].price=150;
+  await cycle(f,changed);
+  assert.ok(f.submits.length>1);assert.notEqual(f.submits[1].clientOrderId,firstId);
+  assert.equal(new Set(f.submits.map(o=>o.clientOrderId)).size,f.submits.length);
+});

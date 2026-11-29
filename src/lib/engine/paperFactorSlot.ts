@@ -1,4 +1,4 @@
-import { FINANCIAL_FACTOR_V1 as P, factorQuote, finite, planFinancialFactor,
+import { FINANCIAL_FACTOR_V1 as P, factorQuote, factorQuarter, finite, planFinancialFactor,
   type FactorDataset, type FactorTarget } from '../strategies/fundamentalFactor';
 import { freshSleeve, applyPricedFill, applyRealized, applyFill, equityOf,
   type SleeveState } from '../strategies/sleeveLedger';
@@ -159,6 +159,10 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
   if (corporateError) return result('DATA_REQUIRED',corporateError,original);
   const markError=mark(s,data);
   if (markError) return result('DATA_REQUIRED',markError,original);
+  if (s.batch && s.batch.quarter !== factorQuarter(data.at)) {
+    s.batch=null;
+    return save('REPLAN_REQUIRED','분기 변경 — 기존 체결은 보존하고 미제출 목표를 다시 평가합니다');
+  }
   if (s.batch?.failed) return result('ORDER_FAILED','부분 체결/거절을 대조한 뒤 새 분기 계획이 필요합니다',original);
   if (!s.batch) {
     const plan=planFinancialFactor(data,s.lastQuarter);
@@ -191,6 +195,13 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
   // Price changes cannot turn a planned reduction into an early buy.
   if (side !== step.side) quantity=0;
   if (side==='BUY') {
+    const fresh=planFinancialFactor(data,null);
+    if (fresh.code !== 'REBALANCE') return result('DATA_REQUIRED',fresh.reasons.join(' · '),original);
+    const target=fresh.targets.find(t=>t.id===name);
+    if (!target || Math.abs(target.weight-weight)>1e-9) {
+      s.batch=null;
+      return save('REPLAN_REQUIRED','공개 재무/유니버스 변경으로 진입 근거가 달라져 미제출 매수를 재평가합니다');
+    }
     if (s.sleeve.maxDrawdownPct>=P.maxDrawdownPct) quantity=0;
     const spendable=Math.max(0,factorCash(s)-Math.max(0,equityOf(s.sleeve))*P.cashReserve);
     const nameBudget=Math.max(0,Math.min(s.batch.equity,equityOf(s.sleeve))*weight-owned*q.price);
@@ -201,7 +212,7 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
   quantity=Math.min(quantity,Math.floor(q.averageDailyDollarVolume*P.maxParticipation/price/member.lotSize)*member.lotSize);
   s.batch.remaining.shift();s.batch.number++;
   if (!quantity) return save('WAIT','목표 수량/현금/유동성/낙폭 한도로 신규 주문 없음');
-  s.pending={clientOrderId:`${id}:${s.batch.quarter}:${s.batch.number}`,securityId:name,side,quantity,
+  s.pending={clientOrderId:`${id}:${s.batch.quarter}:${original.version+1}:${s.batch.number}`,securityId:name,side,quantity,
     limitPrice:price,expiresAt:data.at+5*60_000,filled:0,notional:0,fee:0};
   return save('ORDER_RESERVED','주문 의도를 먼저 영속 기록했습니다 — 다음 회차에 조회·제출');
 }
