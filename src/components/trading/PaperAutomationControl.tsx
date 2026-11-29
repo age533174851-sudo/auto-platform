@@ -5,6 +5,7 @@ import {
   refreshStart, refreshOk, refreshFailed, refreshCleared, type RefreshState,
 } from '@/lib/ui/refreshState';
 import { assess } from '@/lib/engine/dataQuality';
+import type { PaperBotRuntime } from '@/lib/engine/paperBotRuntime';
 import type { PaperRunnerStatus } from '@/lib/engine/paperRunnerStatus';
 import { ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL, DEFAULT_ENTRY_SIGNAL, type EntrySignalId } from '@/lib/engine/entrySignals';
 import { derivePaperBotId, DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
@@ -34,7 +35,7 @@ interface Status {
     /** 이 봇이 거는 배율. 서버가 판정해서 보낸다 — 화면이 계정값을 그리지 않는다 */
     leverage?: number; leverageWarning?: string;
     /** 서버가 실제 체결에서 센 성과. **없으면 null이고 0이 아니다** */
-    perf?: BotPerf | null }[];
+    perf?: BotPerf | null; runtime?: PaperBotRuntime }[];
 }
 const money = (v: unknown) => v == null || !Number.isFinite(Number(v)) ? '확인 불가' : Number(v).toLocaleString('en-US',{maximumFractionDigits:4});
 const time = (v: string | null | undefined) => v ? new Date(v).toLocaleString('ko-KR') : '아직 없음';
@@ -324,6 +325,13 @@ export function PaperAutomationControl() {
                 {pv.mark}
               </span>}
             </span>
+          </div>
+          <div data-testid={`paper-bot-runtime-${b.bot_id}`} style={{...F.caption,
+            color:['OVERDUE','UNKNOWN','RECOVERY_PENDING'].includes(b.runtime?.code ?? '') ? T.ylw : T.muted,
+            width:'100%',whiteSpace:'normal',overflowWrap:'anywhere'}} aria-live="polite">
+            <strong>{b.runtime?.label ?? '평가 상태 확인 전'}</strong>
+            <div>마지막 평가: {time(b.runtime?.lastEvaluatedAt)}</div>
+            <div>{b.runtime?.reason ?? '봇별 서버 평가 결과를 아직 받지 못했습니다.'}</div>
           </div>
           {/* ⑤ 조작 — 44px 터치. 실제로 서버를 부르는 것만 둔다 */}
           <div style={{display:'flex',gap:SP.sm,marginTop:wide ? 0 : 2,

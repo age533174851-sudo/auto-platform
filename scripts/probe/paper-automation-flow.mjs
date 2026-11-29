@@ -52,13 +52,13 @@ globalThis.fetch=async(input,init)=>{const u=new URL(typeof input==='string'?inp
 if(u.hostname.endsWith('binance.com')){if((init?.method||'GET')!=='GET')throw Error('VENUE WRITE FORBIDDEN');
 const q=JSON.parse(fs.readFileSync(process.env.PAPER_FLOW_QUOTES,'utf8'));
 if(u.pathname.endsWith('/premiumIndex'))return q.mark===null?Response.json({error:'offline price unavailable'},{status:503}):Response.json({symbol:'BTCUSDT',markPrice:String(q.mark),time:Date.now()});
-if(u.pathname.endsWith('/klines'))return Response.json(Array.from({length:120},(_,i)=>{
+if(u.pathname.endsWith('/klines')){fs.appendFileSync(process.env.PAPER_FLOW_INTERVALS,u.searchParams.get('interval')+'\\n');return Response.json(Array.from({length:120},(_,i)=>{
   // **말이 되는 봉을 준다.** 전에는 고가·저가를 '1'로 두고 종가만 100~220으로
   // 줬다 — 고가 1에 종가 150인 봉은 거래소가 줄 수 없는 모양이다. 종가만
   // 읽던 시절에는 아무도 몰랐고, 봉 전체를 읽기 시작하자 파서가 옳게 버렸다.
   const c=q.trend==='up'?100+i:q.trend==='down'?220-i:100;
   return [i*86400000,String(c),String(c+1),String(c-1),String(c),'10'];
-}));
+}));}
 throw Error('Unexpected venue read '+u.pathname);}
 if(!['127.0.0.1','localhost','[::1]'].includes(u.hostname))throw Error('External network forbidden '+u.hostname);
 return original(input,init);};`);
@@ -81,7 +81,7 @@ const gateway=createServer((req,res)=>{
 await new Promise(r=>gateway.listen(gatewayPort,'127.0.0.1',r));
 const admin='offline-paper-admin-'+randomBytes(12).toString('hex');
 const launchWeb=()=>spawn(process.execPath,['node_modules/next/dist/bin/next','dev','--hostname','127.0.0.1','--port',String(webPort)],{
-  cwd:root,env:{...process.env,NODE_OPTIONS:`--require=${preload}`,PAPER_FLOW_QUOTES:quoteFile,
+  cwd:root,env:{...process.env,NODE_OPTIONS:`--require=${preload}`,PAPER_FLOW_QUOTES:quoteFile,PAPER_FLOW_INTERVALS:join(tmp,'intervals.log'),
     NEXT_PUBLIC_SUPABASE_URL:`http://127.0.0.1:${gatewayPort}`,NEXT_PUBLIC_SUPABASE_ANON_KEY:'offline-public-key',
     SUPABASE_SERVICE_ROLE_KEY:serviceToken,ADMIN_SECRET:admin},stdio:['ignore',webLog,webLog]});
 let web=launchWeb();
@@ -224,6 +224,37 @@ try {
   assert.equal((await call('/api/paper/close',{positionId:manualPosition.id})).body.ok,true);
   assert.equal(q(`SELECT status FROM paper_positions WHERE id='${manualPosition.id}'`)[0],'closed');
   await after.screenshot({path:join(out,'manual-short.png'),fullPage:true});
+  // Ten independently registered bots must ALL evaluate in one server wakeup.
+  // This exercises the app evaluator and money ledger, not ten unrelated campaigns.
+  q(`UPDATE paper_accounts SET balance=100000 WHERE user_id='${uid}'`);
+  quote(3000);
+  for(let i=0;i<10;i++) {
+    const started=await call('/api/paper/automation',{action:'start',botId:`runtime-slot-${i}`,
+      symbol:'BTCUSDT',interval:60,signal:'trend-follow',timeframe:i%2?'5m':'1m',leverage:1});
+    assert.equal(started.status,200,JSON.stringify(started));
+  }
+  const tenTick=await wake();assert.equal(tenTick.status,200,JSON.stringify(tenTick));
+  assert.equal(tenTick.body.automation.processed,10,JSON.stringify(tenTick));
+  assert.equal(tenTick.body.automation.results.filter(r=>r.code==='ENTERED').length,10,JSON.stringify(tenTick));
+  assert.equal(q("SELECT count(DISTINCT strategy_id) FROM paper_positions WHERE status='open'")[0],'10');
+  const positionsBeforeRetry=q("SELECT count(*) FROM paper_positions")[0];
+  due();const tenRetry=await wake();assert.equal(tenRetry.body.automation.processed,10);
+  assert.equal(tenRetry.body.automation.results.filter(r=>r.code==='WAIT').length,10);
+  assert.equal(q("SELECT count(*) FROM paper_positions")[0],positionsBeforeRetry,'retries cannot duplicate entries');
+  const intervalLog=readFileSync(join(tmp,'intervals.log'),'utf8');
+  assert.ok(intervalLog.includes('1m'));assert.ok(intervalLog.includes('5m'));
+  const delayedStatus=await call('/api/paper/automation');
+  assert.equal(delayedStatus.body.bots.filter(b=>b.bot_id.startsWith('runtime-slot-') && b.runtime.code==='OVERDUE').length,10);
+  offset=0;quote(3000); // Align fixture clock for fresh per-bot status.
+  const runtimeStatus=await call('/api/paper/automation');
+  assert.equal(runtimeStatus.body.bots.filter(b=>b.bot_id.startsWith('runtime-slot-') && b.runtime.code==='WAIT' && b.runtime.lastEvaluatedAt).length,10);
+  await after.reload({waitUntil:'domcontentloaded'});
+  const card=after.getByTestId('paper-bot-runtime-runtime-slot-9');
+  await card.waitFor();assert.match(await card.innerText(),/평가 정상 · 관망/);
+  assert.match(await card.innerText(),/마지막 평가:/);
+  await after.screenshot({path:join(out,'ten-bots-runtime.png'),fullPage:true});
+  writeFileSync(join(out,'ten-bots.json'),JSON.stringify({tenTick:tenTick.body,tenRetry:tenRetry.body,runtime:runtimeStatus.body.bots},null,2));
+  console.log('PASS 10 actual PAPER bot evaluations + 10 virtual ledger fills in one wakeup; repeat -> 10 WAIT / no duplicates; selected 1m/5m source; mobile last-evaluation and reason');
   await resumed.close();
   writeFileSync(join(out,'evidence.json'),JSON.stringify({localPostgres:true,officialPostgrest:true,fixtureAuth:true,fixtureQuotes:true,browserClosedBeforeTicks:true,serverProcessRestarted:true,firstTick:tick.body,finalStatus:status.body,missingQuotes:noPrice.body,exits,manualShort:{positionId:manualPosition.id,side:manualPosition.side,stopLoss:manualPosition.stop_loss,reply:manualBody}},null,2));
   console.log('PASS browser start -> real API/PostgREST/PG -> browser closed -> server restarted -> repeated cycles -> virtual fill/fee -> stop -> protective SL/TP/LIQUIDATION; MAX_HOLD; history; stale quotes blocked; manual SHORT UI/API/DB/close');

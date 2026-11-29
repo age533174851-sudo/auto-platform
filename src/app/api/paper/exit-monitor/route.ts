@@ -167,8 +167,11 @@ async function sweep(uid: string | null) {
     } catch { automation = { ok: false, code: 'AUTOMATION_UNAVAILABLE' }; }
   }
 
+  if (uid === null && automation === null) automation = { ok:false,
+    code:failed > 0 ? 'PROTECTIVE_EXIT_FAILED' : 'PROTECTIVE_PRICE_UNKNOWN' };
+  const tickOk = failed === 0 && automation?.ok !== false;
   return NextResponse.json({
-    ok: failed === 0,
+    ok: tickOk,
     scanned: plan.scanned,
     closed,
     // 다른 실행기가 먼저 닫은 것. **실패가 아니다**
@@ -183,7 +186,7 @@ async function sweep(uid: string | null) {
     results,
     automation,
     checkedAt: nowMs,
-  }, { status: failed === 0 ? 200 : 500, headers: { 'Cache-Control': 'no-store' } });
+  }, { status: tickOk ? 200 : 503, headers: { 'Cache-Control': 'no-store' } });
 }
 
 // ── 입구 ──
