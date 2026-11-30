@@ -214,23 +214,22 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   const { signal: _signalKey, ...runCfg } = (run.config ?? {}) as Record<string, unknown>;
   const cfg = { ...DEFAULT_RUNNER, ...runCfg };
   const bot = readBotSignal(run.config);
-  // 적혀 있는데 모르는 전략이면 **진입하지 않는다.** 이 회차를 기본 전략으로
-  // 돌려 버리면 그 체결이 이 봇의 기록이 된다.
-  if (bot.bad) return { code: 'SIGNAL_UNKNOWN', message: bot.bad };
-  // 주기도 모르면 멈춘다 — 모르는 주기로 "일단 일봉" 돌리지 않는다.
   const tf = readBotTimeframe(run.config);
-  if (tf.bad) return { code: 'TIMEFRAME_UNKNOWN', message: tf.bad };
-  // 배율도 모르면 멈춘다. `runCfg`가 config를 통째로 펼치므로 검증하지
-  // 않으면 이상한 값이 그대로 `cfg.leverage`가 되어 체결에 적힌다.
   const lev = readBotLeverage(run.config, DEFAULT_RUNNER.leverage);
-  if (lev.bad) return { code: 'LEVERAGE_UNKNOWN', message: lev.bad };
+  // Entry configuration cannot veto an owned holding's saved SL/TP/liquidation.
+  // Keep the established error codes, but return only after known owned exits.
+  const settingsFailure: PaperAutomationResult | undefined = bot.bad
+    ? { code:'SIGNAL_UNKNOWN',message:bot.bad }
+    : tf.bad ? { code:'TIMEFRAME_UNKNOWN',message:tf.bad }
+    : lev.bad ? { code:'LEVERAGE_UNKNOWN',message:lev.bad }
+    : bot.signal === PAPER_SWING_RECLAIM && (tf.timeframe !== '1d' || lev.leverage !== 1)
+      ? { code:'SWING_SETTINGS_INVALID',message:'일봉 저점 회복 스윙은 일봉과 1배를 사용합니다' }
+      : undefined;
   cfg.leverage = lev.leverage;
-  if (bot.signal === PAPER_SWING_RECLAIM) {
-    if (tf.timeframe !== '1d' || lev.leverage !== 1) {
-      return { code: 'SWING_SETTINGS_INVALID', message: '일봉 저점 회복 스윙은 일봉과 1배를 사용합니다' };
-    }
-    cfg.maxHoldHours = SWING_MAX_HOLD_HOURS;
-  }
+  // An unreadable strategy is not evidence for the default holding period.
+  // Its saved price protection still runs; do not invent a time exit policy.
+  if (bot.bad) cfg.maxHoldHours = Number.POSITIVE_INFINITY;
+  else if (bot.signal === PAPER_SWING_RECLAIM) cfg.maxHoldHours = SWING_MAX_HOLD_HOURS;
   const rows = async () => {
     const r = await sb.from('paper_positions').select('*').eq('user_id',run.user_id)
       .eq('paper_account_id',run.paper_account_id).eq('status','open');
@@ -302,7 +301,7 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   // detail without changing that API contract; actual settlement failure wins.
   const blocked = exitFailure ?? (entryBlock && quoteFailure
     ? { ...entryBlock, message: `${entryBlock.message} · ${quoteFailure.message}` }
-    : entryBlock ?? quoteFailure);
+    : entryBlock ?? quoteFailure) ?? settingsFailure;
   if (blocked) return { ...blocked, message: closed ? `${closed}건 봇 보유 청산 완료 · ${blocked.message}` : blocked.message };
   if (!quotes.has(run.symbol)) {
     const price = await sources.price('USDM', run.symbol);
