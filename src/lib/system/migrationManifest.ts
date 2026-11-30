@@ -118,6 +118,7 @@ export const MIGRATION_MANIFEST: ManifestEntry[] = [
   { name: '103_paper_auto_claim_lock.sql', id: 103, risk: 'ADDITIVE', checksum: 'c854f4b23728af62' },
   { name: '104_paper_bot_slots.sql', id: 104, risk: 'ADDITIVE', checksum: '34791d117e9bbded' },
   { name: '106_feedback_board.sql', id: 106, risk: 'ADDITIVE', checksum: 'c81d05276107cc1a' },
+  { name: '20261130093332_paper_close_snapshot.sql', id: 20261130093332, risk: 'ADDITIVE', checksum: 'f357d79b4aef9248' },
 ];
 
 /** 코드가 요구하는 마이그레이션 파일 이름 (번호 순) */
