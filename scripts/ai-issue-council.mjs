@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { councilOutcome } from "./lib/council-outcome.mjs";
+import { withRetry } from "./lib/ai-retry.mjs";
 const GITHUB_API = "https://api.github.com";
 
 const EVENT_NAME = (process.env.EVENT_NAME || "workflow_dispatch").trim();
@@ -41,8 +42,17 @@ function redact(text) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// **한 번의 호출이 기다리는 시간.** AI 스튜디오(Gemini)는 긴 프롬프트에서
+// 60초를 넘기는 일이 있었고, 그때 `AbortSignal.timeout`이 던지는
+// `TimeoutError`는 아래 재시도 판정의 `HTTP 503` 문자열 검사에 걸리지
+// 않았다 — **타임아웃 한 번이 그 AI의 그 라운드를 통째로 실패로 만들었다.**
+const HTTP_TIMEOUT_MS = Math.max(1000, Number(process.env.COUNCIL_HTTP_TIMEOUT_MS || 120_000));
+/** 일시 장애 재시도: 첫 호출을 포함한 시도 횟수와 첫 대기 간격 */
+const RETRY_ATTEMPTS = Math.max(1, Number(process.env.COUNCIL_RETRY_ATTEMPTS || 3));
+const RETRY_BASE_MS = Math.max(0, Number(process.env.COUNCIL_RETRY_BASE_MS || 2000));
+
 async function fetchJson(url, options = {}) {
-  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(60_000) });
+  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
   const text = await res.text();
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${redact(text).slice(0, 300)}`);
   return text ? JSON.parse(text) : null;
@@ -130,19 +140,28 @@ async function requestGemini(model, system, user) {
 }
 
 async function callGemini(system, user) {
+  // **일시 장애는 지수 백오프로 다시 부른다.** 전에는 `HTTP 503`만 보고
+  // 고정 3초·1회였다. 타임아웃(`TimeoutError`)은 그 문자열 검사에 걸리지
+  // 않아 **재시도 없이 실패**했고, 혼잡이 3초를 넘으면 그대로 끝났다.
+  // 판정과 백오프는 `lib/ai-retry.mjs` 한 곳에 있다.
+  const noteRetry = ({ attempt, delayMs, error }) => {
+    const why = redact(String(error?.message || error?.name || error)).slice(0, 140);
+    console.log(`[info] GEMINI(${geminiModel}) 일시 장애 ${attempt}차 — ${delayMs}ms 후 재시도: ${why}`);
+  };
   try {
-    return await requestGemini(geminiModel, system, user);
+    return await withRetry(() => requestGemini(geminiModel, system, user), {
+      attempts: RETRY_ATTEMPTS, baseMs: RETRY_BASE_MS, sleep, onRetry: noteRetry,
+    });
   } catch (e) {
-    const msg = String(e.message || "");
-    if (msg.includes("HTTP 404")) {
+    // 모델이 없는 것(404)은 일시 장애가 아니다 — 다시 걸어도 같은 답이
+    // 온다. 쓸 수 있는 모델을 다시 고르고 그쪽으로 한 번 간다.
+    if (String(e.message || "").includes("HTTP 404")) {
       await resolveGeminiModel();
-      return await requestGemini(geminiModel, system, user);
+      return await withRetry(() => requestGemini(geminiModel, system, user), {
+        attempts: RETRY_ATTEMPTS, baseMs: RETRY_BASE_MS, sleep, onRetry: noteRetry,
+      });
     }
-    if (msg.includes("HTTP 503")) {
-      console.log("[info] GEMINI 503 혼잡 — 3초 후 1회 재시도");
-      await sleep(3000);
-      return await requestGemini(geminiModel, system, user);
-    }
+    // 영구 오류(400·401·403 …)는 그대로 던진다. 재시도는 원인을 가린다.
     throw e;
   }
 }
