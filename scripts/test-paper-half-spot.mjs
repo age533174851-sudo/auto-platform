@@ -44,3 +44,14 @@ test('malformed PAPER receipt remains visible without settlement: '+label,async(
  assert.equal(result.code,'FILL_REQUIRED');assert.equal(result.paper,true);
  assert.deepEqual(actions,['EVALUATE']);
 });
+
+for(const [label,badQuote] of [['missing',undefined],['null',null],['empty',{}],
+ ['no price',{at:quote.at}],['no time',{price:'110'}],['numeric price',{price:110,at:quote.at}]])
+test('unreadable quote is DATA_REQUIRED before any PAPER intent: '+label,async()=>{
+ const actions=[];let fills=0;
+ const sb={async rpc(n,a){actions.push(a.p_action);return{data:waiting}}};
+ const broker={mode:'PAPER',async fill(){fills++;return null;}};
+ const result=await run(id,sb,scope,badQuote,broker);
+ assert.equal(result.code,'DATA_REQUIRED');assert.equal(result.paper,true);
+ assert.deepEqual(actions,[]);assert.equal(fills,0);
+});

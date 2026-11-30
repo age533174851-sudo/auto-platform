@@ -34,6 +34,9 @@ export interface HalfSpotPaperBroker {
 /** A target quote never becomes a fill: only an explicit PAPER broker receipt is settled.
  * An acknowledged half fill remains durable even if the later protection RPC fails. */
 export async function runHalfSpotPaper(sb:any,scope:HalfSpotScope,quote:HalfSpotQuote,broker:HalfSpotPaperBroker|null) {
+  // Adapter input can be absent at runtime. SQL retains numeric/freshness authority.
+  if(!quote||typeof quote.price!=='string'||!quote.price.trim()||typeof quote.at!=='string'||!quote.at.trim())
+    return {paper:true,code:'DATA_REQUIRED',reason:'시점이 있는 PAPER 가격을 확인하지 못했습니다'};
   const args={p_user:scope.userId,p_account:scope.accountId,p_position:scope.positionId,
     p_price:quote.price,p_at:quote.at};
   const call=async(action:string,extra:Record<string,unknown>={})=>{
