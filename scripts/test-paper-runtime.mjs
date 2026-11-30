@@ -255,8 +255,11 @@ for(const code of ['EXIT_MARKS_UNKNOWN','PROTECTIVE_CLOSE_FAILED'])test(`${code}
   assert.equal(f.settlements.length,1);assert.equal(f.p.status,'closed');assert.equal(f.fills.length,0);
   assert.equal(f.finished[0].p_result.code,code);assert.match(f.finished[0].p_result.message,/1건.*청산 완료/);
   assert.equal(r.processed,1);
-  await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code,message:'계좌 신규 진입 보류'}]]));
-  assert.equal(f.settlements.length,1,'retry cannot add another settlement');
+  f.queued.push({...f.run,id:'retry-run',lease_token:'retry-lease'});
+  const retry=await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code,message:'계좌 신규 진입 보류'}]]));
+  assert.equal(retry.processed,1);assert.equal(f.finished[1].p_result.code,code);
+  assert.doesNotMatch(f.finished[1].p_result.message,/청산 완료/);
+  assert.equal(f.settlements.length,1,'a new claimed cycle cannot add another settlement');
 });
 test('entry-symbol quote failure cannot prevent another owned symbol time exit',async()=>{
   const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.run.symbol='ETHUSDT';
@@ -288,7 +291,7 @@ test('one throwing holding quote does not starve another known owned holding exi
     if(symbol==='BTCUSDT')throw Error('fixture transport failure');return {ok:true,price:3000};};
   const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
   assert.deepEqual(f.settlements.map(x=>x.p_position_id),[f.extra.id]);
-  assert.equal(r.code,'UNKNOWN_PRICE');assert.equal(f.p.status,'open');assert.equal(f.fills.length,0);
+  assert.equal(r.code,'UNKNOWN_PRICE');assert.match(r.message,/BTCUSDT 보유 시세를 확인하지 못했습니다/);assert.equal(f.p.status,'open');assert.equal(f.fills.length,0);
 });
 test('one rejected settlement does not starve another proven owned holding exit',async()=>{
   const f=twoOwnedPositions(),rpc=f.sb.rpc;f.sb.rpc=async(name,args)=>name==='paper_settle_close'&&args.p_position_id===f.p.id
@@ -309,4 +312,30 @@ test('an entry block still records failed ownership proof instead of claiming pr
   const r=await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code:'EXIT_MARKS_UNKNOWN',message:'신규 진입 보류'}]]));
   assert.equal(r.ok,false);assert.equal(r.code,'EVALUATION_FAILED');assert.match(f.finished[0].p_result.message,/소유/);
   assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
+});
+
+
+test('an actual settlement failure takes precedence over an unknown quote and account entry block',async()=>{
+  const f=twoOwnedPositions(),rpc=f.sb.rpc;
+  f.sources.price=async(_m,symbol)=>symbol==='ETHUSDT'?{ok:false,reason:'ETH missing'}:{ok:true,price:3000};
+  f.sb.rpc=async(name,args)=>name==='paper_settle_close'?{error:{message:'known BTC close rejected'}}:rpc(name,args);
+  const r=await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code:'PROTECTIVE_CLOSE_FAILED',message:'prior sweep failed'}]]));
+  assert.equal(r.ok,false);assert.equal(r.code,'EXIT_FAILED');assert.match(f.finished[0].p_result.message,/known BTC close rejected/);
+  assert.equal(f.p.status,'open');assert.equal(f.extra.status,'open');assert.equal(f.fills.length,0);
+});
+test('an unknown own quote takes precedence over an unrelated account entry block',async()=>{
+  const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';
+  f.sources.price=async()=>({ok:false,reason:'own BTC missing'});
+  const r=await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code:'PROTECTIVE_CLOSE_FAILED',message:'prior sweep failed'}]]));
+  assert.equal(r.code,'UNKNOWN_PRICE');assert.match(f.finished[0].p_result.message,/own BTC missing/);
+  assert.equal(f.p.status,'open');assert.equal(f.fills.length,0);
+});
+test('a throwing settlement read still permits another proven known holding exit',async()=>{
+  const f=twoOwnedPositions(),from=f.sb.from;
+  f.sb.from=table=>{const query=from(table),eq=query.eq.bind(query);let first=false;
+    query.eq=(key,val)=>{if(table==='paper_positions'&&key==='id'&&val===f.p.id)first=true;return eq(key,val)};
+    const single=query.maybeSingle.bind(query);query.maybeSingle=()=>first?Promise.reject(Error('fixture close lookup failed')):single();return query;};
+  const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+  assert.equal(r.code,'EXIT_FAILED');assert.match(r.message,/1건 봇 보유 청산 완료.*청산 결과를 확인하지 못했습니다/);
+  assert.equal(f.p.status,'open');assert.equal(f.extra.status,'closed');assert.equal(f.fills.length,0);
 });
