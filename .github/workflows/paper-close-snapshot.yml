@@ -4,12 +4,15 @@ on:
     paths:
       - 'src/lib/engine/paperStore.ts'
       - 'src/lib/engine/paperCloseSnapshot.ts'
+      - 'src/lib/engine/paperHalfSpot.ts'
+      - 'src/lib/engine/paperResearchSlots.ts'
       - 'src/components/trading/markets/PaperCloseReviewSheet.tsx'
       - 'src/components/trading/markets/ReviewSheetShell.tsx'
       - 'src/lib/trading/usePaperCloseReview.ts'
       - 'src/lib/trading/paperCloseReview.ts'
       - 'scripts/probe/position-close.mjs'
       - 'scripts/test-paper-close-snapshot*.mjs'
+      - 'scripts/test-paper-half-spot*.mjs'
       - 'scripts/ten-slot-pg.mjs'
       - 'supabase/migrations/**'
       - '.github/workflows/paper-close-snapshot.yml'
@@ -58,7 +61,7 @@ jobs:
           TEN_SLOT_PG_RESTART: >-
             docker restart ${{ job.services.postgres.id }} &&
             timeout 30 bash -c 'until pg_isready -h 127.0.0.1 -p 5432; do sleep 1; done'
-        run: node --test scripts/test-paper-close-snapshot.mjs scripts/test-paper-close-snapshot-pg.mjs
+        run: node --test --test-concurrency=1 scripts/test-paper-close-snapshot.mjs scripts/test-paper-close-snapshot-pg.mjs scripts/test-paper-half-spot.mjs scripts/test-paper-half-spot-pg.mjs
       - name: Browser tools for the existing close review probe
         run: |
           npm install --prefix "$RUNNER_TEMP/paper-probe" --package-lock=false playwright@1.62.1
