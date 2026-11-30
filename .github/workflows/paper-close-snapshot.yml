@@ -4,6 +4,11 @@ on:
     paths:
       - 'src/lib/engine/paperStore.ts'
       - 'src/lib/engine/paperCloseSnapshot.ts'
+      - 'src/components/trading/markets/PaperCloseReviewSheet.tsx'
+      - 'src/components/trading/markets/ReviewSheetShell.tsx'
+      - 'src/lib/trading/usePaperCloseReview.ts'
+      - 'src/lib/trading/paperCloseReview.ts'
+      - 'scripts/probe/position-close.mjs'
       - 'scripts/test-paper-close-snapshot*.mjs'
       - 'scripts/ten-slot-pg.mjs'
       - 'supabase/migrations/**'
@@ -16,7 +21,7 @@ concurrency:
 jobs:
   real-pg-close-snapshot:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:17.11
@@ -54,3 +59,36 @@ jobs:
             docker restart ${{ job.services.postgres.id }} &&
             timeout 30 bash -c 'until pg_isready -h 127.0.0.1 -p 5432; do sleep 1; done'
         run: node --test scripts/test-paper-close-snapshot.mjs scripts/test-paper-close-snapshot-pg.mjs
+      - name: Browser tools for the existing close review probe
+        run: |
+          npm install --prefix "$RUNNER_TEMP/paper-probe" --package-lock=false playwright@1.62.1
+          "$RUNNER_TEMP/paper-probe/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Build the offline UI fixture
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: https://probe-local.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: offline-public-key
+        run: npm run build
+      - name: Close failure stays visible at 360, 390 and 430 pixels
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: https://probe-local.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: offline-public-key
+          SUPABASE_SERVICE_ROLE_KEY: offline-no-service-credentials
+          NODE_PATH: ${{ runner.temp }}/paper-probe/node_modules
+        run: |
+          set -euo pipefail
+          npm start -- --hostname 127.0.0.1 --port 3100 > "$RUNNER_TEMP/paper-close-ui-server.log" 2>&1 &
+          paper_ui_pid=$!
+          trap 'kill "$paper_ui_pid" 2>/dev/null || true' EXIT
+          node --input-type=module -e 'for(let i=0;i<100;i++){try{if((await fetch("http://127.0.0.1:3100/")).ok)process.exit(0)}catch{}await new Promise(r=>setTimeout(r,250))}process.exit(1)'
+          export CHROMIUM_PATH="$(node -p "require('playwright').chromium.executablePath()")"
+          node scripts/probe/position-close.mjs 3100 "$RUNNER_TEMP/paper-close-ui"
+      - name: Preserve browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-close-ui
+          path: |
+            ${{ runner.temp }}/paper-close-ui
+            ${{ runner.temp }}/paper-close-ui-server.log
+          retention-days: 7
+          if-no-files-found: ignore

@@ -262,8 +262,7 @@ export async function closePaperPosition(
   // 원가·잔여량이 바뀌면 정산을 거부하고 다음 평가가 새 수량으로 계산한다.
   let settled: any = null;
   try {
-    const { data, error: rpcErr } = await sb.rpc(expectedSnapshot ? 'paper_settle_close_checked' : 'paper_settle_close', {
-      ...(expectedSnapshot ? { p_expected_snapshot: expectedSnapshot } : {}),
+    const settlementArgs = {
       p_position_id: positionId,
       p_exit_price: closed.exitPrice,
       p_exit_reason: closed.exitReason,
@@ -273,7 +272,11 @@ export async function closePaperPosition(
       p_pnl_pct: closed.pnlPct,
       // 진입과 같은 자리에서 만든다. 없으면 포지션을 닫지도 않는다.
       p_event_effective_at: paperEventTimeNow(),
-    });
+    };
+    // Both named RPCs settle atomically. SPOT never falls back after a failed check.
+    const { data, error: rpcErr } = expectedSnapshot
+      ? await sb.rpc('paper_settle_close_checked', { ...settlementArgs, p_expected_snapshot: expectedSnapshot })
+      : await sb.rpc('paper_settle_close', settlementArgs);
     if (rpcErr) throw new Error(String((rpcErr as any).message ?? rpcErr));
     settled = Array.isArray(data) ? data[0] : data;
   } catch (e: any) {
