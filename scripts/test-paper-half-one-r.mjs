@@ -169,3 +169,11 @@ test('unrepresentable cost BE remains unknown instead of becoming a zero or exec
  s.riskBudget=Number.MAX_VALUE*.01;s.sleeve.fees=Number.MAX_VALUE-1e305;
  const d=decide(s,profit(s));assert.equal(d.decision.kind,'WAIT');assert.match(d.decision.reason,/COST_BASIS_REQUIRED/);assert.equal(d.decision.intent,null);
 });
+test('a favorable fill at or below the planned stop cannot invent a positive 1R target',()=>{
+ let s=decide(start(),market()).state;const price=s.initialStop-1;
+ s=ack(s,report(s,{averagePrice:price,fee:s.pending.quantity*price*P.feeRate})).state;
+ s=execute(s,market());assert.equal(s.protectedQty,s.sleeve.positions.SYNTHETIC);
+ const d=decide(s,market(1,{price:101,signalValid:false}));
+ assert.equal(d.decision.kind,'WAIT');assert.match(d.decision.reason,/RISK_BASIS_REQUIRED/);
+ assert.equal(s.halfTake,null);assert.equal(s.partialTaken,false);
+});

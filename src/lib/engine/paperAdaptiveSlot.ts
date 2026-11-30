@@ -197,6 +197,7 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
       if(stop>=price)return issue('EXIT',position,price,'확인된 잔여 수량의 비용 본전 보호 가격 도달');
       return issue('MOVE_STOP',position,stop,n.partialTaken?'절반 누적 체결 완료 — 잔여 수량과 비용 본전 보호 확인':'절반 목표 미완료 — 실제 잔여 수량만 기존 손절로 보호');
     }
+    if(oneR&&risk<=0)return waitMarked('RISK_BASIS_REQUIRED — 실제 평균 체결가와 초기 손절 사이의 양수 R이 필요합니다');
     const plan=buildExitPlan({side:'LONG',entryPrice:avg(n),stopPrice:n.initialStop,quantity:position,
       partialLadder:[{atR:policy.partialAtR,closePct:50}],qtyStep:1,minQty:1});
     const target=plan.orders.find(o=>o.kind==='PARTIAL_TP');
