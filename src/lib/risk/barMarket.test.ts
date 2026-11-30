@@ -204,6 +204,23 @@ export function runBarMarketTests() {
     eq(await fetchUsEquityBars('AAPL', '1d', 5, async () => { throw new Error('공급자 장애'); }), null);
   });
 
+  test('중복 시각이 섞인 주식 봉은 공급자 경로에서 거부한다', async () => {
+    eq(await fetchUsEquityBars('AAPL', '1h', 4,
+      async () => [bar(0), bar(H), bar(H), bar(2 * H)]), null);
+  });
+
+  test('양의 간격도 있는 역순 주식 봉은 공급자 경로에서 거부한다', async () => {
+    eq(await fetchUsEquityBars('AAPL', '1h', 5,
+      async () => [bar(0), bar(2 * H), bar(H), bar(3 * H), bar(4 * H)]), null);
+  });
+
+  test('시간순인 주식 봉의 장 마감 간격은 그대로 허용한다', async () => {
+    const bars = await fetchUsEquityBars('AAPL', '1h', 3,
+      async () => [bar(0), bar(H), bar(H + D)]);
+    assert(bars !== null, '시간순인 장 마감 간격을 거부했다');
+    eq(bars![2].openTime, H + D);
+  });
+
   test('★ 수치가 깨진 응답을 그대로 쓰지 않는다', async () => {
     eq(await fetchUsEquityBars('AAPL', '1d', 5,
       async () => [...rowsAt(D, 4), { t: 5 * D, o: 2, h: 3, l: 1, c: null, v: 1 }]), null);
