@@ -1,6 +1,8 @@
 import { FINANCIAL_FACTOR_V1 } from '../strategies/fundamentalFactor';
 import { runFactorSlot, type FactorBroker, type FactorStore } from './paperFactorSlot';
 import type { FactorDataset } from '../strategies/fundamentalFactor';
+export { PAPER_ADAPTIVE_RESEARCH_SLOT, runAdaptivePaperResearchSlot, compareAdaptivePaperResearch,
+  PAPER_HALF_ONE_R_RESEARCH_SLOT, runHalfOneRPaperResearchSlot } from './adaptivePaperResearch';
 
 /** Non-chart research dispatch; never registered as a USDM/Exact100X entry signal. */
 export const PAPER_RESEARCH_SLOTS = [{

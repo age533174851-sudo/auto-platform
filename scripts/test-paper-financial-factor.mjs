@@ -298,3 +298,55 @@ test('reserved limit buy rechecks marked name exposure when the quote rises abov
   const r=await f.tick(later);assert.equal(f.submits.length,2);
   assert.equal(r.code,'RISK_BLOCKED');assert.match(r.reason,/BUY_BUDGET_CHANGED/);
 });
+
+async function reserveProfitableSale() {
+  const f=fixture();await cycle(f);const d=dataset(Date.parse('2026-07-02T15:00Z'));
+  d.quotes[0].price=200;d.statements[0].netIncomeTtm=-1;
+  await f.tick(d);await f.tick(d);assert.equal(f.state.pending.side,'SELL');
+  return {f,d,order:f.state.pending,before:f.state};
+}
+test('confirmed full sale atomically removes unrealized gain before updating peak and drawdown',async()=>{
+  const {f,d,before}=await reserveProfitableSale();
+  assert.equal((await f.tick(d)).code,'ORDER_RECORDED');const s=f.state;
+  assert.equal(s.sleeve.positions.A??0,0);assert.equal(s.sleeve.unrealizedPnl,0);
+  assert.ok(s.sleeve.peakEquity<=before.sleeve.peakEquity+1e-8);
+  assert.ok(s.sleeve.maxDrawdownPct<.1,'only actual costs, no fictitious 13% drawdown');
+  const peak=s.sleeve.peakEquity;await f.tick(d);
+  assert.equal(f.state.sleeve.peakEquity,peak);assert.ok(f.state.sleeve.maxDrawdownPct<.1);
+});
+test('partial sale marks only remaining shares and duplicate reports do not credit profit twice',async()=>{
+  const {f,d,order,before}=await reserveProfitableSale();
+  f.reports.set(order.clientOrderId,{clientOrderId:order.clientOrderId,status:'PARTIAL',filled:8,
+    averagePrice:order.limitPrice,fee:8*order.limitPrice*P.feePct/100});
+  assert.equal((await f.tick(d)).code,'PARTIAL_OR_OPEN');const s=f.state;
+  assert.equal(s.sleeve.positions.A,11);
+  assert.ok(Math.abs(s.sleeve.unrealizedPnl-11*(200-s.sleeve.avgPrices.A))<1e-8);
+  assert.ok(s.sleeve.peakEquity<=before.sleeve.peakEquity+1e-8);
+  const economic=factorCash(s)+11*200;
+  assert.ok(Math.abs(economic-(s.sleeve.allocated+s.sleeve.realizedPnl-s.sleeve.fees+s.sleeve.unrealizedPnl))<1e-8);
+  await f.tick(d);assert.equal(f.state.ledger.length,s.ledger.length);
+  assert.equal(f.state.sleeve.realizedPnl,s.sleeve.realizedPnl);
+});
+test('flat fill recovery needs no price and records confirmed ownership and fees',async()=>{
+  const {f,d,order}=await reserveProfitableSale();
+  f.reports.set(order.clientOrderId,{clientOrderId:order.clientOrderId,status:'FILLED',filled:order.quantity,
+    averagePrice:order.limitPrice,fee:order.quantity*order.limitPrice*P.feePct/100});
+  d.quotes=[];assert.equal((await f.tick(d)).code,'ORDER_RECORDED');
+  assert.equal(f.state.sleeve.positions.A??0,0);assert.equal(f.state.sleeve.unrealizedPnl,0);
+  assert.equal(f.state.valuationRequired,null);assert.equal(f.submits.length,1);
+});
+test('missing residual quote does not erase a confirmed partial fill or claim a fresh zero valuation',async()=>{
+  const {f,d,order,before}=await reserveProfitableSale();
+  f.reports.set(order.clientOrderId,{clientOrderId:order.clientOrderId,status:'PARTIAL',filled:8,
+    averagePrice:order.limitPrice,fee:8*order.limitPrice*P.feePct/100});
+  const missing=copy(d);missing.quotes=[];const r=await f.tick(missing);
+  assert.equal(r.code,'PARTIAL_OR_OPEN');assert.match(r.reason,/VALUATION_REQUIRED/);
+  assert.equal(f.state.sleeve.positions.A,11);assert.equal(f.state.pending.filled,8);
+  assert.equal(f.state.valuationRequired,'HOLDING_PRICE_REQUIRED:A');
+  assert.equal(f.state.sleeve.peakEquity,before.sleeve.peakEquity);
+  assert.equal(f.state.sleeve.maxDrawdownPct,before.sleeve.maxDrawdownPct);
+  const fees=f.state.sleeve.fees,ledger=f.state.ledger.length;
+  await f.tick(d);assert.equal(f.state.valuationRequired,null);
+  assert.equal(f.state.sleeve.fees,fees);assert.equal(f.state.ledger.length,ledger);
+  assert.ok(Math.abs(f.state.sleeve.unrealizedPnl-11*(200-f.state.sleeve.avgPrices.A))<1e-8);
+});

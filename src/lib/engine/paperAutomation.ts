@@ -1,6 +1,7 @@
 // Durable PAPER cycles. The existing worker's PAPER exit sweep supplies the wakeup.
 // No browser timers, user tokens, exchange adapters, or TESTNET scheduler changes.
 import { PAPER_SWING_RECLAIM, SWING_MAX_HOLD_HOURS } from './paperSwingReclaim';
+import { NO_TIME_EXIT_HOURS } from './paperExitSweep';
 import { planEntry, planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 import { buildPaperPlan } from './paperPlan';
 import { dispatchPaperEntry } from './paperDispatch';
@@ -206,7 +207,7 @@ export const paperAutomationSources = {
 };
 
 export async function evaluatePaperAutomation(sb: any, run: any,
-  sources = paperAutomationSources): Promise<PaperAutomationResult> {
+  sources = paperAutomationSources, entryBlock?: PaperAutomationResult): Promise<PaperAutomationResult> {
   if (run.entry_position_id) return { code: 'ENTERED', positionId: run.entry_position_id,
     message: '이전 회차의 영속 체결을 복구했습니다' };
   // `signal`은 설정값이 아니라 **전략 선택**이다. RunnerConfig에 섞어 넣으면
@@ -214,23 +215,22 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   const { signal: _signalKey, ...runCfg } = (run.config ?? {}) as Record<string, unknown>;
   const cfg = { ...DEFAULT_RUNNER, ...runCfg };
   const bot = readBotSignal(run.config);
-  // 적혀 있는데 모르는 전략이면 **진입하지 않는다.** 이 회차를 기본 전략으로
-  // 돌려 버리면 그 체결이 이 봇의 기록이 된다.
-  if (bot.bad) return { code: 'SIGNAL_UNKNOWN', message: bot.bad };
-  // 주기도 모르면 멈춘다 — 모르는 주기로 "일단 일봉" 돌리지 않는다.
   const tf = readBotTimeframe(run.config);
-  if (tf.bad) return { code: 'TIMEFRAME_UNKNOWN', message: tf.bad };
-  // 배율도 모르면 멈춘다. `runCfg`가 config를 통째로 펼치므로 검증하지
-  // 않으면 이상한 값이 그대로 `cfg.leverage`가 되어 체결에 적힌다.
   const lev = readBotLeverage(run.config, DEFAULT_RUNNER.leverage);
-  if (lev.bad) return { code: 'LEVERAGE_UNKNOWN', message: lev.bad };
+  // Entry configuration cannot veto an owned holding's saved SL/TP/liquidation.
+  // Keep the established error codes, but return only after known owned exits.
+  const settingsFailure: PaperAutomationResult | undefined = bot.bad
+    ? { code:'SIGNAL_UNKNOWN',message:bot.bad }
+    : tf.bad ? { code:'TIMEFRAME_UNKNOWN',message:tf.bad }
+    : lev.bad ? { code:'LEVERAGE_UNKNOWN',message:lev.bad }
+    : bot.signal === PAPER_SWING_RECLAIM && (tf.timeframe !== '1d' || lev.leverage !== 1)
+      ? { code:'SWING_SETTINGS_INVALID',message:'일봉 저점 회복 스윙은 일봉과 1배를 사용합니다' }
+      : undefined;
   cfg.leverage = lev.leverage;
-  if (bot.signal === PAPER_SWING_RECLAIM) {
-    if (tf.timeframe !== '1d' || lev.leverage !== 1) {
-      return { code: 'SWING_SETTINGS_INVALID', message: '일봉 저점 회복 스윙은 일봉과 1배를 사용합니다' };
-    }
-    cfg.maxHoldHours = SWING_MAX_HOLD_HOURS;
-  }
+  // An unreadable strategy is not evidence for the default holding period.
+  // Its saved price protection still runs; do not invent a time exit policy.
+  if (!bot.bad && bot.signal === PAPER_SWING_RECLAIM) cfg.maxHoldHours = SWING_MAX_HOLD_HOURS;
+  const exitCfg = bot.bad ? { ...cfg,maxHoldHours:NO_TIME_EXIT_HOURS } : cfg;
   const rows = async () => {
     const r = await sb.from('paper_positions').select('*').eq('user_id',run.user_id)
       .eq('paper_account_id',run.paper_account_id).eq('status','open');
@@ -240,26 +240,83 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   let positions = await rows();
   // Time exits belong only to this runner and its explicit, persisted policy.
   // Global SL/TP/liquidation safety continues independently even after Stop.
-  // **이 봇의 포지션만 본다.** `paper_auto_open`이 `strategy_id`에 봇 이름을
-  // 적으므로(102번), 'paper-auto-v1'로 묶어 두면 새 봇의 포지션은 시간 청산을
-  // 영원히 못 받는다 — 손절·익절은 전역 경로가 보지만 보유시간은 이 러너만 본다.
-  const own = positions.filter(p => p.strategy_id === run.bot_id && p.market === 'USDM');
+  // 전략 이름은 후보만 고른다. 수동 주문도 같은 이름을 지정할 수 있으므로
+  // 실제 자동 체결 회차와 신호까지 연결된 보유만 이 봇의 시간 정책으로 관리한다.
+  const candidates = positions.filter(p => p.strategy_id === run.bot_id && p.market === 'USDM');
+  const ownedIds=new Set<string>();
+  if(candidates.length){
+    const unknown={code:'EVALUATION_FAILED',message:'봇 포지션 소유 근거를 조회·대조하지 못해 시간 청산과 새 진입을 보류했습니다'};
+    let proof;
+    try {
+      proof=await sb.from('paper_automation_runs').select('id,user_id,bot_id,entry_position_id')
+        .eq('user_id',run.user_id).in('entry_position_id',candidates.map(p=>p.id)).limit(candidates.length+1);
+    } catch { return unknown; }
+    if(proof.error||!Array.isArray(proof.data)||proof.data.length>candidates.length)return unknown;
+    const byPosition=new Map<string,any>();
+    for(const owner of proof.data){
+      if(!owner||typeof owner.id!=='string'||!owner.id||owner.user_id!==run.user_id
+        ||typeof owner.bot_id!=='string'||!owner.bot_id||!candidates.some(p=>p.id===owner.entry_position_id)
+        ||byPosition.has(owner.entry_position_id))return unknown;
+      byPosition.set(owner.entry_position_id,owner);
+    }
+    for(const p of candidates){
+      const owner=byPosition.get(p.id);
+      if(owner?.bot_id!==run.bot_id)continue;
+      // This immutable pair is written together by paper_auto_open (099/102/104).
+      // A user-supplied strategy name or auto-looking signal alone grants nothing.
+      if(p.signal_id!==`paper-auto:${owner.id}`)return unknown;
+      ownedIds.add(p.id);
+    }
+  }
+  const own = candidates.filter(p=>ownedIds.has(p.id));
   const quotes = new Map<string, number>();
-  for (const symbol of new Set<string>([run.symbol,...own.map(p => p.symbol)])) {
-    const price = await sources.price('USDM', symbol);
-    if (paperPriceFailed(price)) return { code: 'UNKNOWN_PRICE', message: price.reason };
-    quotes.set(symbol,price.price);
+  let exitFailure: PaperAutomationResult | undefined;
+  let quoteFailure: PaperAutomationResult | undefined;
+  let closed = 0;
+  // Entry data and an account's entry fence cannot suppress known owned exits.
+  // A failed holding remains untouched; independent known holdings still run.
+  for (const symbol of new Set<string>(own.map(p => p.symbol))) {
+    try {
+      const price = await sources.price('USDM', symbol);
+      if (paperPriceFailed(price)) quoteFailure ??= { code: 'UNKNOWN_PRICE', message: price.reason };
+      else quotes.set(symbol,price.price);
+    } catch {
+      quoteFailure ??= { code: 'UNKNOWN_PRICE', message: `${symbol} 보유 시세를 확인하지 못했습니다` };
+    }
   }
   for (const p of own) {
-    const mark = quotes.get(p.symbol)!;
-    for (const exit of planExits([openPosition(p)],mark,Date.now(),cfg)) {
-      const result = await closePaperPosition(sb,p.id,mark,exit.exitReason as any);
-      if (!result.ok && result.error !== '이미 청산된 포지션')
-        return { code: 'EXIT_FAILED', message: String(result.error).slice(0,300) };
+    const mark = quotes.get(p.symbol);
+    if (mark == null) continue;
+    for (const exit of planExits([openPosition(p)],mark,Date.now(),exitCfg)) {
+      try {
+        const result = await closePaperPosition(sb,p.id,mark,exit.exitReason as any);
+        if (result.ok) closed++;
+        else if (result.error !== '이미 청산된 포지션')
+          exitFailure ??= { code: 'EXIT_FAILED', message: String(result.error).slice(0,300) };
+      } catch {
+        exitFailure ??= { code: 'EXIT_FAILED', message: '봇 보유 청산 결과를 확인하지 못했습니다' };
+      }
     }
+  }
+  // Keep the wakeup's established account-fence code. Add a holding's quote
+  // detail without changing that API contract; actual settlement failure wins.
+  const blocked = exitFailure ?? (entryBlock && quoteFailure
+    ? { ...entryBlock, message: `${entryBlock.message} · ${quoteFailure.message}` }
+    : entryBlock ?? quoteFailure) ?? settingsFailure;
+  if (blocked) {
+    const message = settingsFailure && blocked !== settingsFailure
+      ? `${blocked.message} · ${settingsFailure.message}` : blocked.message;
+    return { ...blocked,message:closed ? `${closed}건 봇 보유 청산 완료 · ${message}` : message };
+  }
+  if (!quotes.has(run.symbol)) {
+    const price = await sources.price('USDM', run.symbol);
+    if (paperPriceFailed(price)) return { code: 'UNKNOWN_PRICE', message: price.reason };
+    quotes.set(run.symbol,price.price);
   }
   // Re-read both after settlement. A previous account snapshot must not size the next entry.
   positions = await rows();
+  if(positions.some(p=>p.strategy_id===run.bot_id&&p.market==='USDM'&&!ownedIds.has(p.id)))
+    return {code:'WAIT',message:'같은 전략 이름의 보유에 봇 체결 소유 근거가 없어 자동 인수·시간 청산·새 진입을 보류했습니다'};
   const { data: account,error } = await sb.from('paper_accounts').select('balance,started_at,is_default')
     .eq('id',run.paper_account_id).eq('user_id',run.user_id).maybeSingle();
   if (error || !account?.started_at || !account.is_default)
@@ -359,7 +416,7 @@ export async function runDuePaperAutomation(sb: any, sources = paperAutomationSo
     let result: PaperAutomationResult;
     try {
       const block = protectionBlocks?.get(run.paper_account_id);
-      result = block && !run.entry_position_id ? block : await evaluatePaperAutomation(sb, run, shared);
+      result = await evaluatePaperAutomation(sb, run, shared, block);
     }
     catch { result = { code:'EVALUATION_FAILED',message:'평가 자료를 확인하지 못해 새 진입을 중단했습니다' }; }
     results.push({ runId:run.id, botId:run.bot_id, ...result });
