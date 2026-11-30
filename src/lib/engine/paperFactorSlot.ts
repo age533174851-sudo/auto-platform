@@ -20,6 +20,8 @@ export interface FactorState {
   batch: { quarter: string; equity: number; targets: FactorTarget[];
     remaining: Array<{ id: string; side: 'BUY' | 'SELL' }>; number: number; failed: boolean } | null;
   pending: FactorOrder | null; actions: string[];
+  /** A confirmed fill can outlive its quote. Sleeve marks are stale while set. */
+  valuationRequired?: string | null;
   ledger: Array<{ id: string; securityId: string; quantity: number; price: number;
     fee: number; realized: number; at: number; kind: string }>;
 }
@@ -38,7 +40,7 @@ export interface FactorBroker {
 export function freshFactorSlot(id: string, cash: number): FactorState {
   if (!/^[A-Za-z0-9_-]{1,60}$/.test(id) || !finite(cash) || cash <= 0) throw Error('Invalid slot allocation');
   return { id,version:0,asOf:0,sleeve:freshSleeve({id,label:P.id,allocated:cash}),lastQuarter:null,
-    batch:null,pending:null,actions:[],ledger:[] };
+    batch:null,pending:null,actions:[],ledger:[],valuationRequired:null };
 }
 export const factorCash = (s: FactorState): number => s.sleeve.allocated
   + s.sleeve.realizedPnl - s.sleeve.fees - s.sleeve.reservedMargin;
@@ -60,6 +62,7 @@ function mark(s: FactorState, d: FactorDataset): string | null {
     cost += qty * avg; unrealized += qty * (q.price - avg);
   }
   s.sleeve = applyRealized({...s.sleeve,reservedMargin:cost,unrealizedPnl:unrealized},0);
+  s.valuationRequired=null;
   return factorCash(s) < -1e-7 ? 'NEGATIVE_CASH' : null;
 }
 function actions(s: FactorState, d: FactorDataset): string | null {
@@ -111,7 +114,7 @@ function actions(s: FactorState, d: FactorDataset): string | null {
   }
   return null;
 }
-function reconcile(s: FactorState, r: FactorReport, at: number): string | null {
+function reconcile(s: FactorState, r: FactorReport, data: FactorDataset): string | null {
   const o = s.pending!;
   if (r.clientOrderId !== o.clientOrderId || !['OPEN','PARTIAL','FILLED','REJECTED','CANCELLED'].includes(r.status)
     || !finite(r.filled) || r.filled < o.filled || r.filled > o.quantity || !Number.isSafeInteger(r.filled)
@@ -127,18 +130,24 @@ function reconcile(s: FactorState, r: FactorReport, at: number): string | null {
       || fee > delta * price * paperFeeRate(P.feePct) + 1e-7) return 'LIMIT_OR_FEE_CONTRACT_VIOLATION';
     if (o.side === 'BUY' && delta * price + fee > factorCash(s) + 1e-7) return 'INSUFFICIENT_CASH';
     if (o.side === 'SELL' && delta > (s.sleeve.positions[o.securityId] ?? 0)) return 'INSUFFICIENT_OWNERSHIP';
+    const {peakEquity,maxDrawdownPct}=s.sleeve;
     const fill = applyPricedFill(s.sleeve,o.securityId,o.side === 'BUY' ? delta : -delta,price,fee);
-    s.sleeve = fill.state;
+    // The shared ledger adds realized PnL before marking remaining holdings.
+    // Preserve historical metrics until that mark, never count both gains.
+    s.sleeve = {...fill.state,peakEquity,maxDrawdownPct};
     // Reserve full cash cost, never futures margin or unrealized proceeds.
     s.sleeve.reservedMargin = Object.entries(s.sleeve.positions).reduce((v,[id,q])=>v+q*(s.sleeve.avgPrices?.[id]??0),0);
     s.ledger.push({id:o.clientOrderId+':'+r.filled,securityId:o.securityId,quantity:o.side==='BUY'?delta:-delta,
-      price,fee,realized:fill.realized,at,kind:'FILL'});
+      price,fee,realized:fill.realized,at:data.at,kind:'FILL'});
   }
   o.filled=r.filled; o.notional=notional; o.fee=r.fee;
   if (['FILLED','REJECTED','CANCELLED'].includes(r.status)) {
     if (r.status !== 'FILLED') s.batch!.failed=true;
     s.pending=null;
   }
+  // Persist confirmed fills even when residual quotes are missing. The prior
+  // mark stays explicitly stale; a duplicate report can refresh it later.
+  s.valuationRequired=mark(s,data);
   return null;
 }
 export interface FactorTick { code: string; reason: string; state: FactorState | null; }
@@ -199,9 +208,10 @@ export async function runFactorSlot(id: string, data: FactorDataset | null, stor
         if (authorized.code==='RETRY') return authorized;
         r=await broker.submit(s.pending);
       }
-      const error=reconcile(s,r,data.at);
+      const error=reconcile(s,r,data);
       if (error) return result('RECOVERY_PENDING',error,committed);
-      return save(s.pending?'PARTIAL_OR_OPEN':s.batch?.failed?'ORDER_FAILED':'ORDER_RECORDED',r.status);
+      return save(s.pending?'PARTIAL_OR_OPEN':s.batch?.failed?'ORDER_FAILED':'ORDER_RECORDED',
+        r.status+(s.valuationRequired?' · VALUATION_REQUIRED: '+s.valuationRequired:''));
     } catch { return result('RECOVERY_PENDING','주문 응답 유실 — 기존 clientOrderId로 조회 필요',committed); }
   }
   const corporateError=actions(s,data);

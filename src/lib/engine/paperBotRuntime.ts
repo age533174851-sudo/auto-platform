@@ -7,6 +7,12 @@ export interface PaperBotRuntime {
   code: string; label: string; reason: string; lastEvaluatedAt: string | null;
   resultCode: string | null;
 }
+/** An account's request is the bot list; the legacy default switch controls one bot. */
+export function paperBotRequestLabel(bots: ReadonlyArray<{ enabled: boolean }> | null | undefined): string {
+  if (!Array.isArray(bots) || bots.some(b => !b || typeof b.enabled !== 'boolean'))
+    return '반복 실행 요청 확인 불가';
+  return bots.some(b => b.enabled) ? '반복 실행 요청 켜짐' : '반복 실행 정지';
+}
 export function paperBotRuntime(input: {
   enabled: boolean; nextRunAt: string | null; intervalSec: number;
   run: PaperBotRun | null; nowMs: number; unreadable?: boolean; lastCompletedAt?: string | null;
