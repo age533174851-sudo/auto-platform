@@ -309,7 +309,7 @@ async function main() {
         sha: headSha,
       }),
     });
-    if (r.ok) {
+    if (r.ok && r.body?.merged === true) {
       merged++;
       console.log(`#${pr.number} 합쳤습니다`);
       await upsertComment(pr.number,
@@ -382,6 +382,24 @@ async function main() {
     const req = deployDispatchRequest(REPO);
     const r = await api(req.path, { method: req.method, body: req.body });
     console.log(dispatchResultNote({ ok: r.ok, status: r.status, message: r.body?.message ?? null }));
+  }
+
+  // 기존 배포/스키마 후처리를 유지하면서, 자동 병합 push가 생략한 CI도 요청한다.
+  const { mainCiDispatchPlan, mainCiDispatchRequest, mainCiDispatchReceipt } =
+    await import(`file://${join(outDir, 'deployDispatch.js')}`);
+  const ci = mainCiDispatchPlan({ merged, hasToken: !!TOKEN });
+  console.log(`main CI: ${ci.code} — ${ci.reason}`);
+  if (ci.dispatch) {
+    let receipt;
+    try {
+      const req = mainCiDispatchRequest(REPO);
+      const r = await api(req.path, { method: req.method, body: req.body });
+      receipt = mainCiDispatchReceipt({ ok: r.ok, status: r.status });
+    } catch {
+      receipt = mainCiDispatchReceipt({ ok: false, status: 0 });
+    }
+    console.log(receipt.note);
+    if (!receipt.accepted) process.exitCode = 1;
   }
 
   console.log(`끝 — ${merged}건 합침`);

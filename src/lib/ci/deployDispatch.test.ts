@@ -10,10 +10,54 @@ import {
   deployDispatchPlan, deployDispatchRequest, dispatchResultNote,
   migrateDispatchPlan, migrateDispatchRequest, migrateResultNote, MIGRATE_WORKFLOW,
   DEPLOY_WORKFLOW, DEPLOY_REF,
+  mainCiDispatchPlan, mainCiDispatchRequest, mainCiDispatchReceipt,
 } from './deployDispatch';
 
 export function runDeployDispatchTests() {
   console.log('[배포 호출 — 합쳤다고 배포된 것이 아니다]');
+
+  test('병합 성공이 있으면 main CI를 한 번 요청할 계획을 만든다', () => {
+    for (const merged of [1, 2, 30]) {
+      eq(mainCiDispatchPlan({ merged, hasToken: true }).dispatch, true);
+    }
+    eq(mainCiDispatchPlan({ merged: 0, hasToken: true }).dispatch, false);
+    eq(mainCiDispatchPlan({ merged: 1, hasToken: false }).code, 'NO_TOKEN');
+  });
+  test('불명확한 병합 건수는 CI 요청의 근거가 아니다', () => {
+    for (const merged of [-1, 0.5, NaN, Infinity, '1', null] as any[]) {
+      let threw = false;
+      try { mainCiDispatchPlan({ merged, hasToken: true }); } catch (e) { threw = e instanceof RangeError; }
+      assert(threw, `병합 건수를 확인하지 못했습니다: ${merged}`);
+    }
+  });
+  test('main CI 요청은 PR ref 입력 없이 기존 ci.yml의 main만 호출한다', () => {
+    const r = mainCiDispatchRequest('owner/repo');
+    eq(r.method, 'POST');
+    eq(r.path, '/repos/owner/repo/actions/workflows/ci.yml/dispatches');
+    eq(JSON.stringify(JSON.parse(r.body)), JSON.stringify({ ref: 'main' }));
+  });
+  test('CI 요청의 저장소 형식이 불명확하면 URL을 만들지 않는다', () => {
+    for (const repo of ['owner', 'owner/repo?x=1', 'owner/repo/extra', 'o /r']) {
+      let threw = false;
+      try { mainCiDispatchRequest(repo); } catch (e) {
+        threw = e instanceof Error && e.message.includes('GitHub 저장소 형식');
+      }
+      assert(threw, repo);
+    }
+  });
+  test('204 요청 접수는 해당 SHA의 verify 완료와 구분한다', () => {
+    const r = mainCiDispatchReceipt({ ok: true, status: 204 });
+    eq(r.accepted, true);
+    assert(r.note.includes('요청했습니다'), r.note);
+    assert(r.note.includes('verify'), r.note);
+    assert(!r.note.includes('검증 성공'), r.note);
+  });
+  test('200/실패/불명확한 CI 접수 응답은 성공으로 기록하지 않는다', () => {
+    for (const i of [{ ok: true, status: 200 }, { ok: false, status: 403 },
+      { ok: false, status: 0 }, { ok: false, status: 204 }]) {
+      eq(mainCiDispatchReceipt(i).accepted, false);
+    }
+  });
 
   test('한 건이라도 합쳤으면 배포를 부른다', () => {
     const p = deployDispatchPlan({ merged: 1, hasToken: true });
