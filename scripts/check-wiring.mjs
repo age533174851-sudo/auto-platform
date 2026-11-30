@@ -170,11 +170,6 @@ const ALLOW = new Map([
   // 적으면 그 항목은 영원히 여기 남는다. 무엇이 있어야 붙일 수 있는지를
   // 적어야 그것이 다음 할 일이 된다.
 
-  ['src/lib/strategies/wedomDiscipline.ts',
-    '막는 것: 자리 점수(0~100)를 만드는 곳이 저장소에 없다. checkDiscipline은 '
-    + 'score가 null이면 막으므로 지금 배선하면 모든 주문이 멎는다. '
-    + '진입 신호에 점수를 매기는 스코어러가 먼저 필요하다 '
-    + '(tradesToday·recentEntryMs는 risk/tradingHistory가 이미 만든다)'],
   ['src/lib/strategies/nineKstMonitorPolicy.ts',
     '막는 것: 포지션별 청산 신호(exitSignal)와 감시 생사(monitorHealthy)를 '
     + '만드는 곳이 저장소에 없다. decideMonitoredExit은 둘 중 하나라도 모르면 '
