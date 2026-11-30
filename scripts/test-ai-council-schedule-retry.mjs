@@ -8,14 +8,37 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { isTransientError, withRetry } from './lib/ai-retry.mjs';
 import { councilOutcome } from './lib/council-outcome.mjs';
 
 const sourcePath = fileURLToPath(new URL('./ai-issue-council.mjs', import.meta.url));
 const source = readFileSync(sourcePath, 'utf8');
-const importLine = /^import\s+\{\s*councilOutcome\s*\}\s+from\s+["']\.\/lib\/council-outcome\.mjs["'];?$/m;
-assert.match(source, importLine, 'Probe loader must be reviewed if script imports change');
+// 프로브는 지역 모듈 경계만 주입한다. 스크립트에 새 import가 생기면 이 표에
+// 올려야 하고, 올리지 않으면 아래 단정이 RED가 된다 — 조용히 통과하지 않는다.
+const INJECTABLE = new Map([
+  ['./lib/council-outcome.mjs', { councilOutcome }],
+  ['./lib/ai-retry.mjs', { isTransientError, withRetry }],
+]);
+const importLine = /^import\s+\{([^}]*)\}\s+from\s+["']([^"']+)["'];?$/gm;
+assert.match(source, /^import\s+\{/m, 'Probe loader must be reviewed if script imports change');
+const injected = {};
+let stripped = 0;
 // Only the module boundary is injected. All production branches and main() run.
-const executable = source.replace(importLine, '/* councilOutcome injected by offline probe */');
+const executable = source.replace(importLine, (line, names, spec) => {
+  const mod = INJECTABLE.get(spec);
+  assert.ok(mod, `Probe loader must inject every script import: ${spec}`);
+  for (const raw of names.split(',')) {
+    const name = raw.trim();
+    if (!name) continue;
+    assert.ok(name in mod, `Probe loader must inject ${name} from ${spec}`);
+    injected[name] = mod[name];
+  }
+  stripped += 1;
+  return `/* ${names.trim().replace(/\s+/g, ' ')} injected by offline probe */`;
+});
+assert.ok(stripped >= 1, 'Probe loader must strip the imports it injects');
+assert.equal(injected.councilOutcome, councilOutcome, 'councilOutcome must stay injected');
+assert.doesNotMatch(executable, /^import\s/m, 'No import statement may survive into the VM');
 const head = 'ed00c1a4fbd7b2a64ab00413d6dda88936b4ed05';
 const task = 'AUTO-ed00c1a';
 const comment = (provider, round, run = 'previous-run', sha = head.slice(0, 7)) => ({
@@ -111,7 +134,7 @@ async function observe(spec) {
     throw new Error(`Unexpected offline request: ${unexpected.at(-1)}`);
   };
   const context = vm.createContext({
-    fetch, councilOutcome, URL,
+    fetch, ...injected, URL,
     AbortSignal: { timeout: () => undefined },
     setTimeout: callback => { callback(); return 0; },
     process: { env, exit: code => { exits.push(code); } },
