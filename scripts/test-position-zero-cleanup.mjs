@@ -17,8 +17,13 @@ const rows = JSON.parse(execFileSync(process.execPath, ['-e', `
   const owned = { id: '123', initial: { text: 'unparseable' } };
   let reads = 0, cancels = [], orders = [owned], leftover = [];
   let positionReads = 0, freshPosition, leaseChecks = 0;
+  let gateSize;
   const originalLoad = Module._load;
   Module._load = function(request, parent, ...rest) {
+    if (request === '../exchanges/gateFutures' && parent.filename.endsWith('/venuePositionOps.ts')) return {
+      getPositionGateFutures: async () => ({contract:'BTC_USDT',size:gateSize}),
+      getGateContractSpec: async () => ({quantoMultiplier:0.001}),
+    };
     if (request === '@/lib/engine/venuePositionOps') return {
       readGuardSnapshot: async () => ({ok:true,found:false}),
       readOpenPosition: async () => { positionReads++; return freshPosition; },
@@ -103,13 +108,42 @@ const rows = JSON.parse(execFileSync(process.execPath, ['-e', `
       out.push({name,expected:'guard',reads,cancels,positionReads,leaseChecks,
         result:cleanups[0],code:position.ok===false?'POSITION_UNKNOWN':position.found?'NOT_FLAT':'CLEAN',lease});
     }
+    const {readOpenPosition} = require('./src/lib/engine/venuePositionOps.ts');
+    const venue={exchange:'gate',apiKey:'fixture',apiSecret:'fixture',testnet:true};
+    for (const [label,raw,kind] of [
+      ['null',null,'unknown'],['missing',undefined,'unknown'],['empty','','unknown'],
+      ['blank','  ','unknown'],['false',false,'unknown'],['true',true,'unknown'],
+      ['array',[],'unknown'],['object',{},'unknown'],['hex zero','0x0','unknown'],
+      ['junk zero','0junk','unknown'],['junk quantity','1.2junk','unknown'],
+      ['positive underflow','1e-9999','unknown'],['negative underflow','-1e-9999','unknown'],
+      ['NaN',NaN,'unknown'],['Infinity',Infinity,'unknown'],
+      ['numeric zero',0,'zero'],['string zero','0','zero'],['signed decimal zero','-0.000','zero'],
+      ['exponent zero','0e10','zero'],['long contracts',2,'open'],['short contracts','-2','open'],
+      ['decimal contracts','1e-3','open'],
+    ]) {
+      gateSize=raw;reads=0;cancels=[];orders=[owned];leftover=[];
+      const position=await readOpenPosition(venue,'BTCUSDT');
+      const result=await cleanupOwnedProtectionWhenFlat(venue,'BTCUSDT',
+        {position,myStrategyId:'fixture',ownedIds:['123'],ownedOnly:true});
+      out.push({name:'Gate quantity: '+label,expected:'gate',kind,position,result,reads,cancels});
+    }
     process.stdout.write(JSON.stringify(out));
   })().catch(e => { console.error(e);process.exitCode=1; });
 `], { encoding: 'utf8', maxBuffer: 1024 * 1024 }));
 
 for (const r of rows) test(r.name, t => {
   t.diagnostic(JSON.stringify({reads:r.reads,cancelIds:r.cancels,result:r.result.code}));
-  if (r.expected === 'guard') {
+  if (r.expected === 'gate') {
+    if(r.kind==='zero'){
+      assert.equal(r.position.ok,true);assert.equal(r.position.found,false);assert.equal(r.position.qty,0);
+      assert.equal(r.result.code,'CLEAN');assert.equal(r.reads,1);assert.deepEqual(r.cancels,['123']);
+    }else{
+      assert.equal(r.position.found,true,'unreadable quantity must preserve possible exposure');
+      if(r.kind==='unknown')assert.equal(r.position.qty,null);
+      else assert.ok(r.position.qty>0);
+      assert.equal(r.reads,0);assert.deepEqual(r.cancels,[]);
+    }
+  } else if (r.expected === 'guard') {
     assert.equal(r.positionReads,1,'exit monitor must read quantity before cleanup');
     assert.equal(r.leaseChecks,1,'lease is checked after the fresh read');
     assert.equal(r.result.code,r.lease?r.code:'LEASE_LOST');
