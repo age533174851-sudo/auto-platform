@@ -323,11 +323,11 @@ test('an actual settlement failure takes precedence over an unknown quote and ac
   assert.equal(r.ok,false);assert.equal(r.code,'EXIT_FAILED');assert.match(f.finished[0].p_result.message,/known BTC close rejected/);
   assert.equal(f.p.status,'open');assert.equal(f.extra.status,'open');assert.equal(f.fills.length,0);
 });
-test('an unknown own quote takes precedence over an unrelated account entry block',async()=>{
+test('an unknown own quote preserves the established account block code and both real reasons',async()=>{
   const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';
   f.sources.price=async()=>({ok:false,reason:'own BTC missing'});
   const r=await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code:'PROTECTIVE_CLOSE_FAILED',message:'prior sweep failed'}]]));
-  assert.equal(r.code,'UNKNOWN_PRICE');assert.match(f.finished[0].p_result.message,/own BTC missing/);
+  assert.equal(r.code,'PROTECTIVE_CLOSE_FAILED');assert.match(f.finished[0].p_result.message,/prior sweep failed.*own BTC missing/);
   assert.equal(f.p.status,'open');assert.equal(f.fills.length,0);
 });
 test('a throwing settlement read still permits another proven known holding exit',async()=>{
@@ -338,4 +338,13 @@ test('a throwing settlement read still permits another proven known holding exit
   const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
   assert.equal(r.code,'EXIT_FAILED');assert.match(r.message,/1건 봇 보유 청산 완료.*청산 결과를 확인하지 못했습니다/);
   assert.equal(f.p.status,'open');assert.equal(f.extra.status,'closed');assert.equal(f.fills.length,0);
+});
+
+test('a held-symbol outage retains the exit monitor account fence code',async()=>{
+  const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';
+  f.sources.price=async()=>({ok:false,reason:'own BTC missing'});
+  const r=await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code:'EXIT_MARKS_UNKNOWN',message:'account quote missing'}]]));
+  assert.equal(r.code,'EXIT_MARKS_UNKNOWN');assert.equal(f.finished[0].p_result.code,'EXIT_MARKS_UNKNOWN');
+  assert.match(f.finished[0].p_result.message,/account quote missing.*own BTC missing/);
+  assert.equal(f.p.status,'open');assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
 });

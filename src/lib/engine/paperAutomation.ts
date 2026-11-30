@@ -298,7 +298,11 @@ export async function evaluatePaperAutomation(sb: any, run: any,
       }
     }
   }
-  const blocked = exitFailure ?? quoteFailure ?? entryBlock;
+  // Keep the wakeup's established account-fence code. Add a holding's quote
+  // detail without changing that API contract; actual settlement failure wins.
+  const blocked = exitFailure ?? (entryBlock && quoteFailure
+    ? { ...entryBlock, message: `${entryBlock.message} · ${quoteFailure.message}` }
+    : entryBlock ?? quoteFailure);
   if (blocked) return { ...blocked, message: closed ? `${closed}건 봇 보유 청산 완료 · ${blocked.message}` : blocked.message };
   if (!quotes.has(run.symbol)) {
     const price = await sources.price('USDM', run.symbol);
