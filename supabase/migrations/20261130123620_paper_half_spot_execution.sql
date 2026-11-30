@@ -16,8 +16,23 @@ CREATE TABLE IF NOT EXISTS public.paper_half_spot_plans (
 ALTER TABLE public.paper_half_spot_plans ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON public.paper_half_spot_plans FROM PUBLIC, anon, authenticated;
 GRANT SELECT, INSERT, UPDATE ON public.paper_half_spot_plans TO service_role;
-CREATE POLICY paper_half_spot_service ON public.paper_half_spot_plans
-  FOR ALL TO service_role USING (true) WITH CHECK (true);
+-- A prior deployment path may have committed this policy before the migration
+-- runner recorded success. Accept only the same definition when replaying.
+DO $$
+BEGIN
+  CREATE POLICY paper_half_spot_service ON public.paper_half_spot_plans
+    FOR ALL TO service_role USING (true) WITH CHECK (true);
+EXCEPTION WHEN duplicate_object THEN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_policies
+    WHERE schemaname='public' AND tablename='paper_half_spot_plans'
+      AND policyname='paper_half_spot_service'
+      AND roles=ARRAY['service_role']::name[] AND cmd='ALL'
+      AND permissive='PERMISSIVE' AND qual='true' AND with_check='true'
+  ) THEN
+    RAISE EXCEPTION 'PAPER_HALF_SPOT_POLICY_MISMATCH: existing policy differs';
+  END IF;
+END $$;
 
 CREATE OR REPLACE FUNCTION public.paper_half_spot_open(
   p_user UUID,p_account UUID,p_receipt TEXT,p_symbol TEXT,p_quantity NUMERIC,

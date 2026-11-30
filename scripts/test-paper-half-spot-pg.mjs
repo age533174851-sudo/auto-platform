@@ -41,6 +41,39 @@ function fixture(){
  const broker=(quantity,price=110)=>({mode:'PAPER',async fill(r){return{mode:'PAPER',requestId:r.requestId,receiptId:'receipt-'+(++serial),quantity:String(quantity??r.quantity),price:String(price),at:new Date().toISOString()};}});
  return{q,db,id,account,scope,at,quote,row,plan,money,call,client,broker,open,cleanup:()=>dropScratchDb(target,db)};
 }
+test('migration retry preserves a recorded partial fill, receipt, cash and service-only access',{skip},()=>{const f=fixture();try{
+ f.call('FILL',{quantity:1,receipt:'migration-retry'});
+ const before={money:f.money(),row:f.row(),plan:f.plan()};
+ const sql=readFileSync(migrations.at(-1),'utf8');
+ f.q(sql);f.q(sql);
+ assert.deepEqual({money:f.money(),row:f.row(),plan:f.plan()},before);
+ assert.equal(f.call('FILL',{quantity:1,receipt:'migration-retry'}).code,'REPLAYED');
+ assert.deepEqual(f.money(),before.money);
+ assert.equal(f.q(`SELECT count(*) FROM pg_policies WHERE schemaname='public'
+   AND tablename='paper_half_spot_plans' AND policyname='paper_half_spot_service'
+   AND roles=ARRAY['service_role']::name[] AND cmd='ALL' AND permissive='PERMISSIVE'
+   AND qual='true' AND with_check='true'`)[0],'1');
+ for(const role of ['anon','authenticated']){
+  assert.equal(f.q(`SELECT has_table_privilege('${role}','public.paper_half_spot_plans','SELECT')`)[0],'f');
+  assert.equal(f.q(`SELECT has_function_privilege('${role}',
+   'public.paper_half_spot_step(uuid,uuid,uuid,text,numeric,timestamptz,numeric,text)','EXECUTE')`)[0],'f');
+ }
+}finally{f.cleanup()}});
+for(const [name,definition] of [
+ ['role','FOR ALL TO authenticated USING (true) WITH CHECK (true)'],
+ ['command','FOR SELECT TO service_role USING (true)'],
+ ['using','FOR ALL TO service_role USING (false) WITH CHECK (true)'],
+ ['with check','FOR ALL TO service_role USING (true) WITH CHECK (false)'],
+ ['restrictive','AS RESTRICTIVE FOR ALL TO service_role USING (true) WITH CHECK (true)'],
+])test('migration retry rejects a different existing policy: '+name,{skip},()=>{const f=fixture();try{
+ f.q(`DROP POLICY paper_half_spot_service ON public.paper_half_spot_plans;
+   CREATE POLICY paper_half_spot_service ON public.paper_half_spot_plans ${definition}`);
+ const before=f.q(`SELECT row_to_json(p) FROM pg_policies p WHERE schemaname='public'
+   AND tablename='paper_half_spot_plans' AND policyname='paper_half_spot_service'`);
+ assert.throws(()=>f.q(readFileSync(migrations.at(-1),'utf8')),/PAPER_HALF_SPOT_POLICY_MISMATCH/);
+ assert.deepEqual(f.q(`SELECT row_to_json(p) FROM pg_policies p WHERE schemaname='public'
+   AND tablename='paper_half_spot_plans' AND policyname='paper_half_spot_service'`),before);
+}finally{f.cleanup()}});
 test('target quote and unfilled broker do not sell or move the stop',{skip},async()=>{const f=fixture();try{
  const before=f.money();assert.equal((await run(f.client,f.scope,f.quote(109),f.broker())).code,'WAIT_TARGET');
  const none={mode:'PAPER',async fill(){return null;}};assert.equal((await run(f.client,f.scope,f.quote(),none)).code,'UNFILLED');
