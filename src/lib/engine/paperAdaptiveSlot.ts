@@ -11,6 +11,13 @@ export const ADAPTIVE_PAPER_V1 = Object.freeze({
   maxSpread:.003, maxPriceAgeMs:60_000, partialAtR:2, trailDistanceR:1,
   maxHoldMs:14*86_400_000,
 });
+/** Independent +1R research policy; the existing 2R preset remains the default. */
+export const HALF_ONE_R_PAPER_V1 = Object.freeze({
+  ...ADAPTIVE_PAPER_V1, id:'wedom-half-one-r-paper-v1', version:'research-1', maxEntries:1, partialAtR:1,
+});
+export type AdaptivePolicyId = 'swing-adaptive-paper-v1'|'wedom-half-one-r-paper-v1';
+const policyById=(id:unknown)=>id==null||id===ADAPTIVE_PAPER_V1.id?ADAPTIVE_PAPER_V1
+  :id===HALF_ONE_R_PAPER_V1.id?HALF_ONE_R_PAPER_V1:null;
 export type AdaptiveAction = 'ENTER'|'ADD'|'TAKE_HALF'|'MOVE_STOP'|'CANCEL_STOP'|'EXIT'|'WAIT';
 export type AdaptiveMode = 'ADAPTIVE'|'FIXED_SPLIT'|'ALL_OUT';
 export interface AdaptiveMarket {
@@ -25,6 +32,9 @@ export interface AdaptiveIntent {
 }
 export interface AdaptiveDecision { kind:AdaptiveAction; reason:string; intent:AdaptiveIntent|null; }
 export interface AdaptivePaperState {
+  /** Missing means the historical 2R policy. Never infer a new policy on restore. */
+  policyId?:AdaptivePolicyId;
+  halfTake?:{target:number;filled:number}|null;
   id:string; mode:AdaptiveMode; version:number; createdAt:number; evaluatedAt:number; lastEntryAt:number;
   anchor:number; initialStop:number; riskBudget:number; capitalBudget:number;
   plannedQuantity:number;
@@ -51,20 +61,34 @@ const cashCost=(price:number)=>applySlippage(price,'LONG',ADAPTIVE_PAPER_V1.slip
 const netExitPrice=(price:number)=>applySlippage(price,'SHORT',ADAPTIVE_PAPER_V1.slippagePct)*(1-ADAPTIVE_PAPER_V1.feeRate);
 const riskCost=(price:number,stop:number)=>cashCost(price)-netExitPrice(stop);
 
-export function freshAdaptivePaperSlot(id:string, capital:number, at:number, entry:number, stop:number,mode:AdaptiveMode='ADAPTIVE'):AdaptivePaperState {
+export function freshAdaptivePaperSlot(id:string, capital:number, at:number, entry:number, stop:number,mode:AdaptiveMode='ADAPTIVE',policyId:AdaptivePolicyId=ADAPTIVE_PAPER_V1.id):AdaptivePaperState {
+  const policy=policyById(policyId),oneR=policyId===HALF_ONE_R_PAPER_V1.id;
+  if(!policy||(oneR&&mode!=='ADAPTIVE'))throw Error('INVALID_RESEARCH_POLICY');
   if(!/^[A-Za-z0-9_-]{1,60}$/.test(id)||![capital,at,entry,stop].every(finite)||capital<=0||at<0||stop<=0||entry<=stop)
     throw Error('INVALID_RESEARCH_PLAN');
-  const riskBudget=capital*ADAPTIVE_PAPER_V1.riskFraction;
-  const quantity=Math.floor(Math.min(capital/cashCost(entry),riskBudget/riskCost(entry,stop)));
-  if(quantity<ADAPTIVE_PAPER_V1.maxEntries)throw Error('INTEGER_LOT_BUDGET_TOO_SMALL');
+  const riskBudget=capital*policy.riskFraction;
+  let quantity=Math.floor(Math.min(capital/cashCost(entry),riskBudget/riskCost(entry,stop)));
+  if(oneR)quantity=Math.floor(quantity/2)*2;
+  if(quantity<(oneR?2:policy.maxEntries))throw Error('INTEGER_LOT_BUDGET_TOO_SMALL');
   if(!['ADAPTIVE','FIXED_SPLIT','ALL_OUT'].includes(mode))throw Error('INVALID_RESEARCH_MODE');
   return {id,mode,version:0,createdAt:at,evaluatedAt:at,lastEntryAt:-1,anchor:entry,initialStop:stop,
     riskBudget,capitalBudget:capital,plannedQuantity:quantity,entries:0,boughtNotional:0,partialTaken:false,
     highWater:entry,stop:null,protectedQty:0,protectionId:null,protections:[],halt:null,exitStarted:false,closed:false,
-    sleeve:freshSleeve({id,label:ADAPTIVE_PAPER_V1.id,allocated:capital}),pending:null,lastDecision:null,reports:[],log:[]};
+    ...(oneR?{policyId,halfTake:null}:{}),
+    sleeve:freshSleeve({id,label:policy.id,allocated:capital}),pending:null,lastDecision:null,reports:[],log:[]};
 }
 function validState(s:AdaptivePaperState):boolean {
   if(!s?.sleeve?.positions||!Array.isArray(s.reports)||!Array.isArray(s.log)||!Array.isArray(s.protections))return false;
+  const policy=policyById(s.policyId),oneR=s.policyId===HALF_ONE_R_PAPER_V1.id;
+  if(!policy)return false;
+  if(oneR){
+    const half=s.halfTake;
+    if(s.mode!=='ADAPTIVE'||s.plannedQuantity%2!==0
+      ||(half===null?s.partialTaken:!half||!Number.isSafeInteger(half.target)||half.target<1
+        ||!Number.isSafeInteger(half.filled)||half.filled<0||half.filled>half.target
+        ||s.partialTaken!==(half.filled===half.target)
+        ||(!s.exitStarted&&qty(s)+half.filled!==half.target*2)))return false;
+  }else if(s.halfTake!==undefined)return false;
   const action=(v:unknown)=>['ENTER','ADD','TAKE_HALF','MOVE_STOP','CANCEL_STOP','EXIT','WAIT'].includes(v as string);
   const ownId=(v:unknown)=>typeof v==='string'&&v.startsWith(s.id+':')&&/^[A-Za-z0-9:_-]{1,120}$/.test(v);
   const base=typeof s.id==='string'&&/^[A-Za-z0-9_-]{1,60}$/.test(s.id)
@@ -75,11 +99,11 @@ function validState(s:AdaptivePaperState):boolean {
     s.sleeve?.allocated,s.sleeve?.realizedPnl,s.sleeve?.fees,s.sleeve?.reservedMargin,
     s.sleeve?.unrealizedPnl,s.sleeve?.peakEquity,s.sleeve?.maxDrawdownPct,qty(s),avg(s)].every(finite)
     &&['ADAPTIVE','FIXED_SPLIT','ALL_OUT'].includes(s.mode)&&s.sleeve.id===s.id&&s.capitalBudget>0&&s.initialStop>0&&s.anchor>s.initialStop
-    &&s.createdAt>=0&&s.evaluatedAt>=s.createdAt&&Number.isSafeInteger(s.plannedQuantity)&&s.plannedQuantity>=3
+    &&s.createdAt>=0&&s.evaluatedAt>=s.createdAt&&Number.isSafeInteger(s.plannedQuantity)&&s.plannedQuantity>=(oneR?2:3)
     &&(s.lastEntryAt===-1||(finite(s.lastEntryAt)&&s.lastEntryAt>=s.createdAt&&s.lastEntryAt<=s.evaluatedAt))
     &&s.capitalBudget===s.sleeve.allocated&&s.sleeve.fees>=0&&s.boughtNotional>=0&&s.boughtNotional<=s.capitalBudget+1e-7
-    &&s.riskBudget>0&&s.riskBudget<=s.capitalBudget*ADAPTIVE_PAPER_V1.riskFraction+1e-8
-    &&Number.isSafeInteger(qty(s))&&qty(s)>=0&&Number.isSafeInteger(s.entries)&&s.entries>=0&&s.entries<=ADAPTIVE_PAPER_V1.maxEntries
+    &&s.riskBudget>0&&s.riskBudget<=s.capitalBudget*policy.riskFraction+1e-8
+    &&Number.isSafeInteger(qty(s))&&qty(s)>=0&&Number.isSafeInteger(s.entries)&&s.entries>=0&&s.entries<=policy.maxEntries
     &&Number.isSafeInteger(s.protectedQty)&&s.protectedQty>=0&&(!s.closed||(qty(s)===0&&s.exitStarted))
     &&s.sleeve.maxDrawdownPct>=0&&s.sleeve.peakEquity>=s.capitalBudget&&(qty(s)===0||avg(s)>0)
     &&Object.keys(s.sleeve.positions).every(key=>key==='SYNTHETIC')
@@ -101,6 +125,8 @@ function validState(s:AdaptivePaperState):boolean {
     ||!Number.isSafeInteger(p.filled)||p.filled<0||p.filled>p.quantity
     ||(p.filled===0&&(p.notional!==0||p.fee!==0))||(p.filled>0&&p.notional<=0)
     ||(s.closed&&p.kind!=='CANCEL_STOP'))return false;
+  if(oneR&&p.kind==='TAKE_HALF'&&(!s.halfTake
+    ||p.quantity-p.filled!==s.halfTake.target-s.halfTake.filled))return false;
   if(p.kind==='CANCEL_STOP')return p.quantity===0&&s.protections.some(x=>x.id===p.targetProtectionId&&x.stop===p.price);
   if(p.targetProtectionId!==undefined)return false;
   if(p.kind==='MOVE_STOP')return p.filled===0&&p.quantity===qty(s)&&p.price>=s.initialStop;
@@ -115,6 +141,7 @@ export function adaptiveBreakEven(s:AdaptivePaperState):number|null {
 export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{state:AdaptivePaperState;decision:AdaptiveDecision} {
   const wait=(reason:string)=>({state:s,decision:{kind:'WAIT' as const,reason,intent:null}});
   if(!validState(s))return wait('STATE_REQUIRED — 연구 상태를 확인하지 못했습니다');
+  const policy=policyById(s.policyId)!,oneR=s.policyId===HALF_ONE_R_PAPER_V1.id;
   if(m?.provenance!=='SYNTHETIC_FIXTURE'||!finite(m.at)||m.at<s.evaluatedAt)
     return wait('DATA_REQUIRED — 신선한 가격·해당 시점의 판단 자료 필요');
   if(s.pending)return wait('PENDING_REPORT — 기존 의도의 누적 체결/보호 응답 대기');
@@ -160,12 +187,27 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
     const risk=avg(n)-n.initialStop;
     if(n.mode==='ADAPTIVE'&&m.trend==='DOWN'&&price<avg(n)&&price>=n.highWater-risk*.5)
       return issue('EXIT',position,price,'하락 국면의 약반등 — 손실 확대 전 잔여 청산');
+    // A terminal partial fill first resizes protection at the old stop. Cost BE
+    // is allowed only after the entire saved half target has actually filled.
+    if(oneR&&(!n.protectionId||n.protectedQty!==position)){
+      let stop=Math.max(n.stop??n.initialStop,n.partialTaken?adaptiveBreakEven(n)!:n.initialStop);
+      if(n.partialTaken&&m.trend==='UP')stop=Math.max(stop,n.highWater-risk*policy.trailDistanceR);
+      if(stop>=price)return issue('EXIT',position,price,'확인된 잔여 수량의 비용 본전 보호 가격 도달');
+      return issue('MOVE_STOP',position,stop,n.partialTaken?'절반 누적 체결 완료 — 잔여 수량과 비용 본전 보호 확인':'절반 목표 미완료 — 실제 잔여 수량만 기존 손절로 보호');
+    }
     const plan=buildExitPlan({side:'LONG',entryPrice:avg(n),stopPrice:n.initialStop,quantity:position,
-      partialLadder:[{atR:ADAPTIVE_PAPER_V1.partialAtR,closePct:50}],qtyStep:1,minQty:1});
+      partialLadder:[{atR:policy.partialAtR,closePct:50}],qtyStep:1,minQty:1});
     const target=plan.orders.find(o=>o.kind==='PARTIAL_TP');
     if((n.mode==='ALL_OUT'&&price>=avg(n)+risk*2)||(n.mode==='FIXED_SPLIT'&&n.partialTaken&&price>=avg(n)+risk*3))
       return issue('EXIT',position,price,n.mode==='ALL_OUT'?'동일 진입·비용 대조군 — 2R 전량 청산':'고정 분할 대조군 — 잔량 3R 청산');
-    if(!n.partialTaken&&n.mode!=='ALL_OUT'&&target&&((n.mode==='ADAPTIVE'&&finite(m.resistance)&&price>=m.resistance&&price>avg(n)+risk*.5)||price>=target.price))
+    if(oneR&&!n.partialTaken&&price>=avg(n)+risk*policy.partialAtR){
+      if(!n.halfTake){
+        if(position%2!==0)return waitMarked('DATA_REQUIRED — 정수 수량의 정확한 절반을 체결할 수량 단위가 필요합니다');
+        n.halfTake={target:position/2,filled:0};
+      }
+      return issue('TAKE_HALF',n.halfTake.target-n.halfTake.filled,price,'+1R 도달 — 저장된 절반 목표의 미체결 잔량만 익절 후보');
+    }
+    if(!oneR&&!n.partialTaken&&n.mode!=='ALL_OUT'&&target&&((n.mode==='ADAPTIVE'&&finite(m.resistance)&&price>=m.resistance&&price>avg(n)+risk*.5)||price>=target.price))
       return issue('TAKE_HALF',target.quantity!,price,'사전 R 목표 또는 확인된 저항 도달 — 절반 익절 후보');
     let desired=n.initialStop;
     if(n.partialTaken&&n.mode==='ADAPTIVE'){
@@ -182,16 +224,17 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
   const canEnter=m.signalValid===true&&m.thesisValid===true&&m.trend==='UP'&&finite(m.support)&&price>=m.support
     &&finite(m.volatility)&&m.volatility>0&&m.volatility<=ADAPTIVE_PAPER_V1.maxVolatility
     &&finite(m.spread)&&m.spread>=0&&m.spread<=ADAPTIVE_PAPER_V1.maxSpread&&finite(m.liquidNotional)&&m.liquidNotional>0;
-  if(!canEnter||n.halt||n.exitStarted||n.partialTaken||n.entries>=ADAPTIVE_PAPER_V1.maxEntries||n.lastEntryAt===m.at
+  if(!canEnter||n.halt||n.exitStarted||n.partialTaken||n.entries>=policy.maxEntries||n.lastEntryAt===m.at
     ||(position>0&&(price<avg(n)||n.protectedQty!==position)))
     return waitMarked('추가 진입 대기 — 추세·지지·유동성·변동성·보호·분할 한도 확인');
   // Never recycle realized profits or released stop risk into a larger budget.
   // The original stop/capital cap remains conservative; no adds after profit-taking.
   const reserved=position*Math.max(0,avg(n)-netExitPrice(n.initialStop))+n.sleeve.fees;
-  const base=Math.floor(n.plannedQuantity/ADAPTIVE_PAPER_V1.maxEntries);
-  const amount=Math.floor(Math.min(base,(n.riskBudget-reserved)/riskCost(price,n.initialStop),
+  const base=Math.floor(n.plannedQuantity/policy.maxEntries);
+  let amount=Math.floor(Math.min(base,(n.riskBudget-reserved)/riskCost(price,n.initialStop),
     adaptivePaperCash(n)/cashCost(price),(n.capitalBudget-n.boughtNotional)/cashCost(price),
     m.liquidNotional!*ADAPTIVE_PAPER_V1.maxParticipation/cashCost(price)));
+  if(oneR)amount=Math.floor(amount/2)*2;
   if(amount<1)return waitMarked('추가 진입 금지 — 남은 총 위험·현금·유동성 예산 부족');
   return issue(position?'ADD':'ENTER',amount,price,position?'추세·지지 유지와 남은 위험 예산 확인 — 계획된 다음 분할':'기존 확정 신호와 사전 예산으로 첫 분할');
 }
@@ -242,7 +285,12 @@ export function acknowledgeAdaptivePaper(s:AdaptivePaperState,r:AdaptiveReport):
         reservedMargin:qty(n)*avg(n),unrealizedPnl:qty(n)*(o.price-avg(n))};
       n.sleeve=applyRealized(n.sleeve,0);
       if(buy)n.boughtNotional+=delta*price+fee;
-      if(o.kind==='TAKE_HALF')n.partialTaken=true;
+      if(o.kind==='TAKE_HALF'){
+        if(n.policyId===HALF_ONE_R_PAPER_V1.id){
+          if(!n.halfTake||n.halfTake.filled+delta>n.halfTake.target)return unchanged('HALF_TARGET_REQUIRED');
+          n.halfTake.filled+=delta;n.partialTaken=n.halfTake.filled===n.halfTake.target;
+        }else n.partialTaken=true;
+      }
       pending.filled=r.filled;pending.notional=notional;pending.fee=r.fee;
       n.log.push({at:r.at,kind:'FILL',action:o.kind,reason:o.reason,quantity:delta});
     }

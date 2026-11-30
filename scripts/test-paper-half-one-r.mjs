@@ -1,0 +1,131 @@
+// Production research reducer and registry; only I/O/report facts are fixtures.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {readFileSync} from 'node:fs';
+const require=createRequire(import.meta.url),ts=require('typescript');
+require.extensions['.ts']=(m,f)=>m._compile(ts.transpileModule(readFileSync(f,'utf8'),{
+ compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true},fileName:f,
+}).outputText,f);
+const {ADAPTIVE_PAPER_V1:P,HALF_ONE_R_PAPER_V1:H,freshAdaptivePaperSlot:fresh,decideAdaptivePaper:decide,
+ acknowledgeAdaptivePaper:ack,adaptiveBreakEven:breakEven,adaptivePaperCash:cash,
+ reserveAdaptivePaperDecision:reserve,commitAdaptivePaperReport:commit}=require('../src/lib/engine/paperAdaptiveSlot.ts');
+const research=require('../src/lib/engine/adaptivePaperResearch.ts'),registry=require('../src/lib/engine/paperResearchSlots.ts');
+const f=research.adaptiveResearchFixture(),clone=x=>JSON.parse(JSON.stringify(x));
+const market=(i=0,over={})=>({...clone(f.frames[0]),at:f.at+i*1000,priceAt:f.at+i*1000,factsAt:f.at+i*1000,resistance:999999,...over});
+const start=(id='half-slot')=>fresh(id,10000,f.at,f.entry,f.stop,'ADAPTIVE',H.id);
+let serial=0;
+function report(s,over={}){
+ const o=s.pending,buy=['ENTER','ADD'].includes(o.kind),protect=o.kind==='MOVE_STOP',cancel=o.kind==='CANCEL_STOP',price=protect?o.price:o.price*(1+(buy?1:-1)*P.slippagePct/100);
+ return {eventId:`half-event-${++serial}`,intentId:o.id,expectedVersion:s.version,at:o.at,
+ status:cancel?'CANCELLED':protect?'ACTIVE':'FILLED',filled:protect||cancel?0:o.quantity,averagePrice:protect||cancel?null:price,
+ protectedQuantity:protect?o.quantity:undefined,stopPrice:protect?o.price:undefined,cancelledOrderId:cancel?o.targetProtectionId:undefined,
+ fee:protect||cancel?0:o.quantity*price*P.feeRate,...over};
+}
+function execute(s,m){const d=decide(s,m);assert.ok(d.decision.intent,d.decision.reason);const r=ack(d.state,report(d.state));assert.notEqual(r.state,d.state,r.code);return r.state;}
+function opened(id){let s=execute(start(id),market());return execute(s,market());}
+const profit=(s,i=1,multiple=1.05)=>market(i,{price:s.sleeve.avgPrices.SYNTHETIC+(s.sleeve.avgPrices.SYNTHETIC-s.initialStop)*multiple,signalValid:false});
+function partialCancelled(){let s=decide(opened(),profit(opened())).state;
+ const r=report(s,{status:'PARTIAL',filled:1});r.fee=r.averagePrice*P.feeRate;
+ s=ack(s,r).state;s=ack(s,report(s,{status:'CANCELLED',filled:1,averagePrice:r.averagePrice,fee:r.fee})).state;return s;}
+function cleanup(s,m){for(let i=0;i<4;i++){const d=decide(s,m);if(d.decision.kind!=='CANCEL_STOP')break;s=ack(d.state,report(d.state)).state;}return s;}
+
+test('independent registered +1R preset preserves the historical 2R default and factor DATA_REQUIRED',()=>{
+ assert.equal(P.partialAtR,2);assert.equal(H.partialAtR,1);assert.notEqual(H.id,P.id);assert.equal(H.maxEntries,1);
+ assert.equal(registry.PAPER_HALF_ONE_R_RESEARCH_SLOT.id,H.id);assert.equal(registry.PAPER_RESEARCH_SLOTS[0].status,'DATA_REQUIRED');
+ assert.equal(fresh('legacy',10000,f.at,f.entry,f.stop).policyId,undefined);
+ assert.equal(start().sleeve.id,'half-slot');assert.equal(start().policyId,H.id);
+});
+test('the preset plans even integer lots within existing cash and total risk budgets',()=>{
+ const s=start();assert.equal(s.plannedQuantity%2,0);assert.equal(s.entries,0);assert.equal(cash(s),10000);
+ const d=decide(s,market());assert.equal(d.decision.kind,'ENTER');assert.equal(d.decision.intent.quantity%2,0);
+ assert.equal(d.state.sleeve.positions.SYNTHETIC??0,0);assert.equal(d.state.partialTaken,false);
+ assert.throws(()=>fresh('bad',10000,f.at,f.entry,f.stop,'ADAPTIVE','unknown'),/POLICY/);
+ assert.throws(()=>fresh('bad',10000,f.at,f.entry,f.stop,'ALL_OUT',H.id),/POLICY/);
+});
+test('a resistance touch below +1R cannot trigger the independent half policy',()=>{
+ const s=opened();assert.notEqual(decide(s,profit(s,1,.75)).decision.kind,'TAKE_HALF');
+ assert.notEqual(decide(s,{...profit(s,1,.75),resistance:102}).decision.kind,'TAKE_HALF');
+ const d=decide(s,profit(s));assert.equal(d.decision.kind,'TAKE_HALF');assert.equal(d.decision.intent.quantity,s.sleeve.positions.SYNTHETIC/2);
+ assert.equal(d.state.partialTaken,false);assert.equal(d.state.halfTake.filled,0);
+ assert.equal(decide(d.state,profit(s)).decision.kind,'WAIT');
+});
+test('one partial unit never completes a larger half target or authorizes cost BE',()=>{
+ const s=opened(),d=decide(s,profit(s)),r=report(d.state,{status:'PARTIAL',filled:1});r.fee=r.averagePrice*P.feeRate;
+ const next=ack(d.state,r).state;assert.equal(next.partialTaken,false);assert.equal(next.halfTake.filled,1);
+ assert.equal(next.sleeve.positions.SYNTHETIC,s.sleeve.positions.SYNTHETIC-1);assert.equal(next.stop,s.initialStop);
+ assert.equal(decide(next,profit(s)).decision.kind,'WAIT');assert.match(decide(next,profit(s)).decision.reason,/PENDING/);
+ assert.equal(ack(clone(next),r).code,'DUPLICATE_REPORT');
+});
+test('cancelled partial half first resizes old-stop protection with exact residual readback',()=>{
+ const s=partialCancelled(),m=profit(s,2),d=decide(s,m);
+ assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);
+ assert.equal(d.decision.intent.price,s.initialStop);assert.equal(s.partialTaken,false);
+ const r=report(d.state);assert.equal(ack(d.state,{...r,protectedQuantity:r.protectedQuantity-1}).code,'PROTECTION_READBACK_REQUIRED');
+ const protectedState=ack(d.state,r).state;assert.equal(protectedState.protectedQty,protectedState.sleeve.positions.SYNTHETIC);
+ assert.equal(protectedState.protections.length,2);const clean=cleanup(protectedState,m);assert.equal(clean.protections.length,1);
+});
+test('a restart retries only the saved half remainder, then protects actual residual above cost BE',()=>{
+ let s=partialCancelled(),m=profit(s,2),target=s.halfTake.target;
+ s=cleanup(execute(s,m),m);s=clone(s);
+ const d=decide(s,m);assert.equal(d.decision.kind,'TAKE_HALF');assert.equal(d.decision.intent.quantity,target-1);
+ s=ack(d.state,report(d.state)).state;assert.equal(s.halfTake.filled,target);assert.equal(s.partialTaken,true);
+ assert.equal(s.sleeve.positions.SYNTHETIC,target);
+ const protection=decide(s,m);assert.equal(protection.decision.kind,'MOVE_STOP');assert.equal(protection.decision.intent.quantity,target);
+ assert.ok(protection.decision.intent.price>=breakEven(s));
+ s=ack(protection.state,report(protection.state)).state;assert.equal(s.protectedQty,target);
+ assert.equal(decide(cleanup(s,m),m).decision.kind,'WAIT');
+});
+test('a zero-fill cancellation changes no cash or ownership and retries a new stable intent only',()=>{
+ const s=opened(),d=decide(s,profit(s)),before=cash(s);
+ const n=ack(d.state,report(d.state,{status:'CANCELLED',filled:0,averagePrice:null,fee:0})).state;
+ assert.equal(cash(n),before);assert.equal(n.partialTaken,false);assert.equal(n.halfTake.filled,0);
+ const retry=decide(clone(n),profit(s,2));assert.equal(retry.decision.intent.quantity,d.decision.intent.quantity);
+ assert.notEqual(retry.decision.intent.id,d.decision.intent.id);
+});
+test('a rejected remainder reduces risk and never promotes a partially taken half to BE',()=>{
+ const d=decide(opened(),profit(opened())),r=report(d.state,{status:'REJECTED',filled:1});r.fee=r.averagePrice*P.feeRate;
+ const s=ack(d.state,r).state;assert.equal(s.partialTaken,false);assert.equal(s.halt,'ORDER_REJECTED');
+ const e=decide(s,profit(s,2));assert.equal(e.decision.kind,'EXIT');assert.equal(e.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);
+});
+test('protection rejection after completed half exits only the remaining confirmed holding',()=>{
+ let s=opened();s=execute(s,profit(s));assert.equal(s.partialTaken,true);
+ const d=decide(s,profit(s,2)),r=report(d.state,{status:'REJECTED',protectedQuantity:undefined,stopPrice:undefined});
+ s=ack(d.state,r).state;assert.equal(s.halt,'PROTECTION_FAILED');
+ const e=decide(s,profit(s,3));assert.equal(e.decision.kind,'EXIT');assert.equal(e.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);
+});
+test('odd terminal entry fills are protected but never rounded into a false exact half',()=>{
+ let s=decide(start(),market()).state;const r=report(s,{status:'CANCELLED',filled:3});r.fee=3*r.averagePrice*P.feeRate;
+ s=ack(s,r).state;s=execute(s,market());
+ const d=decide(s,profit(s));assert.equal(d.decision.kind,'WAIT');assert.match(d.decision.reason,/DATA_REQUIRED/);
+ assert.equal(s.protectedQty,3);assert.equal(s.halfTake,null);
+});
+test('unknown policy, corrupt half counters and foreign protection never reserve an action',()=>{
+ for(const alter of [s=>s.policyId='unknown',s=>s.halfTake=undefined,s=>s.halfTake={target:5,filled:6},s=>s.halfTake={target:13,filled:1},s=>s.partialTaken=true,
+ s=>{s.protections[0].id='foreign:1:MOVE_STOP';s.protectionId=s.protections[0].id;}]){
+  const s=opened();alter(s);assert.match(decide(s,profit(s)).decision.reason,/STATE_REQUIRED/);
+ }
+});
+test('stale quotes, future facts and nonfixture provenance cannot trigger a half or protection move',()=>{
+ const s=opened();for(const over of [{priceAt:f.at-60001},{factsAt:f.at+99999},{provenance:'LIVE'},{price:NaN}])
+ assert.match(decide(s,{...profit(s),...over}).decision.reason,/DATA_REQUIRED/);
+});
+test('ten independent slots persist intents before fills and deduplicate reports through the existing CAS seam',async()=>{
+ const states=new Map(Array.from({length:10},(_,i)=>['half-'+i,start('half-'+i)]));
+ const store={async load(id){return clone(states.get(id));},async compareAndSwap(id,v,n){if(states.get(id).version!==v)return false;states.set(id,clone(n));return true;}};
+ for(const [id]of states){const requests=await Promise.all([reserve(id,market(),store),reserve(id,market(),store)]);
+  assert.equal(requests.filter(r=>r.decision.kind==='ENTER').length,1);
+  const s=states.get(id),r=report(s);assert.equal(s.sleeve.positions.SYNTHETIC??0,0);
+  await commit(id,r,store);assert.equal((await commit(id,r,store)).code,'DUPLICATE_REPORT');
+ }
+ assert.equal(new Set([...states.values()].map(s=>s.pending?.id??s.log[0].kind+s.id)).size,10);
+ const foreign=report(decide(start('foreign'),market()).state);assert.equal((await commit('half-0',foreign,store)).code,'STALE_REPORT');
+});
+test('the registered research runner executes partial/cancel/retry/BE and closes with costs exactly once',()=>{
+ const r=research.runHalfOneRPaperResearchSlot();assert.equal(r.state.policyId,H.id);assert.equal(r.provenance,'SYNTHETIC_FIXTURE');
+ assert.equal(r.state.closed,true);assert.equal(r.state.sleeve.positions.SYNTHETIC??0,0);assert.ok(r.fees>0);
+ assert.ok(r.decisions.some(d=>d.kind==='TAKE_HALF_PARTIAL'&&d.halfFilled===1&&d.halfFilled<d.halfTarget));
+ assert.ok(r.decisions.some(d=>d.kind==='HALF_CANCELLED'));assert.ok(r.decisions.some(d=>d.kind==='TAKE_HALF'&&d.halfFilled===d.halfTarget));
+ const be=r.decisions.find(d=>d.kind==='MOVE_STOP'&&d.halfTarget&&d.halfFilled===d.halfTarget);assert.equal(be.protectedQty,be.remaining);
+ assert.equal(r.state.protections.length,0);assert.equal(r.winLossRatio,null);
+});
