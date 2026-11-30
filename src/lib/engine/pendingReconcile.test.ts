@@ -12,7 +12,7 @@ import { ORDER_STATUSES, TERMINAL_ORDER_STATUSES } from './orderExecutor';
 import {
   RECONCILE_QUERY_STATUSES, RECONCILE_TARGET_STATUSES,
   pendingTargets, skipReason, summarizeOutcomes, connectionLookupOutcome,
-  PENDING_STATUSES, DEFAULT_GRACE_MS,
+  PENDING_STATUSES, DEFAULT_GRACE_MS, graceMsFromQuery,
 } from './pendingReconcile';
 
 const NOW = 1_800_000_000_000;
@@ -93,6 +93,35 @@ export function runPendingReconcileTests() {
     const rows = [{ connection_id: 'c1', status: 'SENT', created_at: ago(10_000) }];
     eq(pendingTargets(rows, { now: NOW, graceMs: 5_000 }).length, 1);
     eq(pendingTargets(rows, { now: NOW, graceMs: 30_000 }).length, 0);
+  });
+
+  // #456: 크론이 graceSec 없이 불리면 `Number(null) === 0`으로 유예 0초였다.
+  test('★ graceSec 원문이 없으면 기본 유예다 — 0초가 아니다 (#456)', () => {
+    eq(graceMsFromQuery(null), DEFAULT_GRACE_MS);
+    eq(graceMsFromQuery(undefined), DEFAULT_GRACE_MS);
+  });
+
+  test('★ 빈 값·숫자 아님·음수·무한대는 기본 유예다 (#456)', () => {
+    for (const raw of ['', '   ', 'abc', 'NaN', '-1', '-0.5', 'Infinity', '1e999']) {
+      eq(graceMsFromQuery(raw), DEFAULT_GRACE_MS, `raw=${JSON.stringify(raw)}`);
+    }
+  });
+
+  test('명시적 graceSec은 그대로 쓴다 — 0은 사람이 고른 값이다', () => {
+    eq(graceMsFromQuery('0'), 0);
+    eq(graceMsFromQuery('90'), 90_000);
+    eq(graceMsFromQuery(' 30 '), 30_000);
+    eq(graceMsFromQuery('1.5'), 1_500);
+  });
+
+  test('★ 기본 호출에서 5초 전 주문은 대상이 아니고, 90초 경계는 포함이다', () => {
+    const g = graceMsFromQuery(null);
+    eq(pendingTargets([{ connection_id: 'c1', status: 'UNKNOWN', created_at: ago(5_000) }],
+      { now: NOW, graceMs: g }).length, 0);
+    eq(pendingTargets([{ connection_id: 'c1', status: 'UNKNOWN', created_at: ago(89_999) }],
+      { now: NOW, graceMs: g }).length, 0);
+    eq(pendingTargets([{ connection_id: 'c1', status: 'UNKNOWN', created_at: ago(90_000) }],
+      { now: NOW, graceMs: g }).length, 1);
   });
 
   console.log('[미확정 대조 — 오래된 것부터]');
