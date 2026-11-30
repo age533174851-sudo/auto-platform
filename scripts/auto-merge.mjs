@@ -393,7 +393,7 @@ async function main() {
     let receipt;
     try {
       const req = mainCiDispatchRequest(REPO);
-      const r = await api(req.path, { method: req.method, body: req.body });
+      const r = await api(req.path, { method: req.method, body: req.body, signal: AbortSignal.timeout(10000) });
       receipt = mainCiDispatchReceipt({ ok: r.ok, status: r.status });
     } catch {
       receipt = mainCiDispatchReceipt({ ok: false, status: 0 });

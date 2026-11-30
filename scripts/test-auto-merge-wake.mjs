@@ -172,6 +172,7 @@ function runPostMergeFixture(options={}) {
     else if(method==='PUT'&&/^\\/pulls\\/\\d+\\/merge$/.test(path)){
       status=o.mergeStatus??200;data={merged:o.confirmed??true,sha:'c'.repeat(40)};
     }else if(method==='POST'&&/^\\/actions\\/workflows\\/(auto-rebase|migrate|fly-deploy|ci)\\.yml\\/dispatches$/.test(path)){
+      if(o.callbackTransport&&path.includes('/'+o.callbackTransport+'.yml/'))throw Error('fixture callback transport unavailable');
       if(path.includes('/ci.yml/')&&o.ciStatus===0)throw Error('fixture transport unavailable');
       status=path.includes('/ci.yml/')?(o.ciStatus??204):204;data=null;
     }else throw Error('unexpected fixture request '+method+' '+u.pathname);
@@ -191,6 +192,12 @@ test('confirmed multi-PR merge requests existing main CI once, after merge recei
  const r=runPostMergeFixture({count:2});assert.equal(r.status,0,r.stderr);
  const ci=ciCalls(r);assert.equal(ci.length,1);assert.deepEqual(ci[0].body,{ref:'main'});
  assert.ok(r.calls.indexOf(ci[0])>r.calls.findLastIndex(c=>c.method==='PUT'));
+ assert.match(r.stdout,/main CI 실행을 요청했습니다/);
+});
+test('deployment callback failure stays visible while main CI is requested',()=>{
+ const r=runPostMergeFixture({callbackTransport:'fly-deploy'});
+ assert.equal(ciCalls(r).length,1);
+ assert.match(r.stdout,/⚠ fly-deploy를 부르지 못했습니다/);
  assert.match(r.stdout,/main CI 실행을 요청했습니다/);
 });
 test('HTTP 200 with merged:false does not dispatch post-merge work',()=>{
