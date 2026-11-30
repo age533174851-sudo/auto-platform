@@ -91,3 +91,7 @@ REVOKE ALL ON FUNCTION public.paper_settle_close_checked(UUID, NUMERIC, TEXT, NU
 GRANT EXECUTE ON FUNCTION public.paper_close_snapshot_key(public.paper_positions) TO service_role;
 GRANT EXECUTE ON FUNCTION public.paper_close_snapshot(UUID) TO service_role;
 GRANT EXECUTE ON FUNCTION public.paper_settle_close_checked(UUID, NUMERIC, TEXT, NUMERIC, NUMERIC, NUMERIC, NUMERIC, TIMESTAMPTZ, JSONB) TO service_role;
+
+-- Existing PostgREST processes must see the functions before the web is released.
+-- Delivery happens at transaction commit, after the service-only ACL is installed.
+SELECT pg_notify('pgrst', 'reload schema');

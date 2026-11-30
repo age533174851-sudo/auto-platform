@@ -9,7 +9,7 @@ import {createServer,request as httpRequest} from 'node:http';
 import {createHmac} from 'node:crypto';
 import {resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {pgTarget,createScratchDb,dropScratchDb,psql,psqlSpawn,restartCluster,restartCommand} from './ten-slot-pg.mjs';
+import {pgTarget,createScratchDb,dropScratchDb,psql,psqlFile,psqlSpawn,restartCluster,restartCommand} from './ten-slot-pg.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'), sourceRoot=process.env.PAPER_CLOSE_SOURCE_ROOT||root;
 const require=createRequire(import.meta.url),ts=require('typescript');
 require.extensions['.ts']=(m,f)=>m._compile(ts.transpileModule(readFileSync(f,'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true},fileName:f}).outputText,f);
@@ -22,8 +22,8 @@ const migrations=ids.map(id=>resolve(root,'supabase/migrations',files.find(n=>n.
 migrations.push(resolve(root,'supabase/migrations',files.find(n=>n.endsWith('_paper_close_snapshot.sql'))));
 const lit=v=>v==null?'NULL':"'"+String(typeof v==='object'?JSON.stringify(v):v).replaceAll("'","''")+"'";
 const uid='ab000000-0000-0000-0000-000000000017';
-function fixture({entryFee=.5,side='LONG',quantity=10}={}){
- const db=createScratchDb(target,'close_snapshot',migrations),q=(sql,options)=>psql(target,db,sql,options);
+function fixture({entryFee=.5,side='LONG',quantity=10,installSnapshot=true}={}){
+ const db=createScratchDb(target,'close_snapshot',installSnapshot?migrations:migrations.slice(0,-1)),q=(sql,options)=>psql(target,db,sql,options);
  q(`INSERT INTO paper_accounts(user_id,is_default,balance,initial_balance,started_at) VALUES('${uid}',true,10000,10000,now())`);
  const account=q(`SELECT id FROM paper_accounts WHERE user_id='${uid}'`)[0];
  const opened=JSON.parse(q(`SELECT row_to_json(v) FROM paper_open_position('${uid}','snapshot-entry','manual-partial',NULL,'BTCUSDT','SPOT','${side}',100,100,${quantity},${quantity*100},1,${quantity*100},90,NULL,0,${entryFee},'ISOLATED',clock_timestamp(),'${account}') v`)[0]);
@@ -105,23 +105,44 @@ test('ten explicit PAPER accounts keep their lot, balance and retry effects sepa
  }finally{f.cleanup()}
 });
 
-test('actual supabase-js -> PostgREST -> PG rejects stale close and retries the remaining lot',{skip:skip||(!process.env.PAPER_AUTO_POSTGREST_BIN?'PAPER_AUTO_POSTGREST_BIN is absent':false)},async()=>{
- const f=fixture(),dir=mkdtempSync(resolve(tmpdir(),'close-http-'));let child,proxy;try{
- f.q('GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role');
- const portServer=createServer();await new Promise(r=>portServer.listen(0,'127.0.0.1',r));const port=portServer.address().port;await new Promise(r=>portServer.close(r));
- const url=new URL(target.url);url.pathname='/'+f.db;
- const secret='local-synthetic-paper-snapshot-jwt-secret-at-least-32-chars';
- const config=resolve(dir,'postgrest.conf');writeFileSync(config,`db-uri = "${url}"\ndb-schemas = "public"\ndb-anon-role = "anon"\njwt-secret = "${secret}"\nserver-host = "127.0.0.1"\nserver-port = ${port}\n`);
- let log='';child=spawn(process.env.PAPER_AUTO_POSTGREST_BIN,[config],{stdio:['ignore','pipe','pipe']});child.stdout.on('data',d=>log+=d);child.stderr.on('data',d=>log+=d);
- let ready=false;for(let i=0;i<100;i++){try{const r=await fetch(`http://127.0.0.1:${port}/`);if(r.ok){ready=true;break}}catch{}await new Promise(r=>setTimeout(r,25))}assert.ok(ready,log.slice(-1000));
- let injected=false;proxy=createServer((req,res)=>{if(req.method==='POST'&&req.url.includes('paper_settle_close_checked')&&!injected){injected=true;f.sell()}
- const upstream=httpRequest({hostname:'127.0.0.1',port,path:req.url.replace(/^\/rest\/v1/,''),method:req.method,headers:{...req.headers,host:`127.0.0.1:${port}`}},r=>{res.writeHead(r.statusCode,r.headers);r.pipe(res)});upstream.on('error',e=>{res.writeHead(502);res.end(String(e))});req.pipe(upstream)});
- await new Promise(r=>proxy.listen(0,'127.0.0.1',r));
- const b64=v=>Buffer.from(JSON.stringify(v)).toString('base64url'),unsigned=b64({alg:'HS256',typ:'JWT'})+'.'+b64({role:'service_role',exp:Math.floor(Date.now()/1000)+600});const jwt=unsigned+'.'+createHmac('sha256',secret).update(unsigned).digest('base64url');
- const {createClient}=require('@supabase/supabase-js');const sb=createClient(`http://127.0.0.1:${proxy.address().port}`,jwt,{auth:{persistSession:false,autoRefreshToken:false}});
- const rejected=await closePaperPosition(sb,f.id,110,'MANUAL');assert.equal(rejected.ok,false);assert.match(rejected.error,/snapshot_changed/);assert.equal(injected,true);assert.equal(Number(f.row().quantity),5);
- const retried=await closePaperPosition(sb,f.id,110,'MANUAL');assert.equal(retried.ok,true);near(f.money().balance,10098.95);near(f.money().pnl,98.95);near(f.money().fees,1.05);assert.equal(f.money().trades,1);
- const before=f.money();assert.equal((await closePaperPosition(sb,f.id,110,'MANUAL')).ok,false);assert.deepEqual(f.money(),before);
- console.log(JSON.stringify({actualHttp:true,fixtureAuth:true,staleRejected:true,remainingClosed:true,money:f.money(),productionWrites:0}));
- }finally{if(proxy)await new Promise(r=>proxy.close(r));if(child&&child.exitCode===null){child.kill('SIGTERM');await new Promise(r=>child.once('close',r))}f.cleanup();rmSync(dir,{recursive:true,force:true})}
+
+async function openPostgrest(f,{injectPartial=false}={}) {
+ const dir=mkdtempSync(resolve(tmpdir(),'close-http-'));let child,proxy,injected=false;
+ const close=async()=>{if(proxy)await new Promise(r=>proxy.close(r));if(child&&child.exitCode===null){child.kill('SIGTERM');await new Promise(r=>child.once('close',r))}rmSync(dir,{recursive:true,force:true})};
+ try {
+  f.q('GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role');
+  const portServer=createServer();await new Promise(r=>portServer.listen(0,'127.0.0.1',r));const port=portServer.address().port;await new Promise(r=>portServer.close(r));
+  const url=new URL(target.url);url.pathname='/'+f.db;
+  const secret='local-synthetic-paper-snapshot-jwt-secret-at-least-32-chars';
+  const config=resolve(dir,'postgrest.conf');writeFileSync(config,`db-uri = "${url}"\ndb-schemas = "public"\ndb-anon-role = "anon"\njwt-secret = "${secret}"\ndb-channel-enabled = true\nserver-host = "127.0.0.1"\nserver-port = ${port}\n`);
+  let log='';child=spawn(process.env.PAPER_AUTO_POSTGREST_BIN,[config],{stdio:['ignore','pipe','pipe']});child.stdout.on('data',d=>log+=d);child.stderr.on('data',d=>log+=d);
+  let ready=false;for(let i=0;i<200;i++){try{const r=await fetch(`http://127.0.0.1:${port}/`);if(r.ok){ready=true;break}}catch{}await new Promise(r=>setTimeout(r,50))}assert.ok(ready,log.slice(-1000));
+  proxy=createServer((req,res)=>{if(injectPartial&&req.method==='POST'&&req.url.includes('paper_settle_close_checked')&&!injected){injected=true;f.sell()}
+   const upstream=httpRequest({hostname:'127.0.0.1',port,path:req.url.replace(/^\/rest\/v1/,''),method:req.method,headers:{...req.headers,host:`127.0.0.1:${port}`}},r=>{res.writeHead(r.statusCode,r.headers);r.pipe(res)});upstream.on('error',e=>{res.writeHead(502);res.end(String(e))});req.pipe(upstream)});
+  await new Promise(r=>proxy.listen(0,'127.0.0.1',r));
+  const b64=v=>Buffer.from(JSON.stringify(v)).toString('base64url'),unsigned=b64({alg:'HS256',typ:'JWT'})+'.'+b64({role:'service_role',exp:Math.floor(Date.now()/1000)+600});const jwt=unsigned+'.'+createHmac('sha256',secret).update(unsigned).digest('base64url');
+  const {createClient}=require('@supabase/supabase-js');const sb=createClient(`http://127.0.0.1:${proxy.address().port}`,jwt,{auth:{persistSession:false,autoRefreshToken:false}});
+  return{sb,close,wasInjected:()=>injected};
+ }catch(e){await close();throw e}
+}
+const httpSkip=skip||(!process.env.PAPER_AUTO_POSTGREST_BIN?'PAPER_AUTO_POSTGREST_BIN is absent':false);
+test('actual supabase-js -> PostgREST -> PG rejects stale close and retries the remaining lot',{skip:httpSkip},async()=>{
+ const f=fixture();let api;try{
+  api=await openPostgrest(f,{injectPartial:true});const sb=api.sb;
+  const rejected=await closePaperPosition(sb,f.id,110,'MANUAL');assert.equal(rejected.ok,false);assert.match(rejected.error,/snapshot_changed/);assert.equal(api.wasInjected(),true);assert.equal(Number(f.row().quantity),5);
+  const retried=await closePaperPosition(sb,f.id,110,'MANUAL');assert.equal(retried.ok,true);near(f.money().balance,10098.95);near(f.money().pnl,98.95);near(f.money().fees,1.05);assert.equal(f.money().trades,1);
+  const before=f.money();assert.equal((await closePaperPosition(sb,f.id,110,'MANUAL')).ok,false);assert.deepEqual(f.money(),before);
+  console.log(JSON.stringify({actualHttp:true,fixtureAuth:true,staleRejected:true,remainingClosed:true,money:f.money(),productionWrites:0}));
+ }finally{await api?.close();f.cleanup()}
+});
+test('migration-first rollout refreshes an already running PostgREST cache before new code closes',{skip:httpSkip},async()=>{
+ const f=fixture({installSnapshot:false});let api;try{
+  api=await openPostgrest(f);const before=f.money();
+  const unavailable=await closePaperPosition(api.sb,f.id,110,'MANUAL');assert.equal(unavailable.ok,false);assert.match(unavailable.error,/paper_close_snapshot/);assert.equal(f.row().status,'open');assert.deepEqual(f.money(),before);
+  psqlFile(target,f.db,migrations.at(-1));assert.deepEqual(f.money(),before,'function installation must not change money');
+  let available=false;for(let i=0;i<60;i++){const r=await api.sb.rpc('paper_close_snapshot',{p_position_id:f.id});if(!r.error&&r.data?.snapshot){available=true;break}await new Promise(r=>setTimeout(r,50))}
+  assert.equal(available,true,'catalog presence alone is not an HTTP schema cache readback');
+  assert.equal((await closePaperPosition(api.sb,f.id,110,'MANUAL')).ok,true);near(f.money().balance,10098.95);near(f.money().pnl,98.95);assert.equal(f.money().trades,1);
+  console.log(JSON.stringify({rollingInstallation:true,missingMigrationNoMoneyWrite:true,postgrestAlreadyRunning:true,httpReadback:true,money:f.money()}));
+ }finally{await api?.close();f.cleanup()}
 });
