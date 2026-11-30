@@ -348,3 +348,87 @@ test('a held-symbol outage retains the exit monitor account fence code',async()=
   assert.match(f.finished[0].p_result.message,/account quote missing.*own BTC missing/);
   assert.equal(f.p.status,'open');assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
 });
+
+const badEntrySettings = [
+  [{signal:'not-a-strategy'},'SIGNAL_UNKNOWN'],
+  [{timeframe:'not-a-timeframe'},'TIMEFRAME_UNKNOWN'],
+  [{leverage:0},'LEVERAGE_UNKNOWN'],
+  [{signal:'swing-reclaim',timeframe:'1m',leverage:5},'SWING_SETTINGS_INVALID'],
+];
+for(const [config,code] of badEntrySettings)for(const [mark,reason] of [[2800,'SL'],[4100,'TP'],[2600,'LIQUIDATION']])
+ test(`${code} fences entry but still settles an owned ${reason} holding`,async()=>{
+  const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';
+  f.run.config={...f.run.config,...config};f.queued[0].config=f.run.config;f.sources.price=async()=>({ok:true,price:mark});
+  f.sources.regime=async()=>{throw Error('invalid entry must not request regime')};
+  const r=await runDuePaperAutomation(f.sb,f.sources);
+  assert.equal(r.processed,1);assert.equal(f.settlements.length,1);assert.equal(f.p.status,'closed');
+  assert.equal(f.settlements[0].p_exit_reason,reason);assert.equal(f.fills.length,0);
+  assert.equal(f.reads.loss,0);assert.equal(f.finished[0].p_result.code,code);
+  assert.match(f.finished[0].p_result.message,/1건 봇 보유 청산 완료/);
+  f.queued.push({...f.run,id:'invalid-retry',lease_token:'retry'});
+  await runDuePaperAutomation(f.sb,f.sources);assert.equal(f.settlements.length,1);
+ });
+test('an unknown entry signal cannot invent a default time policy for an old holding',async()=>{
+ const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.run.config.signal='not-a-strategy';
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+ assert.equal(r.code,'SIGNAL_UNKNOWN');assert.equal(f.p.status,'open');assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
+});
+for(const [config,code] of badEntrySettings.filter(([,code])=>code==='TIMEFRAME_UNKNOWN'||code==='LEVERAGE_UNKNOWN'))test(`${code} cannot suppress the known strategy time policy`,async()=>{
+ const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.run.config={...f.run.config,...config};
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+ assert.equal(r.code,code);assert.equal(f.settlements.length,1);assert.equal(f.settlements[0].p_exit_reason,'MAX_HOLD');assert.equal(f.fills.length,0);
+});
+test('bad entry settings never grant ownership over a colliding manual holding',async()=>{
+ const f=ownershipFixture();f.run.config.signal='not-a-strategy';
+ f.sources.price=async()=>{throw Error('must not manage a manual position')};
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+ assert.equal(r.code,'SIGNAL_UNKNOWN');assert.equal(f.p.status,'open');assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
+});
+test('a failed owned settlement is not hidden behind an entry configuration error',async()=>{
+ const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.run.config.timeframe='invalid';f.queued[0].config=f.run.config;
+ f.sources.price=async()=>({ok:true,price:2800});const rpc=f.sb.rpc;
+ f.sb.rpc=async(name,args)=>name==='paper_settle_close'?{error:{message:'fixture rejected SL settlement'}}:rpc(name,args);
+ const r=await runDuePaperAutomation(f.sb,f.sources);
+ assert.equal(r.ok,false);assert.equal(r.code,'EXIT_FAILED');assert.match(f.finished[0].p_result.message,/rejected SL/);assert.equal(f.p.status,'open');assert.equal(f.fills.length,0);
+});
+test('an entry settings error with no holding never requests entry price or regime',async()=>{
+ const f=fixture(1);f.run.config.signal='not-a-strategy';f.sources.price=async()=>{throw Error('must not request entry price')};
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);assert.equal(r.code,'SIGNAL_UNKNOWN');assert.equal(f.fills.length,0);
+});
+test('unreadable ownership still blocks all actions under bad entry settings',async()=>{
+ const f=ownershipFixture([],{unreadable:true});f.p.signal_id='paper-auto:prior-run';f.run.config.timeframe='invalid';
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+ assert.equal(r.code,'EVALUATION_FAILED');assert.match(r.message,/소유/);assert.equal(f.p.status,'open');assert.equal(f.fills.length,0);
+});
+test('bad entry timeframe preserves the known swing holding period rather than the default',async()=>{
+ const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';
+ f.p.opened_at=new Date(Date.now()-100*3600000).toISOString();
+ f.run.config={signal:'swing-reclaim',timeframe:'invalid',leverage:1};
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+ assert.equal(r.code,'TIMEFRAME_UNKNOWN');assert.equal(f.p.status,'open');assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
+});
+test('an account entry fence still permits known time exits with bad entry settings',async()=>{
+ const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.queued[0].config.timeframe='invalid';
+ const r=await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code:'EXIT_MARKS_UNKNOWN',message:'other holding quote missing'}]]));
+ assert.equal(r.code,'EXIT_MARKS_UNKNOWN');assert.match(f.finished[0].p_result.message,/1건.*청산 완료/);
+ assert.equal(f.settlements.length,1);assert.equal(f.settlements[0].p_exit_reason,'MAX_HOLD');assert.equal(f.fills.length,0);
+});
+for(const [config,code] of [
+ [{signal:'swing-reclaim',timeframe:'invalid',leverage:1},'TIMEFRAME_UNKNOWN'],
+ [{signal:'swing-reclaim',timeframe:'1d',leverage:0},'LEVERAGE_UNKNOWN'],
+ [{signal:'swing-reclaim',timeframe:'1m',leverage:1},'SWING_SETTINGS_INVALID'],
+])for(const delta of [-1,0,1])test(`${code} respects the swing 14-day boundary at ${delta}ms`,async t=>{
+ const at=Date.parse('2026-11-30T00:00:00Z');t.mock.method(Date,'now',()=>at);
+ const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.run.config=config;
+ f.p.opened_at=new Date(at-(14*24*3600000+delta)).toISOString();
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);assert.equal(r.code,code);assert.equal(f.fills.length,0);
+ assert.equal(f.settlements.length,delta<0?0:1);
+ if(delta>=0)assert.equal(f.settlements[0].p_exit_reason,'MAX_HOLD');
+});
+test('an unknown own quote and unknown signal keep both real reasons without inventing a close',async()=>{
+ const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.run.config.signal='not-a-strategy';
+ f.sources.price=async()=>({ok:false,reason:'own mark unreadable'});
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+ assert.equal(r.code,'UNKNOWN_PRICE');assert.match(r.message,/own mark unreadable/);assert.match(r.message,/알 수 없는 진입 전략/);
+ assert.equal(f.p.status,'open');assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
+});
