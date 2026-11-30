@@ -56,7 +56,7 @@ export async function runHalfSpotPaper(sb:any,scope:HalfSpotScope,quote:HalfSpot
     try{fill=await broker.fill({...scope,requestId,quantity:state.toFill,price:quote.price});}
     catch(e){return {...state,code:'PAPER_FILL_UNKNOWN',reason:String(e)};}
     if(fill===null)return {...state,code:'UNFILLED',reason:'목표 도달, 체결 보고 없음'};
-    if(fill.mode!=='PAPER'||fill.requestId!==requestId||!fill.receiptId
+    if(!fill||typeof fill!=='object'||fill.mode!=='PAPER'||fill.requestId!==requestId||!fill.receiptId
       ||!/^\d+(?:\.\d+)?$/.test(fill.quantity)||!(Number(fill.quantity)>0))
       return {...state,code:'FILL_REQUIRED',reason:'이 의도의 실제 PAPER 체결 수량 보고가 필요합니다'};
     try{state=await call('FILL',{p_quantity:fill.quantity,p_receipt:fill.receiptId,p_price:fill.price,p_at:fill.at});}

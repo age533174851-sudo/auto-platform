@@ -35,3 +35,12 @@ test('missing or unreadable remaining quantity never reaches the broker',async()
 test('entry only accepts PAPER receipts, never a LIVE or TESTNET execution',async()=>{
  for(const mode of ['LIVE','TESTNET']){let called=false;assert.equal((await entry(id,{rpc:async()=>{called=true;}},scope,{mode},'90')).code,'PAPER_ENTRY_FILL_REQUIRED');assert.equal(called,false);}
 });
+
+for(const [label,report] of [['undefined',undefined],['false',false],['empty object',{}],['empty array',[]]])
+test('malformed PAPER receipt remains visible without settlement: '+label,async()=>{
+ const actions=[],sb={async rpc(n,a){actions.push(a.p_action);return{data:waiting}}};
+ const broker={mode:'PAPER',async fill(){return report;}};
+ const result=await run(id,sb,scope,quote,broker);
+ assert.equal(result.code,'FILL_REQUIRED');assert.equal(result.paper,true);
+ assert.deepEqual(actions,['EVALUATE']);
+});
