@@ -29,11 +29,18 @@ export type EntrySignalId =
   | 'trend-follow' | 'mean-revert' | 'breakout'
   // ── 봉(고가·저가·거래량)을 보는 것들 ──
   // 종가만으로는 표현할 수 없어서 지금까지 만들 수 없던 쪽이다.
-  | 'volume-breakout' | 'liquidity-sweep' | 'fvg-fill' | 'order-block' | typeof PAPER_SWING_RECLAIM;
+  | 'volume-breakout' | 'liquidity-sweep' | 'fvg-fill' | 'order-block'
+  | typeof PAPER_SWING_RECLAIM
+  // ── 코인 단타 7개 바깥 ──
+  // 지표도 국면도 안 본다. "지금 움직임이 평소보다 크냐"만 본다.
+  // Larry Williams 변동성 돌파의 뼈대 — 수십 년 축적된 변동성 군집 성질에 건다.
+  | 'volatility-breakout';
 
 export const ENTRY_SIGNAL_IDS: readonly EntrySignalId[] =
   ['trend-follow', 'mean-revert', 'breakout',
-    'volume-breakout', 'liquidity-sweep', 'fvg-fill', 'order-block', PAPER_SWING_RECLAIM] as const;
+    'volume-breakout', 'liquidity-sweep', 'fvg-fill', 'order-block',
+    PAPER_SWING_RECLAIM,
+    'volatility-breakout'] as const;
 
 /**
  * 기본값은 지금 돌고 있는 그 전략이다.
@@ -52,6 +59,7 @@ export const ENTRY_SIGNAL_LABEL: Record<EntrySignalId, string> = {
   'fvg-fill': '공정가치 갭 되메움',
   'order-block': '오더블록 되돌림',
   [PAPER_SWING_RECLAIM]: '일봉 저점 회복 스윙',
+  'volatility-breakout': '변동성 돌파(어제 폭의 k배)',
 };
 
 /** 박스 양끝으로 볼 구간. 0.2 = 아래 20% / 위 20% */
@@ -189,6 +197,14 @@ function breakout(i: SignalInput): SignalVerdict {
 export const VOLUME_BREAKOUT_MULT = 1.5;
 /** 평소 거래량을 재는 창 (지금 봉은 빼고 센다) */
 export const VOLUME_LOOKBACK = 20;
+/**
+ * 변동성 돌파 — 어제 변동폭(=직전 봉의 고가-저가)에 곱할 비율 k.
+ *
+ * Larry Williams의 원래 값은 0.5다. 0에 가까우면 거의 모든 날 들어가서
+ * 수수료가 성적을 다 먹고, 1에 가까우면 거의 안 들어간다. 0.5는 수십 년
+ * 간 테스트된 중간값이고 특별한 이유 없이는 건드리지 않는다.
+ */
+export const VOLATILITY_BREAKOUT_K = 0.5;
 /**
  * 유동성 사냥으로 인정할 종가 위치. 0.5 = 봉 범위의 위쪽 절반에서 닫혀야
  * 롱이다. 깼다가 **되돌렸다**는 것이 핵심이고, 되돌리지 못한 채 바닥에서
@@ -355,6 +371,59 @@ function orderBlock(i: SignalInput): SignalVerdict {
   return { side: null, reason: '되돌아갈 오더블록이 없습니다' };
 }
 
+/**
+ * 변동성 돌파 — "지금 봉이 시가에서 **직전 봉 폭의 k배**만큼 움직였느냐"만 본다.
+ *
+ * Larry Williams의 고전 전략. 지표도 추세도 국면도 안 본다. 다른 7개와 축이
+ * 다르다 — 그쪽은 "방향이 맞느냐"를 맞추려 하고, 이 쪽은 "크기가 평소를
+ * 넘었느냐"만 센다.
+ *
+ * 왜 `breakout`과 다른가
+ * ──────────────────────
+ * `breakout`은 **고정된 전고점·전저점** 위를 본다 — 하루 종일 같은 선이다.
+ * 이 쪽은 **매 봉마다 그 봉의 시가**를 기준으로 선을 다시 긋는다:
+ *   롱 돌파선 = 지금 봉 시가 + k × 직전 봉 폭
+ *   숏 돌파선 = 지금 봉 시가 - k × 직전 봉 폭
+ * 어제 크게 움직였으면 오늘 돌파선이 멀고, 어제 조용했으면 가깝다.
+ *
+ * 왜 값이 있는가 — 변동성 군집(volatility clustering)은 수십 년 축적된 결과다.
+ * 크게 움직인 기간 뒤에 또 크게 움직일 확률이 높다는 것, 그리고 그 "크게"의
+ * 척도가 직전 폭이라는 점이 핵심이다.
+ *
+ * 사용자가 알려 준 매매법 중 "변동성 돌파"에 해당한다 — `docs/MASTER_PLAN.md`
+ * 전략 목록(코인 라인)에 명시돼 있지만 지금까지 코드로 구현된 적이 없었다.
+ */
+function volatilityBreakout(i: SignalInput): SignalVerdict {
+  const got = needBars(i, 2);
+  if ('fail' in got) return got.fail;
+  const bars = got.bars;
+  const prev = bars[bars.length - 2];
+  const now = bars[bars.length - 1];
+  const prevRange = prev.high - prev.low;
+  if (!(prevRange > 0)) {
+    return { side: null, reason: `직전 봉의 변동폭이 0입니다 (고 ${prev.high} / 저 ${prev.low})` };
+  }
+  const price = num(i.markPrice) ?? num(now.close);
+  if (price == null || price <= 0) return { side: null, reason: '시세를 확인하지 못했습니다' };
+
+  const trigger = prevRange * VOLATILITY_BREAKOUT_K;
+  const longLine = now.open + trigger;
+  const shortLine = now.open - trigger;
+
+  if (price > longLine) {
+    return { side: 'LONG',
+      reason: `시가 ${now.open.toFixed(2)}에서 ${(price - now.open).toFixed(2)} 상승 `
+        + `(직전 폭 ${prevRange.toFixed(2)}의 ${VOLATILITY_BREAKOUT_K}배 = ${trigger.toFixed(2)} 돌파) — LONG 진입` };
+  }
+  if (price < shortLine) {
+    return { side: 'SHORT',
+      reason: `시가 ${now.open.toFixed(2)}에서 ${(now.open - price).toFixed(2)} 하락 `
+        + `(직전 폭 ${prevRange.toFixed(2)}의 ${VOLATILITY_BREAKOUT_K}배 = ${trigger.toFixed(2)} 이탈) — SHORT 진입` };
+  }
+  return { side: null,
+    reason: `현재 ${price.toFixed(2)}가 ${shortLine.toFixed(2)} ~ ${longLine.toFixed(2)} 사이 — 아직 변동성 돌파 아님` };
+}
+
 const SIGNALS: Record<EntrySignalId, (i: SignalInput) => SignalVerdict> = {
   'trend-follow': trendFollow,
   'mean-revert': meanRevert,
@@ -367,6 +436,7 @@ const SIGNALS: Record<EntrySignalId, (i: SignalInput) => SignalVerdict> = {
     const signal = planSwingReclaim(i.bars, i.markPrice, i.nowMs ?? NaN);
     return { ...signal, side: signal.side ?? null };
   },
+  'volatility-breakout': volatilityBreakout,
 };
 
 /**
