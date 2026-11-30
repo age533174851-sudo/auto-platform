@@ -373,7 +373,7 @@ test('an unknown entry signal cannot invent a default time policy for an old hol
  const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
  assert.equal(r.code,'SIGNAL_UNKNOWN');assert.equal(f.p.status,'open');assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
 });
-for(const [config,code] of badEntrySettings.slice(1,3))test(`${code} cannot suppress the known strategy time policy`,async()=>{
+for(const [config,code] of badEntrySettings.filter(([,code])=>code==='TIMEFRAME_UNKNOWN'||code==='LEVERAGE_UNKNOWN'))test(`${code} cannot suppress the known strategy time policy`,async()=>{
  const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.run.config={...f.run.config,...config};
  const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
  assert.equal(r.code,code);assert.equal(f.settlements.length,1);assert.equal(f.settlements[0].p_exit_reason,'MAX_HOLD');assert.equal(f.fills.length,0);
@@ -412,4 +412,23 @@ test('an account entry fence still permits known time exits with bad entry setti
  const r=await runDuePaperAutomation(f.sb,f.sources,new Map([['account',{code:'EXIT_MARKS_UNKNOWN',message:'other holding quote missing'}]]));
  assert.equal(r.code,'EXIT_MARKS_UNKNOWN');assert.match(f.finished[0].p_result.message,/1건.*청산 완료/);
  assert.equal(f.settlements.length,1);assert.equal(f.settlements[0].p_exit_reason,'MAX_HOLD');assert.equal(f.fills.length,0);
+});
+for(const [config,code] of [
+ [{signal:'swing-reclaim',timeframe:'invalid',leverage:1},'TIMEFRAME_UNKNOWN'],
+ [{signal:'swing-reclaim',timeframe:'1d',leverage:0},'LEVERAGE_UNKNOWN'],
+ [{signal:'swing-reclaim',timeframe:'1m',leverage:1},'SWING_SETTINGS_INVALID'],
+])for(const delta of [-1,0,1])test(`${code} respects the swing 14-day boundary at ${delta}ms`,async t=>{
+ const at=Date.parse('2026-11-30T00:00:00Z');t.mock.method(Date,'now',()=>at);
+ const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.run.config=config;
+ f.p.opened_at=new Date(at-(14*24*3600000+delta)).toISOString();
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);assert.equal(r.code,code);assert.equal(f.fills.length,0);
+ assert.equal(f.settlements.length,delta<0?0:1);
+ if(delta>=0)assert.equal(f.settlements[0].p_exit_reason,'MAX_HOLD');
+});
+test('an unknown own quote and unknown signal keep both real reasons without inventing a close',async()=>{
+ const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';f.run.config.signal='not-a-strategy';
+ f.sources.price=async()=>({ok:false,reason:'own mark unreadable'});
+ const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+ assert.equal(r.code,'UNKNOWN_PRICE');assert.match(r.message,/own mark unreadable/);assert.match(r.message,/알 수 없는 진입 전략/);
+ assert.equal(f.p.status,'open');assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
 });

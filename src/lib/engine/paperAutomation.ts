@@ -1,6 +1,7 @@
 // Durable PAPER cycles. The existing worker's PAPER exit sweep supplies the wakeup.
 // No browser timers, user tokens, exchange adapters, or TESTNET scheduler changes.
 import { PAPER_SWING_RECLAIM, SWING_MAX_HOLD_HOURS } from './paperSwingReclaim';
+import { NO_TIME_EXIT_HOURS } from './paperExitSweep';
 import { planEntry, planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 import { buildPaperPlan } from './paperPlan';
 import { dispatchPaperEntry } from './paperDispatch';
@@ -228,8 +229,8 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   cfg.leverage = lev.leverage;
   // An unreadable strategy is not evidence for the default holding period.
   // Its saved price protection still runs; do not invent a time exit policy.
-  if (bot.bad) cfg.maxHoldHours = Number.POSITIVE_INFINITY;
-  else if (bot.signal === PAPER_SWING_RECLAIM) cfg.maxHoldHours = SWING_MAX_HOLD_HOURS;
+  if (!bot.bad && bot.signal === PAPER_SWING_RECLAIM) cfg.maxHoldHours = SWING_MAX_HOLD_HOURS;
+  const exitCfg = bot.bad ? { ...cfg,maxHoldHours:NO_TIME_EXIT_HOURS } : cfg;
   const rows = async () => {
     const r = await sb.from('paper_positions').select('*').eq('user_id',run.user_id)
       .eq('paper_account_id',run.paper_account_id).eq('status','open');
@@ -286,7 +287,7 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   for (const p of own) {
     const mark = quotes.get(p.symbol);
     if (mark == null) continue;
-    for (const exit of planExits([openPosition(p)],mark,Date.now(),cfg)) {
+    for (const exit of planExits([openPosition(p)],mark,Date.now(),exitCfg)) {
       try {
         const result = await closePaperPosition(sb,p.id,mark,exit.exitReason as any);
         if (result.ok) closed++;
@@ -302,7 +303,11 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   const blocked = exitFailure ?? (entryBlock && quoteFailure
     ? { ...entryBlock, message: `${entryBlock.message} · ${quoteFailure.message}` }
     : entryBlock ?? quoteFailure) ?? settingsFailure;
-  if (blocked) return { ...blocked, message: closed ? `${closed}건 봇 보유 청산 완료 · ${blocked.message}` : blocked.message };
+  if (blocked) {
+    const message = settingsFailure && blocked !== settingsFailure
+      ? `${blocked.message} · ${settingsFailure.message}` : blocked.message;
+    return { ...blocked,message:closed ? `${closed}건 봇 보유 청산 완료 · ${message}` : message };
+  }
   if (!quotes.has(run.symbol)) {
     const price = await sources.price('USDM', run.symbol);
     if (paperPriceFailed(price)) return { code: 'UNKNOWN_PRICE', message: price.reason };
