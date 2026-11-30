@@ -187,3 +187,24 @@ test('a favorable fill at or below the planned stop cannot invent a positive 1R 
  assert.equal(d.decision.kind,'WAIT');assert.match(d.decision.reason,/RISK_BASIS_REQUIRED/);
  assert.equal(s.halfTake,null);assert.equal(s.partialTaken,false);
 });
+
+for(const factsAt of [NaN,undefined,f.at+86400000]){
+ test(`+1R ${String(factsAt)} facts: a cancelled partial only resizes at the old stop`,()=>{
+  const s=clone(partialCancelled()),d=decide(s,{...profit(s,2),factsAt});
+  assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.price,s.initialStop);
+  assert.equal(d.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);
+  assert.equal(d.state.partialTaken,false);assert.equal(d.state.halfTake.filled,1);
+  assert.equal(decide(d.state,{...profit(s,2),factsAt}).decision.kind,'WAIT');
+ });
+ test(`+1R ${String(factsAt)} facts: confirmed full half protects only its paid residual cost`,()=>{
+  let s=opened(),d=decide(s,profit(s));s=ack(d.state,report(d.state)).state;
+  const before=clone(s),r=decide(clone(s),{...profit(s,2,2),factsAt,trend:'UP'});
+  assert.equal(r.decision.kind,'MOVE_STOP');assert.equal(r.decision.intent.price,breakEven(before));
+  assert.equal(r.decision.intent.quantity,before.sleeve.positions.SYNTHETIC);
+  assert.equal(r.state.halfTake.filled,before.halfTake.target);
+  const wrong=report(r.state,{protectedQuantity:r.decision.intent.quantity+1});
+  assert.equal(ack(r.state,wrong).code,'PROTECTION_READBACK_REQUIRED');
+  const a=ack(r.state,report(r.state)).state;
+  assert.equal(a.stop,breakEven(before));assert.equal(a.sleeve.fees,before.sleeve.fees);
+ });
+}

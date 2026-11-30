@@ -36,7 +36,7 @@ test('native PG: ten +1R slots survive cumulative half fills, cancellation, proc
    assert.equal(concurrent.filter(x=>x.decision.kind==='ENTER').length,1);
    let s=await load(id),r=receipt(s);await commit(id,r,store);
    const once=await load(id);assert.equal((await commit(id,r,store)).code,'DUPLICATE_REPORT');assert.deepEqual(await load(id),once);
-   let d=await reserve(id,frame(0),store);assert.equal(d.decision.kind,'MOVE_STOP');await commit(id,receipt(d.state),store);
+   let d=await reserve(id,{...frame(0),factsAt:f.at+86400000},store);assert.equal(d.decision.kind,'MOVE_STOP');await commit(id,receipt(d.state),store);
    const m=frame(1,105);d=await reserve(id,m,store);assert.equal(d.decision.kind,'TAKE_HALF');
    const partial=receipt(d.state,{status:'PARTIAL',filled:1});partial.fee=partial.averagePrice*.0005;
    await commit(id,partial,store);s=await load(id);assert.equal(s.halfTake.filled,1);assert.equal(s.partialTaken,false);
@@ -53,17 +53,17 @@ test('native PG: ten +1R slots survive cumulative half fills, cancellation, proc
    const proof=JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',child],{env:process.env,encoding:'utf8'}));assert.equal(proof.newProcess,true);assert.equal(proof.id,id);
    await commit(id,receipt(s,{status:'CANCELLED',filled:1,averagePrice:partial.averagePrice,fee:partial.fee}),store);
    s=await load(id);const goal=s.halfTake.target;
-   d=await reserve(id,m,store);assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.price,s.initialStop);
+   d=await reserve(id,{...m,factsAt:f.at+86400000},store);assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.price,s.initialStop);
    await commit(id,receipt(d.state),store);d=await reserve(id,m,store);assert.equal(d.decision.kind,'CANCEL_STOP');
    assert.ok(d.decision.intent.targetProtectionId.startsWith(id+':'));await commit(id,receipt(d.state),store);
    d=await reserve(id,m,store);assert.equal(d.decision.kind,'TAKE_HALF');assert.equal(d.decision.intent.quantity,goal-1);
    await commit(id,receipt(d.state),store);s=await load(id);assert.equal(s.partialTaken,true);assert.equal(s.halfTake.filled,goal);assert.equal(s.sleeve.positions.SYNTHETIC,goal);halves++;
-   d=await reserve(id,m,store);assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.quantity,goal);
+   d=await reserve(id,{...m,factsAt:f.at+86400000},store);assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.quantity,goal);
    if(i===9){await commit(id,receipt(d.state,{status:'REJECTED'}),store);s=await load(id);assert.equal(s.halt,'PROTECTION_FAILED');failures++;}
    else await commit(id,receipt(d.state),store);
    // The new client reloads every snapshot. Flat cleanup uses exact owned IDs.
    for(let step=0;step<8;step++){
-    d=await reserve(id,frame(2,97),store);if(!d.decision.intent)break;
+    d=await reserve(id,{...frame(2,97),factsAt:f.at+86400000},store);if(!d.decision.intent)break;
     assert.ok(['EXIT','CANCEL_STOP'].includes(d.decision.kind),d.decision.reason);
     r=receipt(d.state);await commit(id,r,store);const before=await load(id);
     assert.equal((await commit(id,r,store)).code,'DUPLICATE_REPORT');assert.deepEqual(await load(id),before);
@@ -73,6 +73,6 @@ test('native PG: ten +1R slots survive cumulative half fills, cancellation, proc
   assert.equal(halves,10);assert.equal(failures,1);if(restartCommand())assert.equal(databaseRestarts,1);
   const count=Number(q('SELECT count(*) FROM adaptive_slots')[0]);assert.equal(count,10);
   console.log(JSON.stringify({provenance:'SYNTHETIC_FIXTURE',persistedIndependentSlots:10,newNodeProcessReloads:10,databaseRestarts,actualHalfTargetsFilled:halves,
-   protectionFailure:failures,flat:10,ownedProtectionCleanup:10,duplicateCredits:0,productionWrites:0,operatingV2TenSlots:false}));
+   unusableFactsProtectionAndExits:10,protectionFailure:failures,flat:10,ownedProtectionCleanup:10,duplicateCredits:0,productionWrites:0,operatingV2TenSlots:false}));
  }finally{dropScratchDb(target,db);}
 });

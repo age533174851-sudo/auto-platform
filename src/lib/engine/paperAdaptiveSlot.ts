@@ -154,8 +154,9 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
     n.lastDecision={at:m.at,kind:'CANCEL_STOP',reason:n.pending.reason};
     return {state:n,decision:{kind:'CANCEL_STOP',reason:n.pending.reason,intent:n.pending}};
   }
-  if(![m.priceAt,m.factsAt,m.price].every(finite)||m.priceAt>m.at||m.factsAt>m.at||m.at-m.priceAt>ADAPTIVE_PAPER_V1.maxPriceAgeMs||m.price<=0)
+  if(![m.priceAt,m.price].every(finite)||m.priceAt>m.at||m.at-m.priceAt>ADAPTIVE_PAPER_V1.maxPriceAgeMs||m.price<=0)
     return wait('DATA_REQUIRED — 신선한 가격·해당 시점의 판단 자료 필요');
+  const factsReady=finite(m.factsAt)&&m.factsAt<=m.at;
   const n=copy(s),position=qty(n),price=m.price;n.version++;
   n.evaluatedAt=m.at;n.highWater=Math.max(n.highWater,price);
   n.sleeve.unrealizedPnl=position*(price-avg(n));n.sleeve=applyRealized(n.sleeve,0);
@@ -178,11 +179,23 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
   const old=n.protections.find(p=>p.id!==n.protectionId);
   if(position>0){
     if(!holding.ok)return wait('FILL_BASIS_REQUIRED — 실제 누적 체결가·수량 확인 필요');
-    if(n.exitStarted||n.halt||m.thesisValid===false||price<=(n.stop??n.initialStop)||m.at-n.createdAt>=ADAPTIVE_PAPER_V1.maxHoldMs)
-      return issue('EXIT',position,price,n.exitStarted?'청산 회차 진행 중 — 남은 확인 수량만 청산':n.halt?'보호/체결 실패 뒤 추가 진입 금지·보유 위험 축소':m.thesisValid===false?'진입 구조 훼손 — 잔여 청산':price<=(n.stop??n.initialStop)?'확인된 손절/추적 가격 도달':'최대 보유 기간 도달');
+    if(n.exitStarted||n.halt||(factsReady&&m.thesisValid===false)||price<=(n.stop??n.initialStop)||m.at-n.createdAt>=ADAPTIVE_PAPER_V1.maxHoldMs)
+      return issue('EXIT',position,price,n.exitStarted?'청산 회차 진행 중 — 남은 확인 수량만 청산':n.halt?'보호/체결 실패 뒤 추가 진입 금지·보유 위험 축소':factsReady&&m.thesisValid===false?'진입 구조 훼손 — 잔여 청산':price<=(n.stop??n.initialStop)?'확인된 손절/추적 가격 도달':'최대 보유 기간 도달');
     if(old){
       const r=issue('CANCEL_STOP',0,old.stop,'새 보호의 활성 확인·영속 기록 뒤 이전 보호 1개만 정리');
       r.state.pending!.targetProtectionId=old.id;return r;
+    }
+    // Facts cannot authorize entries, discretionary exits or trailing when their
+    // knowledge time is unusable. Owned protection still uses confirmed fills
+    // and a fresh price, independently of those entry/market fact gates.
+    if(!factsReady){
+      const costStop=n.partialTaken&&n.mode==='ADAPTIVE'?adaptiveBreakEven(n):n.initialStop;
+      if(!finite(costStop)||costStop<=0)return wait('COST_BASIS_REQUIRED — 잔여 수량의 비용 본전 가격을 확인하지 못했습니다');
+      const desired=Math.max(n.stop??n.initialStop,costStop);
+      if(desired>=price)return issue('EXIT',position,price,'확인된 잔여 수량의 비용 본전 보호 가격 도달');
+      if(!n.protectionId||n.protectedQty!==position||n.stop==null||desired>n.stop+1e-8)
+        return issue('MOVE_STOP',position,desired,'판단 자료 미확인 — 실제 잔여 수량의 기존 손절·확인된 비용 보호 우선');
+      return wait('DATA_REQUIRED — 신선한 가격·해당 시점의 판단 자료 필요');
     }
     const risk=avg(n)-n.initialStop;
     if(n.mode==='ADAPTIVE'&&m.trend==='DOWN'&&price<avg(n)&&price>=n.highWater-risk*.5)
@@ -224,6 +237,7 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
       return issue('MOVE_STOP',position,desired,n.partialTaken?'실제 부분체결 뒤 잔량·비용으로 본절/추적 보호 재계산':'실제 체결가·수량을 기준으로 최초 보호 확인');
     }
   }
+  if(!factsReady)return wait('DATA_REQUIRED — 신선한 가격·해당 시점의 판단 자료 필요');
   const canEnter=m.signalValid===true&&m.thesisValid===true&&m.trend==='UP'&&finite(m.support)&&price>=m.support
     &&finite(m.volatility)&&m.volatility>0&&m.volatility<=ADAPTIVE_PAPER_V1.maxVolatility
     &&finite(m.spread)&&m.spread>=0&&m.spread<=ADAPTIVE_PAPER_V1.maxSpread&&finite(m.liquidNotional)&&m.liquidNotional>0;
