@@ -154,7 +154,7 @@ export function PaperAutomationControl() {
   }
   const last = status?.runs[0];
   const lastDone = status?.runs.find(r=>r.state==='DONE');
-  const enabled = status?.settings?.enabled === true;
+  const defaultBotEnabled = status?.settings?.enabled === true;
   const bots = status?.bots ?? [];
   // **`enabled === true`만 켜진 것이다.** 문자열 'false'는 truthy다.
   const enabledBots = bots.filter(b => b.enabled === true).length;
@@ -199,19 +199,19 @@ export function PaperAutomationControl() {
     </p>}
     <div role="group" aria-label="기본 봇 서버 반복 제어" style={{display:'flex',flexWrap:'wrap',gap:8}}>
       <span style={{...F.body,color:T.sub,flexBasis:'100%'}}>기본 봇 제어 · {DEFAULT_PAPER_BOT}</span>
-      <select aria-label="서버 반복 종목" value={symbol} onChange={e=>setSymbol(e.target.value)} disabled={busy || enabled}>
+      <select aria-label="서버 반복 종목" value={symbol} onChange={e=>setSymbol(e.target.value)} disabled={busy || defaultBotEnabled}>
         <option value="BTCUSDT">BTC / USDT</option><option value="ETHUSDT">ETH / USDT</option>
       </select>
-      <select aria-label="서버 반복 간격" value={interval} onChange={e=>setIntervalSeconds(Number(e.target.value))} disabled={busy || enabled}>
+      <select aria-label="서버 반복 간격" value={interval} onChange={e=>setIntervalSeconds(Number(e.target.value))} disabled={busy || defaultBotEnabled}>
         <option value={60}>1분</option><option value={300}>5분</option><option value={900}>15분</option>
       </select>
-      <button type="button" disabled={!auth || !status || !status.account?.started_at || busy || enabled} onClick={()=>void control('start')}>서버 반복 시작</button>
+      <button type="button" disabled={!auth || !status || !status.account?.started_at || busy || defaultBotEnabled} onClick={()=>void control('start')}>서버 반복 시작</button>
       <button type="button" disabled={!auth || busy} onClick={()=>void control('stop')}>서버 반복 정지</button>
     </div>
     {status && !status.account?.started_at && <p>기본 모의 계좌를 먼저 시작하세요.</p>}
     {status?.settings && <div style={{fontSize:12}}>
       계정 기본 배율 {status.settings.config.leverage}배 · 거래 위험 {status.settings.config.riskPctPerTrade}% · 봇당 최대 동시 {status.settings.config.maxOpenPositions ?? 1}개 · 손절 {status.settings.config.stopPct}% · 익절 {status.settings.config.takeProfitPct}% · 최대 보유 {status.settings.config.maxHoldHours}시간
-      <br/>다음 평가 예정: {enabled ? time(status.settings.next_run_at) : '정지'} · 최근 완료: {time(lastDone?.finished_at)}
+      <br/>다음 평가 예정: {defaultBotEnabled ? time(status.settings.next_run_at) : '정지'} · 최근 완료: {time(lastDone?.finished_at)}
     </div>}
     {/* 여기 있던 "최근 서버 평가 완료를 아직 확인하지 못했습니다"는 지웠다.
         같은 판단(회차가 밀렸는가)을 화면이 **화면의 간격 입력값**으로 다시
