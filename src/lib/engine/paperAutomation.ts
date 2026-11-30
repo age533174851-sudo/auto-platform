@@ -240,10 +240,35 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   let positions = await rows();
   // Time exits belong only to this runner and its explicit, persisted policy.
   // Global SL/TP/liquidation safety continues independently even after Stop.
-  // **이 봇의 포지션만 본다.** `paper_auto_open`이 `strategy_id`에 봇 이름을
-  // 적으므로(102번), 'paper-auto-v1'로 묶어 두면 새 봇의 포지션은 시간 청산을
-  // 영원히 못 받는다 — 손절·익절은 전역 경로가 보지만 보유시간은 이 러너만 본다.
-  const own = positions.filter(p => p.strategy_id === run.bot_id && p.market === 'USDM');
+  // 전략 이름은 후보만 고른다. 수동 주문도 같은 이름을 지정할 수 있으므로
+  // 실제 자동 체결 회차와 신호까지 연결된 보유만 이 봇의 시간 정책으로 관리한다.
+  const candidates = positions.filter(p => p.strategy_id === run.bot_id && p.market === 'USDM');
+  const ownedIds=new Set<string>();
+  if(candidates.length){
+    const unknown={code:'EVALUATION_FAILED',message:'봇 포지션 소유 근거를 조회·대조하지 못해 시간 청산과 새 진입을 보류했습니다'};
+    let proof;
+    try {
+      proof=await sb.from('paper_automation_runs').select('id,user_id,bot_id,entry_position_id')
+        .eq('user_id',run.user_id).in('entry_position_id',candidates.map(p=>p.id)).limit(candidates.length+1);
+    } catch { return unknown; }
+    if(proof.error||!Array.isArray(proof.data)||proof.data.length>candidates.length)return unknown;
+    const byPosition=new Map<string,any>();
+    for(const owner of proof.data){
+      if(!owner||typeof owner.id!=='string'||!owner.id||owner.user_id!==run.user_id
+        ||typeof owner.bot_id!=='string'||!owner.bot_id||!candidates.some(p=>p.id===owner.entry_position_id)
+        ||byPosition.has(owner.entry_position_id))return unknown;
+      byPosition.set(owner.entry_position_id,owner);
+    }
+    for(const p of candidates){
+      const owner=byPosition.get(p.id);
+      if(owner?.bot_id!==run.bot_id)continue;
+      // This immutable pair is written together by paper_auto_open (099/102/104).
+      // A user-supplied strategy name or auto-looking signal alone grants nothing.
+      if(p.signal_id!==`paper-auto:${owner.id}`)return unknown;
+      ownedIds.add(p.id);
+    }
+  }
+  const own = candidates.filter(p=>ownedIds.has(p.id));
   const quotes = new Map<string, number>();
   for (const symbol of new Set<string>([run.symbol,...own.map(p => p.symbol)])) {
     const price = await sources.price('USDM', symbol);
@@ -260,6 +285,8 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   }
   // Re-read both after settlement. A previous account snapshot must not size the next entry.
   positions = await rows();
+  if(positions.some(p=>p.strategy_id===run.bot_id&&p.market==='USDM'&&!ownedIds.has(p.id)))
+    return {code:'WAIT',message:'같은 전략 이름의 보유에 봇 체결 소유 근거가 없어 자동 인수·시간 청산·새 진입을 보류했습니다'};
   const { data: account,error } = await sb.from('paper_accounts').select('balance,started_at,is_default')
     .eq('id',run.paper_account_id).eq('user_id',run.user_id).maybeSingle();
   if (error || !account?.started_at || !account.is_default)

@@ -83,3 +83,122 @@ test('a committed fill still recovers under an account protection block without 
   assert.equal(result.code,'ENTERED');assert.equal(f.finished[0].p_result.positionId,'committed-position');
   assert.equal(f.fills.length,0);
 });
+
+function ownershipFixture(proofs=[],options={}) {
+  const f=fixture(1),settlements=[];
+  const p={id:'held-position',user_id:'user',paper_account_id:'account',strategy_id:f.run.bot_id,
+    signal_id:'paper-manual-fixture',market:'USDM',status:'open',symbol:'BTCUSDT',side:'LONG',
+    entry_price:3000,fill_price:3000,quantity:1,notional:3000,leverage:10,margin:300,
+    entry_fee:1.5,remaining_entry_fee_basis:1.5,stop_loss:2900,take_profit:4000,
+    liquidation_price:2700,opened_at:'2026-01-01T00:00:00Z'};
+  f.sb.from=table=>{
+    const filters=[];let selected;
+    return {select(){return this},eq(k,v){filters.push(r=>r[k]===v);return this},
+      in(k,vs){filters.push(r=>vs.includes(r[k]));return this},limit(n){selected=n;return this},
+      maybeSingle(){return Promise.resolve({data:table==='paper_positions'?p:{balance:10000,started_at:'2026-01-01',is_default:true}})},
+      then(resolve){const data=(table==='paper_positions'?[p,...(options.extraPositions??[])]:proofs).filter(r=>filters.every(fn=>fn(r))).slice(0,selected);
+        resolve(table==='paper_automation_runs'&&options.unreadable?{data:null,error:options.error??null}:{data,error:null})}};
+  };
+  const rpc=f.sb.rpc;f.sb.rpc=async(name,args)=>{
+    if(name==='paper_settle_close'){settlements.push(args);p.status='closed';return {data:[{settled:true}]}};
+    return rpc(name,args);
+  };
+  f.sources.regime=async()=>({verdict:{blockEntries:true,reason:'fixture: no new entry after ownership check',regime:{dataOk:true,trend:'uptrend'}}});
+  return {...f,p,settlements};
+}
+const ownedProof=(bot='bot-0')=>({id:'prior-run',entry_position_id:'held-position',user_id:'user',bot_id:bot});
+test('a manual position sharing a bot label never receives the bot time exit',async()=>{
+  const f=ownershipFixture();const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+  assert.equal(f.settlements.length,0);assert.equal(f.p.status,'open');assert.equal(r.code,'WAIT');assert.match(r.message,/소유/);
+});
+test('an auto-looking manual signal is not ownership without its durable run link',async()=>{
+  const f=ownershipFixture();f.p.signal_id='paper-auto:prior-run';
+  await evaluatePaperAutomation(f.sb,f.run,f.sources);assert.equal(f.settlements.length,0);
+});
+test('another bot run link does not grant this bot control of a colliding strategy label',async()=>{
+  const f=ownershipFixture([ownedProof('other-bot')]);f.p.signal_id='paper-auto:prior-run';
+  await evaluatePaperAutomation(f.sb,f.run,f.sources);assert.equal(f.settlements.length,0);
+});
+test('unreadable ownership is evaluation failure, never empty ownership or permission to trade',async()=>{
+  for(const error of [null,{message:'fixture DB unavailable'}]){
+    const f=ownershipFixture([],{unreadable:true,error});const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+    assert.equal(r.code,'EVALUATION_FAILED');assert.match(r.message,/소유/);
+    assert.equal(f.settlements.length,0);assert.equal(f.fills.length,0);
+  }
+});
+test('a confirmed historical run plus its signal permits one own time settlement across retries',async()=>{
+  const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';
+  await evaluatePaperAutomation(f.sb,f.run,f.sources);
+  assert.equal(f.settlements.length,1);assert.equal(f.settlements[0].p_position_id,f.p.id);assert.equal(f.p.status,'closed');
+  await evaluatePaperAutomation(f.sb,f.run,f.sources);assert.equal(f.settlements.length,1);assert.equal(f.fills.length,0);
+});
+test('a run-link and persisted signal contradiction is not authority to settle',async()=>{
+  const f=ownershipFixture([ownedProof()]);const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+  assert.equal(r.code,'EVALUATION_FAILED');assert.equal(f.settlements.length,0);
+});
+test('duplicate control proofs stay ambiguous instead of picking the last bot',async()=>{
+  for(const bot of ['bot-0','other-bot']){
+    const f=ownershipFixture([ownedProof(),{...ownedProof(bot),id:'other-run'}]);f.p.signal_id='paper-auto:prior-run';
+    const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);assert.equal(r.code,'EVALUATION_FAILED');assert.equal(f.settlements.length,0);
+  }
+});
+test('another user run cannot supply ownership even with matching position and bot labels',async()=>{
+  const f=ownershipFixture([{...ownedProof(),user_id:'other-user'}]);f.p.signal_id='paper-auto:prior-run';
+  await evaluatePaperAutomation(f.sb,f.run,f.sources);assert.equal(f.settlements.length,0);
+});
+test('ownership read failure and known manual wait keep their real reason in the existing bot status',async()=>{
+  for(const unreadable of [true,false]){
+    const f=ownershipFixture([],{unreadable});const result=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+    const now=Date.now(),v=paperBotRuntime({enabled:true,nextRunAt:new Date(now+60000).toISOString(),intervalSec:60,nowMs:now,
+      run:{state:'DONE',created_at:new Date(now).toISOString(),finished_at:new Date(now).toISOString(),result}});
+    assert.match(v.reason,/소유/);assert.equal(v.label,unreadable?'평가 실패':'평가 정상 · 관망');
+  }
+});
+test('one bot ownership read failure does not starve another due bot in the same account',async()=>{
+  const f=ownershipFixture([],{unreadable:true});f.p.signal_id='paper-auto:prior-run';
+  f.queued.push({...f.run,id:'run-1',bot_id:'bot-1',lease_token:'lease-1'});
+  f.sources.regime=async()=>({verdict:{blockEntries:false,reason:'fixture trend',regime:{dataOk:true,trend:'uptrend'}}});
+  const r=await runDuePaperAutomation(f.sb,f.sources);
+  assert.equal(r.processed,2);assert.equal(r.ok,false);
+  assert.equal(f.finished[0].p_result.code,'EVALUATION_FAILED');assert.equal(f.finished[1].p_result.code,'ENTERED');
+  assert.equal(f.settlements.length,0);assert.equal(f.fills.length,1);
+});
+test('a colliding manual holding does not prevent managing a separately proven own holding',async()=>{
+  const extra={id:'manual-other',user_id:'user',paper_account_id:'account',strategy_id:'bot-0',market:'USDM',status:'open',
+    signal_id:'manual-other-signal',symbol:'BTCUSDT',quantity:1,margin:300};
+  const f=ownershipFixture([ownedProof()],{extraPositions:[extra]});f.p.signal_id='paper-auto:prior-run';
+  const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+  assert.deepEqual(f.settlements.map(x=>x.p_position_id),[f.p.id]);assert.equal(extra.status,'open');
+  assert.equal(r.code,'WAIT');assert.match(r.message,/소유/);assert.equal(f.fills.length,0);
+});
+test('a manual holding arriving during own settlement cannot be adopted or trigger a new entry',async()=>{
+  const arrivals=[],f=ownershipFixture([ownedProof()],{extraPositions:arrivals});f.p.signal_id='paper-auto:prior-run';
+  const rpc=f.sb.rpc;f.sb.rpc=async(name,args)=>{
+    const result=await rpc(name,args);
+    if(name==='paper_settle_close')arrivals.push({...f.p,id:'arrived-manual',signal_id:'manual-arrival',status:'open'});
+    return result;
+  };
+  const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+  assert.equal(f.settlements.length,1);assert.equal(arrivals[0].status,'open');
+  assert.equal(r.code,'WAIT');assert.match(r.message,/소유/);assert.equal(f.fills.length,0);
+});
+test('a rejected own settlement leaves the holding open and stops new entries',async()=>{
+  const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';
+  const rpc=f.sb.rpc;f.sb.rpc=async(name,args)=>name==='paper_settle_close'?{error:{message:'fixture settlement rejected'}}:rpc(name,args);
+  const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+  assert.equal(r.code,'EXIT_FAILED');assert.equal(f.p.status,'open');assert.equal(f.fills.length,0);
+});
+test('an already-settled response with a still-visible holding cannot duplicate its entry',async()=>{
+  const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';
+  const rpc=f.sb.rpc;f.sb.rpc=async(name,args)=>name==='paper_settle_close'?{data:[{settled:false}]}:rpc(name,args);
+  f.sources.regime=async()=>({verdict:{blockEntries:false,regime:{dataOk:true,trend:'uptrend'}}});
+  const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+  assert.equal(r.code,'WAIT');assert.match(r.message,/이미 1개/);assert.equal(f.fills.length,0);
+});
+test('account lookup failure after confirmed ownership does not grant a new entry',async()=>{
+  const f=ownershipFixture([ownedProof()]);f.p.signal_id='paper-auto:prior-run';
+  const from=f.sb.from;f.sb.from=table=>table==='paper_accounts'?{select(){return this},eq(){return this},
+    maybeSingle(){return Promise.resolve({data:null,error:{message:'fixture account unavailable'}})}}:from(table);
+  const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
+  assert.equal(r.code,'ACCOUNT_UNAVAILABLE');assert.equal(f.settlements.length,1);assert.equal(f.fills.length,0);
+});
