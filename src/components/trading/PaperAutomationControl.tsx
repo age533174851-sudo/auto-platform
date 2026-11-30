@@ -6,7 +6,7 @@ import {
   refreshStart, refreshOk, refreshFailed, refreshCleared, type RefreshState,
 } from '@/lib/ui/refreshState';
 import { assess } from '@/lib/engine/dataQuality';
-import type { PaperBotRuntime } from '@/lib/engine/paperBotRuntime';
+import { paperBotRequestLabel, type PaperBotRuntime } from '@/lib/engine/paperBotRuntime';
 import type { PaperRunnerStatus } from '@/lib/engine/paperRunnerStatus';
 import { ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL, DEFAULT_ENTRY_SIGNAL, type EntrySignalId } from '@/lib/engine/entrySignals';
 import { derivePaperBotId, DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
@@ -179,7 +179,7 @@ export function PaperAutomationControl() {
     {!auth && <p>로그인하면 서버 반복을 설정할 수 있습니다.</p>}
     {error && <p role="alert">{error}</p>}
     {actionError && <p role="alert">{actionError}</p>}
-    <div data-testid="paper-automation-status">{!status ? '상태 확인 전' : enabled ? '반복 실행 요청 켜짐' : '반복 실행 정지'}</div>
+    <div data-testid="paper-automation-status">{!status ? '상태 확인 전' : paperBotRequestLabel(status.bots)}</div>
     {/* ── 켜진 것과 **도는 것**은 다르다 ──
         위 줄은 "요청"이다. 봇을 켜 두어도 깨우는 Fly 워커가 꺼져 있으면
         한 건도 돌지 않는다. 판정은 서버(`paperRunnerStatus`)가 하고
@@ -197,7 +197,8 @@ export function PaperAutomationControl() {
       아래 숫자는 {freshness.text} 값입니다 — 지금 갱신이 안 되고 있습니다
       {refresh.failures > 1 ? ` (연속 실패 ${refresh.failures}회)` : ''}
     </p>}
-    <div style={{display:'flex',flexWrap:'wrap',gap:8}}>
+    <div role="group" aria-label="기본 봇 서버 반복 제어" style={{display:'flex',flexWrap:'wrap',gap:8}}>
+      <span style={{...F.body,color:T.sub,flexBasis:'100%'}}>기본 봇 제어 · {DEFAULT_PAPER_BOT}</span>
       <select aria-label="서버 반복 종목" value={symbol} onChange={e=>setSymbol(e.target.value)} disabled={busy || enabled}>
         <option value="BTCUSDT">BTC / USDT</option><option value="ETHUSDT">ETH / USDT</option>
       </select>
