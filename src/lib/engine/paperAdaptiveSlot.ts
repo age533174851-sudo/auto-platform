@@ -190,7 +190,9 @@ export function decideAdaptivePaper(s:AdaptivePaperState,m:AdaptiveMarket):{stat
     // A terminal partial fill first resizes protection at the old stop. Cost BE
     // is allowed only after the entire saved half target has actually filled.
     if(oneR&&(!n.protectionId||n.protectedQty!==position)){
-      let stop=Math.max(n.stop??n.initialStop,n.partialTaken?adaptiveBreakEven(n)!:n.initialStop);
+      const costStop=n.partialTaken?adaptiveBreakEven(n):n.initialStop;
+      if(!finite(costStop)||costStop<=0)return waitMarked('COST_BASIS_REQUIRED — 잔여 수량의 비용 본전 가격을 확인하지 못했습니다');
+      let stop=Math.max(n.stop??n.initialStop,costStop);
       if(n.partialTaken&&m.trend==='UP')stop=Math.max(stop,n.highWater-risk*policy.trailDistanceR);
       if(stop>=price)return issue('EXIT',position,price,'확인된 잔여 수량의 비용 본전 보호 가격 도달');
       return issue('MOVE_STOP',position,stop,n.partialTaken?'절반 누적 체결 완료 — 잔여 수량과 비용 본전 보호 확인':'절반 목표 미완료 — 실제 잔여 수량만 기존 손절로 보호');

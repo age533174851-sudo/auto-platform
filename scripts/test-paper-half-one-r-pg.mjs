@@ -20,6 +20,7 @@ test('native PG: ten +1R slots survive cumulative half fills, cancellation, proc
  const db=createScratchDb(target,'half_one_r',[]),lit=x=>"'"+String(x).replaceAll("'","''")+"'",q=s=>psql(target,db,s);
  try{
   q('CREATE TABLE adaptive_slots(id text PRIMARY KEY,version int NOT NULL,snapshot jsonb NOT NULL)');
+  const postgresStarted=q('SELECT pg_postmaster_start_time()')[0];
   const f=adaptiveResearchFixture(),frame=(i,price=101)=>({...f.frames[0],at:f.at+i*1000,priceAt:f.at+i*1000,factsAt:f.at+i*1000,price,resistance:999999});
   const store={async load(id){return JSON.parse(q('SELECT snapshot FROM adaptive_slots WHERE id='+lit(id))[0]);},
    async compareAndSwap(id,v,n){return q('UPDATE adaptive_slots SET version='+n.version+',snapshot='+lit(JSON.stringify(n))+'::jsonb WHERE id='+lit(id)+' AND version='+v+' RETURNING id').length===1;}};
@@ -40,7 +41,7 @@ test('native PG: ten +1R slots survive cumulative half fills, cancellation, proc
    const partial=receipt(d.state,{status:'PARTIAL',filled:1});partial.fee=partial.averagePrice*.0005;
    await commit(id,partial,store);s=await load(id);assert.equal(s.halfTake.filled,1);assert.equal(s.partialTaken,false);
    assert.equal((await reserve(id,m,store)).decision.kind,'WAIT');
-   if(i===0&&restartCommand()){restartCluster();databaseRestarts++;}
+   if(i===0&&restartCommand()){restartCluster();assert.notEqual(q('SELECT pg_postmaster_start_time()')[0],postgresStarted,'restart must change the actual PG postmaster start time');databaseRestarts++;}
    const child=`import {createRequire} from 'node:module';import {readFileSync} from 'node:fs';import assert from 'node:assert/strict';
     const require=createRequire(${JSON.stringify(root+'/package.json')}),ts=require('typescript');
     require.extensions['.ts']=(m,f)=>m._compile(ts.transpileModule(readFileSync(f,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true},fileName:f}).outputText,f);
@@ -69,7 +70,7 @@ test('native PG: ten +1R slots survive cumulative half fills, cancellation, proc
    }
    s=await load(id);assert.equal(s.closed,true);assert.equal(s.sleeve.positions.SYNTHETIC??0,0);assert.equal(s.protections.length,0);assert.ok(s.sleeve.fees>0);
   }
-  assert.equal(halves,10);assert.equal(failures,1);
+  assert.equal(halves,10);assert.equal(failures,1);if(restartCommand())assert.equal(databaseRestarts,1);
   const count=Number(q('SELECT count(*) FROM adaptive_slots')[0]);assert.equal(count,10);
   console.log(JSON.stringify({provenance:'SYNTHETIC_FIXTURE',persistedIndependentSlots:10,newNodeProcessReloads:10,databaseRestarts,actualHalfTargetsFilled:halves,
    protectionFailure:failures,flat:10,ownedProtectionCleanup:10,duplicateCredits:0,productionWrites:0,operatingV2TenSlots:false}));

@@ -100,8 +100,9 @@ test('protection rejection after completed half exits only the remaining confirm
 });
 test('odd terminal entry fills are protected but never rounded into a false exact half',()=>{
  let s=decide(start(),market()).state;const r=report(s,{status:'CANCELLED',filled:3});r.fee=3*r.averagePrice*P.feeRate;
- s=ack(s,r).state;s=execute(s,market());
- const d=decide(s,profit(s));assert.equal(d.decision.kind,'WAIT');assert.match(d.decision.reason,/DATA_REQUIRED/);
+ s=clone(ack(s,r).state);s=clone(execute(s,market()));
+ assert.equal(ack(clone(s),{eventId:'readback-only'}).code,'STALE_REPORT');
+ const d=decide(clone(s),profit(s));assert.equal(d.decision.kind,'WAIT');assert.match(d.decision.reason,/DATA_REQUIRED/);
  assert.equal(s.protectedQty,3);assert.equal(s.halfTake,null);
 });
 test('unknown policy, corrupt half counters and foreign protection never reserve an action',()=>{
@@ -158,4 +159,13 @@ test('backwards half cumulative fill and stale report versions cannot change the
  assert.equal(ack(s,report(s,{expectedVersion:s.version-1})).code,'STALE_REPORT');
  assert.equal(ack(s,report(s,{filled:1,averagePrice:r.averagePrice,fee:r.fee})).code,'INVALID_REPORT');
  assert.equal(s.halfTake.filled,2);
+});
+
+test('unrepresentable cost BE remains unknown instead of becoming a zero or executable trigger',()=>{
+ const s=opened(),a=s.sleeve.avgPrices.SYNTHETIC;
+ s.plannedQuantity=2;s.halfTake={target:1,filled:1};s.partialTaken=true;
+ s.sleeve.positions.SYNTHETIC=1;s.sleeve.reservedMargin=a;s.sleeve.unrealizedPnl=0;
+ s.capitalBudget=Number.MAX_VALUE;s.sleeve.allocated=Number.MAX_VALUE;s.sleeve.peakEquity=Number.MAX_VALUE;
+ s.riskBudget=Number.MAX_VALUE*.01;s.sleeve.fees=Number.MAX_VALUE-1e305;
+ const d=decide(s,profit(s));assert.equal(d.decision.kind,'WAIT');assert.match(d.decision.reason,/COST_BASIS_REQUIRED/);assert.equal(d.decision.intent,null);
 });
