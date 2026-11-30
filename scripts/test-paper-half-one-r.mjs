@@ -128,11 +128,21 @@ test('ten independent slots persist intents before fills and deduplicate reports
 });
 test('the registered research runner executes partial/cancel/retry/BE and closes with costs exactly once',()=>{
  const r=research.runHalfOneRPaperResearchSlot();assert.equal(r.state.policyId,H.id);assert.equal(r.provenance,'SYNTHETIC_FIXTURE');
+ assert.equal(r.sampleCount,1);assert.equal(r.outOfSampleVerified,false);
  assert.equal(r.state.closed,true);assert.equal(r.state.sleeve.positions.SYNTHETIC??0,0);assert.ok(r.fees>0);
  assert.ok(r.decisions.some(d=>d.kind==='TAKE_HALF_PARTIAL'&&d.halfFilled===1&&d.halfFilled<d.halfTarget));
  assert.ok(r.decisions.some(d=>d.kind==='HALF_CANCELLED'));assert.ok(r.decisions.some(d=>d.kind==='TAKE_HALF'&&d.halfFilled===d.halfTarget));
  const be=r.decisions.find(d=>d.kind==='MOVE_STOP'&&d.halfTarget&&d.halfFilled===d.halfTarget);assert.equal(be.protectedQty,be.remaining);
  assert.equal(r.state.protections.length,0);assert.equal(r.winLossRatio,null);
+});
+test('cost BE at or above the fresh price closes the residual instead of placing an invalid stop',()=>{
+ let s=opened();s=execute(s,profit(s));const be=breakEven(s),remaining=s.sleeve.positions.SYNTHETIC;
+ for(const delta of [0,-1e-8]){
+  const d=decide(clone(s),market(2,{price:be+delta,trend:'RANGE',signalValid:false}));
+  assert.equal(d.decision.kind,'EXIT');assert.equal(d.decision.intent.quantity,remaining);
+ }
+ const above=decide(clone(s),market(2,{price:be+1e-8,trend:'RANGE',signalValid:false}));
+ assert.equal(above.decision.kind,'MOVE_STOP');assert.equal(above.decision.intent.price,be);
 });
 
 test('an exact +1R contact is a candidate, while one tick below it is not a fill',()=>{

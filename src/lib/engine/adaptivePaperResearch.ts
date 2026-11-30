@@ -33,6 +33,7 @@ export interface AdaptiveResearchResult {
     halfTarget?:number|null;halfFilled?:number;stop?:number|null}>;
   netPnl:number;maxDrawdownPct:number;fees:number;tradeCount:number;winLossRatio:number|null;
   provenance:'SYNTHETIC_FIXTURE';
+  sampleCount?:1;outOfSampleVerified?:false;
 }
 /** Executes the same policy and cumulative fill reducer used by external fixture
  * callers. This matcher is deterministic synthetic cash execution, not an exchange. */
@@ -85,7 +86,7 @@ function runResearch(mode:AdaptiveMode,kind:'TREND_REVERSAL'|'WEAK_BOUNCE',oneR:
   // A single campaign is one observation. No invented distribution or Sharpe.
   return {mode,state:s,decisions,netPnl:adaptiveEquity(s)-s.sleeve.allocated,
     maxDrawdownPct:s.sleeve.maxDrawdownPct,fees:s.sleeve.fees,tradeCount:exits.length,
-    winLossRatio:null,provenance:'SYNTHETIC_FIXTURE'};
+    winLossRatio:null,provenance:'SYNTHETIC_FIXTURE',...(oneR?{sampleCount:1 as const,outOfSampleVerified:false as const}:{})};
 }
 export function compareAdaptivePaperResearch() {
   return {provenance:'SYNTHETIC_FIXTURE' as const,outOfSampleVerified:false,

@@ -21,7 +21,7 @@ export default function PaperAdaptiveResearchSlot() {
       <button type="button" onClick={()=>setHalf(runHalfOneRPaperResearchSlot())} style={{minHeight:44,padding:'8px 12px'}}>+1R 반익반본 연구 실행</button>
       <p><small>가격 도달 → 일부 체결 → 미체결 취소 → 잔여 목표 재시도 → 절반 체결 완료 → 비용 본전 보호. 실데이터·운영 체결·OOS 검증 전입니다.</small></p>
       {half&&<div role="status" aria-live="polite">
-        <p>합성 순손익 {half.netPnl.toFixed(2)} USD · 최대 낙폭 {half.maxDrawdownPct.toFixed(2)}% · 수수료 {half.fees.toFixed(2)} USD · 표본 1 · 운영 손익과 별도</p>
+        <p>합성 순손익 {half.netPnl.toFixed(2)} USD · 최대 낙폭 {half.maxDrawdownPct.toFixed(2)}% · 수수료 {half.fees.toFixed(2)} USD · 표본 {half.sampleCount} · 운영 손익과 별도</p>
         <ol aria-label="+1R 체결·보호 이력" style={{maxHeight:340,overflowY:'auto',paddingLeft:24}}>{half.decisions.map((d,i)=><li key={i} style={{marginBottom:10}}>
           <strong>{actions[d.kind]??d.kind}</strong> · {d.reason}<br/>
           <small>절반 누적 체결 {d.halfFilled??0}/{d.halfTarget??'목표 대기'} · 잔여 {d.remaining} · 확인된 보호 {d.protectedQty} · 보호가 {d.stop?.toFixed(4)??'미확인'}</small>
