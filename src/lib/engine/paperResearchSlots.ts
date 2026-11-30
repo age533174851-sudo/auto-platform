@@ -1,6 +1,21 @@
 import { FINANCIAL_FACTOR_V1 } from '../strategies/fundamentalFactor';
 import { runFactorSlot, type FactorBroker, type FactorStore } from './paperFactorSlot';
 import type { FactorDataset } from '../strategies/fundamentalFactor';
+import { PAPER_HALF_SPOT_V1, runHalfSpotPaper, openHalfSpotPaper } from './paperHalfSpot';
+import type { HalfSpotScope, HalfSpotQuote, HalfSpotPaperBroker, HalfSpotEntryReceipt } from './paperHalfSpot';
+export { PAPER_HALF_SPOT_V1, runHalfSpotPaper, openHalfSpotPaper };
+/** Explicit isolated execution registry; never injected into existing bots/entry gates. */
+export const PAPER_EXECUTION_SLOTS = [PAPER_HALF_SPOT_V1] as const;
+export function openPaperExecutionSlot(strategyId:string,sb:unknown,scope:Omit<HalfSpotScope,'positionId'>,
+  fill:HalfSpotEntryReceipt,initialStop:string) {
+  if(strategyId!==PAPER_HALF_SPOT_V1.id)throw Error('Unknown PAPER execution strategy');
+  return openHalfSpotPaper(sb,scope,fill,initialStop);
+}
+export function runPaperExecutionSlot(strategyId:string,sb:unknown,scope:HalfSpotScope,
+  quote:HalfSpotQuote,broker:HalfSpotPaperBroker|null) {
+  if(strategyId!==PAPER_HALF_SPOT_V1.id)throw Error('Unknown PAPER execution strategy');
+  return runHalfSpotPaper(sb,scope,quote,broker);
+}
 export { PAPER_ADAPTIVE_RESEARCH_SLOT, runAdaptivePaperResearchSlot, compareAdaptivePaperResearch,
   PAPER_HALF_ONE_R_RESEARCH_SLOT, runHalfOneRPaperResearchSlot } from './adaptivePaperResearch';
 
