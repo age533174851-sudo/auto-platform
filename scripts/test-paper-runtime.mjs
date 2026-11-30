@@ -10,7 +10,7 @@ require.extensions['.ts']=(module,file)=>module._compile(ts.transpileModule(read
   compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true},fileName:file,
 }).outputText,file);
 const {runDuePaperAutomation,evaluatePaperAutomation}=require('../src/lib/engine/paperAutomation.ts');
-const {paperBotRuntime}=require('../src/lib/engine/paperBotRuntime.ts');
+const {paperBotRuntime,paperBotRequestLabel}=require('../src/lib/engine/paperBotRuntime.ts');
 function fixture(count=10) {
   const runs=Array.from({length:count},(_,i)=>fixtureRun(i));
   const fills=[],finished=[],reads={price:0,regime:[],account:0,loss:0};
@@ -201,4 +201,48 @@ test('account lookup failure after confirmed ownership does not grant a new entr
     maybeSingle(){return Promise.resolve({data:null,error:{message:'fixture account unavailable'}})}}:from(table);
   const r=await evaluatePaperAutomation(f.sb,f.run,f.sources);
   assert.equal(r.code,'ACCOUNT_UNAVAILABLE');assert.equal(f.settlements.length,1);assert.equal(f.fills.length,0);
+});
+test('a nondefault enabled bot keeps the account request summary on while the default is off',()=>{
+  assert.equal(paperBotRequestLabel([{bot_id:'paper-auto-v1',enabled:false},{bot_id:'eth-bot',enabled:true}]),'반복 실행 요청 켜짐');
+});
+test('multiple enabled bots keep the request summary on independently of row order',()=>{
+  const rows=[{enabled:true},{enabled:false},{enabled:true}];
+  assert.equal(paperBotRequestLabel(rows),'반복 실행 요청 켜짐');
+  assert.equal(paperBotRequestLabel(rows.reverse()),'반복 실행 요청 켜짐');
+});
+test('a confirmed empty or all-off bot list shows a stopped request',()=>{
+  for(const rows of [[],[{enabled:false},{enabled:false}]])assert.equal(paperBotRequestLabel(rows),'반복 실행 정지');
+});
+test('an unreadable bot list is not zero enabled bots',()=>{
+  for(const rows of [undefined,null,{}])assert.equal(paperBotRequestLabel(rows),'반복 실행 요청 확인 불가');
+});
+test('malformed enabled flags cannot turn the request summary into on or stopped',()=>{
+  for(const rows of [[{enabled:'false'}],[{enabled:1}],[{}],[null],[{enabled:true},{enabled:null}]])
+    assert.equal(paperBotRequestLabel(rows),'반복 실행 요청 확인 불가');
+});
+
+// Render the actual parent with a completed refresh-store snapshot. Hooks and
+// children stay real; SSR has no polling effects or network I/O.
+function renderPaperStatus(bots){
+  const Module=require('node:module'),React=require('react'),{renderToStaticMarkup}=require('react-dom/server');
+  const resolveFile=Module._resolveFilename,tsx=require.extensions['.tsx'];
+  const root=resolve(import.meta.dirname,'..');
+  Module._resolveFilename=function(path,...rest){return resolveFile.call(this,path.startsWith('@/')?resolve(root,'src',path.slice(2)):path,...rest)};
+  require.extensions['.tsx']=(module,file)=>module._compile(ts.transpileModule(readFileSync(file,'utf8'),{
+    compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.ReactJSX,esModuleInterop:true},fileName:file,
+  }).outputText,file);
+  const store=require('../src/lib/ui/refreshState.ts'),start=store.refreshStart;
+  store.refreshStart=()=>store.refreshOk({settings:{enabled:false,config:{}},account:{started_at:'2026-01-01',balance:10000,total_pnl:0,total_fees:0},
+    bots,runs:[],positions:[]},Date.now());
+  try{return renderToStaticMarkup(React.createElement(require('../src/components/trading/PaperAutomationControl.tsx').PaperAutomationControl));}
+  finally{store.refreshStart=start;Module._resolveFilename=resolveFile;if(tsx)require.extensions['.tsx']=tsx;else delete require.extensions['.tsx'];}
+}
+test('the actual parent renders ON for a nondefault request and names the default control group',()=>{
+  const html=renderPaperStatus([{bot_id:'paper-auto-v1',enabled:false},{bot_id:'eth-bot',enabled:true}]);
+  assert.match(html,/data-testid="paper-automation-status">반복 실행 요청 켜짐<\/div>/);
+  assert.match(html,/role="group" aria-label="기본 봇 서버 반복 제어"/);
+});
+test('the actual parent renders an unreadable bot list as unknown at the request heading',()=>{
+  const html=renderPaperStatus(undefined);
+  assert.match(html,/data-testid="paper-automation-status">반복 실행 요청 확인 불가<\/div>/);
 });
