@@ -206,7 +206,7 @@ export const paperAutomationSources = {
 };
 
 export async function evaluatePaperAutomation(sb: any, run: any,
-  sources = paperAutomationSources): Promise<PaperAutomationResult> {
+  sources = paperAutomationSources, entryBlock?: PaperAutomationResult): Promise<PaperAutomationResult> {
   if (run.entry_position_id) return { code: 'ENTERED', positionId: run.entry_position_id,
     message: '이전 회차의 영속 체결을 복구했습니다' };
   // `signal`은 설정값이 아니라 **전략 선택**이다. RunnerConfig에 섞어 넣으면
@@ -270,18 +270,40 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   }
   const own = candidates.filter(p=>ownedIds.has(p.id));
   const quotes = new Map<string, number>();
-  for (const symbol of new Set<string>([run.symbol,...own.map(p => p.symbol)])) {
-    const price = await sources.price('USDM', symbol);
-    if (paperPriceFailed(price)) return { code: 'UNKNOWN_PRICE', message: price.reason };
-    quotes.set(symbol,price.price);
+  let exitFailure: PaperAutomationResult | undefined;
+  let quoteFailure: PaperAutomationResult | undefined;
+  let closed = 0;
+  // Entry data and an account's entry fence cannot suppress known owned exits.
+  // A failed holding remains untouched; independent known holdings still run.
+  for (const symbol of new Set<string>(own.map(p => p.symbol))) {
+    try {
+      const price = await sources.price('USDM', symbol);
+      if (paperPriceFailed(price)) quoteFailure ??= { code: 'UNKNOWN_PRICE', message: price.reason };
+      else quotes.set(symbol,price.price);
+    } catch {
+      quoteFailure ??= { code: 'UNKNOWN_PRICE', message: `${symbol} 보유 시세를 확인하지 못했습니다` };
+    }
   }
   for (const p of own) {
-    const mark = quotes.get(p.symbol)!;
+    const mark = quotes.get(p.symbol);
+    if (mark == null) continue;
     for (const exit of planExits([openPosition(p)],mark,Date.now(),cfg)) {
-      const result = await closePaperPosition(sb,p.id,mark,exit.exitReason as any);
-      if (!result.ok && result.error !== '이미 청산된 포지션')
-        return { code: 'EXIT_FAILED', message: String(result.error).slice(0,300) };
+      try {
+        const result = await closePaperPosition(sb,p.id,mark,exit.exitReason as any);
+        if (result.ok) closed++;
+        else if (result.error !== '이미 청산된 포지션')
+          exitFailure ??= { code: 'EXIT_FAILED', message: String(result.error).slice(0,300) };
+      } catch {
+        exitFailure ??= { code: 'EXIT_FAILED', message: '봇 보유 청산 결과를 확인하지 못했습니다' };
+      }
     }
+  }
+  const blocked = exitFailure ?? quoteFailure ?? entryBlock;
+  if (blocked) return { ...blocked, message: closed ? `${closed}건 봇 보유 청산 완료 · ${blocked.message}` : blocked.message };
+  if (!quotes.has(run.symbol)) {
+    const price = await sources.price('USDM', run.symbol);
+    if (paperPriceFailed(price)) return { code: 'UNKNOWN_PRICE', message: price.reason };
+    quotes.set(run.symbol,price.price);
   }
   // Re-read both after settlement. A previous account snapshot must not size the next entry.
   positions = await rows();
@@ -386,7 +408,7 @@ export async function runDuePaperAutomation(sb: any, sources = paperAutomationSo
     let result: PaperAutomationResult;
     try {
       const block = protectionBlocks?.get(run.paper_account_id);
-      result = block && !run.entry_position_id ? block : await evaluatePaperAutomation(sb, run, shared);
+      result = await evaluatePaperAutomation(sb, run, shared, block);
     }
     catch { result = { code:'EVALUATION_FAILED',message:'평가 자료를 확인하지 못해 새 진입을 중단했습니다' }; }
     results.push({ runId:run.id, botId:run.bot_id, ...result });
