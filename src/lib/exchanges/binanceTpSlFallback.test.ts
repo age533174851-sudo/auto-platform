@@ -118,6 +118,36 @@ export function runBinanceTpSlFallbackTests() {
     assert(!/데모/.test(v.message), v.message);
   });
 
+  // ── Algo Order 엔드포인트도 시도했을 때의 판정 ──
+  //
+  // 2025-12-09 cutover 뒤 바이낸스가 STOP_MARKET을 받는 새 경로. 두 경로 모두
+  // -4120이면 환경 전체가 그 조합을 안 받는다고 단정해도 된다 — 그 전까지는
+  // "일반 경로만 안 받는다"였다. 이 구분이 흐려지면 사용자가 Algo로 돌면
+  // 될 자리를 포기한다.
+  test('★ Algo 경로까지 -4120이면 envUnsupported=true · 두 경로를 모두 언급한다', () => {
+    const v = tpslFailureVerdict({
+      label: '손절', type: 'STOP_MARKET', testnet: true,
+      firstError: E4120, secondError: E4120, retrySkippedReason: null, endpoint: PATH,
+      algoEndpoint: '/fapi/v1/algoOrder', algoError: E4120,
+    });
+    eq(v.envUnsupported, true);
+    assert(/일반 주문 경로/.test(v.message), v.message);
+    assert(/Algo Order 경로/.test(v.message), v.message);
+    assert(/2025-12-09/.test(v.message), `cutover 날짜 근거가 없다: ${v.message}`);
+  });
+
+  test('★ 일반 경로는 -4120인데 Algo가 다른 이유로 실패 → envUnsupported=false · 원문 셋을 다 남긴다', () => {
+    const v = tpslFailureVerdict({
+      label: '손절', type: 'STOP_MARKET', testnet: true,
+      firstError: E4120, secondError: E4120, retrySkippedReason: null, endpoint: PATH,
+      algoEndpoint: '/fapi/v1/algoOrder',
+      algoError: '[-2019] Margin is insufficient.',
+    });
+    eq(v.envUnsupported, false);
+    assert(/-2019/.test(v.message), `Algo 원문이 사라졌다: ${v.message}`);
+    assert(/Algo Order 경로는 다른 이유로/.test(v.message), v.message);
+  });
+
   // ── 판정기만 맞고 배선이 틀린 경우 ──
   //
   // 위 시험들은 `tpslFailureVerdict`가 옳은 문장을 만드는지 본다. 그런데
@@ -131,15 +161,24 @@ export function runBinanceTpSlFallbackTests() {
   const M4120 = 'Order type not supported for this endpoint. '
     + 'Please use the Algo Order API endpoints instead.';
 
-  /** demo-fapi로 가는 것만 답한다. 모르는 주소는 원래 fetch로 넘어간다. */
+  /**
+   * demo-fapi로 가는 것만 답한다. 모르는 주소는 원래 fetch로 넘어간다.
+   *
+   * **주의: 분기 순서가 중요하다.** `/fapi/v1/algoOrder`가 `/fapi/v1/order`
+   * 보다 **먼저** 와야 한다 — URL.includes는 알고 경로가 "order"를 포함해도
+   * 매칭되게 보일 수 있지만 실제로는 매칭되지 않는다(두 경로의 공통 접두사가
+   * `/fapi/v1/`로만 끝남). 그래도 명시적으로 알고를 먼저 받아 두면 분기
+   * 순서가 바뀌어도 사고를 막는다.
+   */
   const demo = (url: string) => {
     if (!url.includes(DEMO)) return null;
     if (url.includes('/fapi/v1/time')) return { body: { serverTime: Date.now() } };
+    if (url.includes('/fapi/v1/algoOrder')) return { status: 400, body: { code: -4120, msg: M4120 } };
     if (url.includes('/fapi/v1/order')) return { status: 400, body: { code: -4120, msg: M4120 } };
     return { body: {} };
   };
 
-  netTest('★★ 배선 — 수량을 모르면 한 번만 시도하고, 그 사실이 사유에 남는다', async () => {
+  netTest('★★ 배선 — 수량을 모르면 일반 경로 한 번만 시도하고, 그 사실이 사유에 남는다', async () => {
     let r: any = null;
     const urls = await withFetch(demo, async () => {
       r = await placeFuturesTPSL('k', 's', {
@@ -147,7 +186,10 @@ export function runBinanceTpSlFallbackTests() {
       }, true);
     });
     const orders = urls.filter(u => u.includes('/fapi/v1/order'));
-    eq(orders.length, 1, `대체를 못 하는데 두 번 나갔다: ${orders.length}`);
+    const algos = urls.filter(u => u.includes('/fapi/v1/algoOrder'));
+    eq(orders.length, 1, `대체를 못 하는데 일반 경로가 두 번 나갔다: ${orders.length}`);
+    // 수량을 모르면 Algo 경로도 못 간다 (같은 shape에서 수량 필요)
+    eq(algos.length, 0, `수량을 모르는데 Algo가 나갔다: ${algos.length}`);
     eq(r.success, false);
     assert(/-4120/.test(r.message), `원문이 사라졌다: ${r.message}`);
     assert(/수량/.test(r.message), `못 한 이유가 사유에 없다: ${r.message}`);
@@ -155,14 +197,11 @@ export function runBinanceTpSlFallbackTests() {
     assert(r.message.includes('/fapi/v1/order') && orders[0].includes('/fapi/v1/order'),
       `적힌 경로와 나간 경로가 다르다: ${r.message} / ${orders[0]}`);
     eq(r.envUnsupported, false, '한 모양만 보고 환경 탓으로 단정했다');
-    // 한 번만 나갔는데 "둘 다 해 봤다"고 적으면 그건 거짓말이다.
-    // 가드를 빼면 2차 시도가 fetch 전에 스스로 던지므로 주문 수는 그대로
-    // 1인데 문장만 "두 가지 방식을 다 시도했습니다"로 바뀐다.
     assert(!/두 가지 방식을 다 시도/.test(r.message),
       `하지 않은 일을 했다고 적었다: ${r.message}`);
   });
 
-  netTest('★★ 배선 — 수량을 알면 두 모양을 다 시도하고 환경 탓이라고 적는다', async () => {
+  netTest('★★ 배선 — 수량을 알면 일반 두 모양 + Algo 한 번까지 전부 시도하고, 전부 -4120이면 환경 탓이라고 적는다', async () => {
     let r: any = null;
     const urls = await withFetch(demo, async () => {
       r = await placeFuturesTPSL('k', 's', {
@@ -170,10 +209,48 @@ export function runBinanceTpSlFallbackTests() {
         fallbackQuantity: 0.5,
       }, true);
     });
-    const orders = urls.filter(u => u.includes('/fapi/v1/order'));
-    eq(orders.length, 2, `대체를 시도하지 않았다: ${orders.length}`);
+    const orders = urls.filter(u => u.includes('/fapi/v1/order') && !u.includes('algoOrder'));
+    const algos = urls.filter(u => u.includes('/fapi/v1/algoOrder'));
+    eq(orders.length, 2, `일반 경로 두 모양을 다 시도하지 않았다: ${orders.length}`);
+    eq(algos.length, 1, `Algo 경로를 시도하지 않았다: ${algos.length}`);
     eq(r.success, false);
     eq(r.envUnsupported, true);
-    assert(/받지 않습니다/.test(r.message), r.message);
+    assert(/일반 주문 경로.*Algo Order 경로/.test(r.message)
+        || /Algo Order 경로.*일반 주문 경로/.test(r.message),
+      `두 경로 모두를 언급하지 않았다: ${r.message}`);
+    assert(/받지 않았습니다/.test(r.message), r.message);
+  });
+
+  // ★ 2025-12-09 cutover 뒤 바이낸스가 지정하는 경로로 가면 성공해야 한다.
+  // 이 시험이 지키는 것: 일반 경로 두 모양이 -4120이어도 Algo로 받으면 성공.
+  netTest('★ Algo Order 경로가 받으면 성공으로 적는다 (2025-12-09 cutover 대응)', async () => {
+    const algoOk = (url: string) => {
+      if (!url.includes(DEMO)) return null;
+      if (url.includes('/fapi/v1/time')) return { body: { serverTime: Date.now() } };
+      // Algo는 성공
+      if (url.includes('/fapi/v1/algoOrder')) {
+        return { body: { algoId: 99, clientAlgoId: 'x', algoType: 'CONDITIONAL',
+          orderType: 'STOP_MARKET', symbol: 'BTCUSDT', side: 'SELL',
+          triggerPrice: '100', algoStatus: 'NEW' } };
+      }
+      // 일반 경로는 -4120으로 거절
+      if (url.includes('/fapi/v1/order')) return { status: 400, body: { code: -4120, msg: M4120 } };
+      return { body: {} };
+    };
+    let r: any = null;
+    const urls = await withFetch(algoOk, async () => {
+      r = await placeFuturesTPSL('k', 's', {
+        symbol: 'BTCUSDT', side: 'SELL', stopPrice: 100, type: 'STOP_MARKET',
+        fallbackQuantity: 0.5,
+      }, true);
+    });
+    const orders = urls.filter(u => u.includes('/fapi/v1/order') && !u.includes('algoOrder'));
+    const algos = urls.filter(u => u.includes('/fapi/v1/algoOrder'));
+    eq(orders.length, 2, `일반 경로 두 모양 모두 거쳐 Algo로 넘어가야 한다: ${orders.length}`);
+    eq(algos.length, 1, `Algo 경로가 한 번 나가야 한다: ${algos.length}`);
+    eq(r.success, true, `Algo가 받았는데 실패로 적었다: ${r.message}`);
+    assert(/Algo 엔드포인트/.test(r.message), `Algo 경로를 썼다는 사실이 메시지에 없다: ${r.message}`);
+    // orderId 필드에 algoId가 와야 한다 (응답 필드명이 다른 자리)
+    eq(r.orderId, 99, `algoId를 orderId로 안 읽었다: ${r.orderId}`);
   });
 }
