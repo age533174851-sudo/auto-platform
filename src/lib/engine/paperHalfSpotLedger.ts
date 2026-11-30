@@ -27,14 +27,17 @@ export async function readHalfSpotLedger(sb:any,userId:string) {
     if(!selected.length)return {ok:true as const,ledger:{at:new Date().toISOString(),rows:[],hasMore:false} as HalfSpotLedger};
     const ids=selected.map((p:any)=>p.position_id),accounts=[...new Set(selected.map((p:any)=>p.paper_account_id))];
     if(new Set(ids).size!==ids.length)return denied();
-    const [owned,positions,lots]=await Promise.all([
+    const [owned,positionReads,lots]=await Promise.all([
       sb.from('paper_accounts').select('id,user_id,is_default').eq('user_id',userId).in('id',accounts),
-      sb.from('paper_positions').select('id,user_id,paper_account_id,strategy_id,market,side,leverage::text,status,symbol,quantity::text,open_quantity::text,stop_loss::text,realized_pnl::text')
-        .eq('user_id',userId).in('id',ids),
+      // Each position read names one account; history within that account stays batched.
+      Promise.all(accounts.map(accountId=>sb.from('paper_positions').select('id,user_id,paper_account_id,strategy_id,market,side,leverage::text,status,symbol,quantity::text,open_quantity::text,stop_loss::text,realized_pnl::text')
+        .eq('user_id',userId).eq('paper_account_id',accountId)
+        .in('id',selected.filter((h:any)=>h.paper_account_id===accountId).map((h:any)=>h.position_id)))),
       sb.from('paper_sell_event_lots').select('sell_id,position_id,taken_quantity::text,lot_realized_pnl::text,lot_exit_fee::text,allocated_entry_fee_basis::text,paper_sell_events!inner(user_id,paper_account_id,client_sell_id)')
         .in('position_id',ids).eq('paper_sell_events.user_id',userId).limit(501),
     ]);
-    if([owned,positions,lots].some(r=>r.error||!Array.isArray(r.data))||lots.data.length>500)return denied();
+    if([owned,lots,...positionReads].some(r=>r.error||!Array.isArray(r.data))||lots.data.length>500)return denied();
+    const positions={data:positionReads.flatMap(r=>r.data)};
     const receipts=new Set<string>();
     for(const l of lots.data){const key=l.sell_id+':'+l.position_id;if(receipts.has(key))return denied();receipts.add(key);}
     const rows:HalfSpotLedgerRow[]=selected.map((h:any)=>{

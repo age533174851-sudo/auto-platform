@@ -23,6 +23,7 @@ test('no stored plans is an actual empty result and performs no account creation
 test('plan and receipt reads constrain the authenticated user; numerics are TEXT',async()=>{
  const f=fixture(),r=await f.read();assert.equal(r.ok,true);assert.equal(r.ledger.rows[0].state,'WAIT_FILL');
  for(const c of f.calls)assert.ok(c.filters.some(([k,v])=>k===(c.table==='paper_sell_event_lots'?'paper_sell_events.user_id':'user_id')&&v==='u'));
+ assert.ok(f.calls.find(c=>c.table==='paper_positions').filters.some(([k,v])=>k==='paper_account_id'&&v==='a'),'position queries must name their account before reading its IDs');
  assert.match(f.calls[0].select,/target::text,filled::text/);assert.equal(f.calls[0].limit,51);
 });
 test('actual partial quantities and allocated ledger costs are displayed without calling half complete',async()=>{
