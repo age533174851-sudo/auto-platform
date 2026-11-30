@@ -58,12 +58,16 @@ test('one partial unit never completes a larger half target or authorizes cost B
  assert.equal(ack(clone(next),r).code,'DUPLICATE_REPORT');
 });
 test('cancelled partial half first resizes old-stop protection with exact residual readback',()=>{
- const s=partialCancelled(),m=profit(s,2),d=decide(s,m);
+ const s=partialCancelled(),m=profit(s,2),d=decide(s,m),oldId=s.protectionId;
  assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);
  assert.equal(d.decision.intent.price,s.initialStop);assert.equal(s.partialTaken,false);
  const r=report(d.state);assert.equal(ack(d.state,{...r,protectedQuantity:r.protectedQuantity-1}).code,'PROTECTION_READBACK_REQUIRED');
  const protectedState=ack(d.state,r).state;assert.equal(protectedState.protectedQty,protectedState.sleeve.positions.SYNTHETIC);
- assert.equal(protectedState.protections.length,2);const clean=cleanup(protectedState,m);assert.equal(clean.protections.length,1);
+ assert.equal(protectedState.protections.length,2);
+ const cancel=decide(protectedState,m);assert.equal(cancel.decision.kind,'CANCEL_STOP');
+ assert.equal(cancel.decision.intent.targetProtectionId,oldId);assert.notEqual(oldId,protectedState.protectionId);
+ assert.equal(ack(cancel.state,report(cancel.state,{cancelledOrderId:'foreign:1:MOVE_STOP'})).code,'CANCELLATION_READBACK_REQUIRED');
+ const clean=cleanup(protectedState,m);assert.equal(clean.protections.length,1);
 });
 test('a restart retries only the saved half remainder, then protects actual residual above cost BE',()=>{
  let s=partialCancelled(),m=profit(s,2),target=s.halfTake.target;
@@ -128,4 +132,30 @@ test('the registered research runner executes partial/cancel/retry/BE and closes
  assert.ok(r.decisions.some(d=>d.kind==='HALF_CANCELLED'));assert.ok(r.decisions.some(d=>d.kind==='TAKE_HALF'&&d.halfFilled===d.halfTarget));
  const be=r.decisions.find(d=>d.kind==='MOVE_STOP'&&d.halfTarget&&d.halfFilled===d.halfTarget);assert.equal(be.protectedQty,be.remaining);
  assert.equal(r.state.protections.length,0);assert.equal(r.winLossRatio,null);
+});
+
+test('an exact +1R contact is a candidate, while one tick below it is not a fill',()=>{
+ const s=opened(),a=s.sleeve.avgPrices.SYNTHETIC,target=a+(a-s.initialStop);
+ assert.equal(decide(s,market(1,{price:target,signalValid:false})).decision.kind,'TAKE_HALF');
+ assert.notEqual(decide(s,market(1,{price:target-1e-8,signalValid:false})).decision.kind,'TAKE_HALF');
+ assert.equal(s.halfTake,null);assert.equal(s.partialTaken,false);
+});
+test('the independent preset never adds exposure after its single entry even across fresh observations',()=>{
+ const s=opened();for(let i=1;i<20;i++){
+  const d=decide(s,market(i,{price:101.1}));assert.equal(d.decision.kind,'WAIT');assert.equal(d.state.entries,1);
+ }
+});
+test('full cumulative half in PARTIAL remains pending until a terminal report and credits no extra fee',()=>{
+ let s=decide(opened(),profit(opened())).state;const r=report(s,{status:'PARTIAL'});
+ s=ack(s,r).state;assert.equal(s.partialTaken,true);assert.equal(s.halfTake.filled,s.halfTake.target);
+ assert.equal(decide(s,profit(s,2)).decision.kind,'WAIT');const fees=s.sleeve.fees;
+ s=ack(s,report(s,{status:'CANCELLED',filled:r.filled,averagePrice:null,fee:r.fee})).state;
+ assert.equal(s.sleeve.fees,fees);assert.equal(s.pending,null);assert.equal(decide(s,profit(s,2)).decision.kind,'MOVE_STOP');
+});
+test('backwards half cumulative fill and stale report versions cannot change the confirmed ledger',()=>{
+ const d=decide(opened(),profit(opened())),r=report(d.state,{status:'PARTIAL',filled:2});r.fee=2*r.averagePrice*P.feeRate;
+ const s=ack(d.state,r).state;
+ assert.equal(ack(s,report(s,{expectedVersion:s.version-1})).code,'STALE_REPORT');
+ assert.equal(ack(s,report(s,{filled:1,averagePrice:r.averagePrice,fee:r.fee})).code,'INVALID_REPORT');
+ assert.equal(s.halfTake.filled,2);
 });

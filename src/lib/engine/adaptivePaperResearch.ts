@@ -58,7 +58,8 @@ function runResearch(mode:AdaptiveMode,kind:'TREND_REVERSAL'|'WEAK_BOUNCE',oneR:
       if(!o){record(frame.at,'WAIT',next.decision.reason,0);break;}
       const protecting=o.kind==='MOVE_STOP',cancel=o.kind==='CANCEL_STOP',buy=o.kind==='ENTER'||o.kind==='ADD';
       const price=protecting?o.price:applySlippage(frame.price,buy?'LONG':'SHORT',P.slippagePct);
-      if(oneR&&o.kind==='TAKE_HALF'&&!partialSimulated&&o.quantity>1){
+      if(oneR&&o.kind==='TAKE_HALF'&&!partialSimulated){
+        if(o.quantity<=1)throw Error('SYNTHETIC_PARTIAL_LOT_REQUIRED');
         // Explicit synthetic reports: price contact alone never credits a fill.
         const report={intentId:o.id,at:frame.at,filled:1,averagePrice:price,fee:price*P.feeRate};
         const partial=acknowledgeAdaptivePaper(s,{...report,eventId:`fixture-${++event}`,expectedVersion:s.version,status:'PARTIAL'});
