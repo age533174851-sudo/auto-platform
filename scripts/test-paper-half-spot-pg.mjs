@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {readFileSync,readdirSync,mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {spawn} from 'node:child_process';
+import {spawn,execFileSync} from 'node:child_process';
 import {createServer} from 'node:http';
 import {createHmac} from 'node:crypto';
-import {resolve} from 'node:path';
+import {resolve,dirname,basename,join} from 'node:path';
+import {preparePaperHalfMigration} from './lib/paper-half-policy-replay.mjs';
+import {checksumOf,readMigrationFiles} from './gen-migration-manifest.mjs';
 import {pgTarget,createScratchDb,dropScratchDb,psql,psqlSpawn,restartCommand,restartCluster} from './ten-slot-pg.mjs';
 const root=resolve(import.meta.dirname,'..'),require=createRequire(import.meta.url),ts=require('typescript');
 require.extensions['.ts']=(m,f)=>m._compile(ts.transpileModule(readFileSync(f,'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true},fileName:f}).outputText,f);
@@ -41,14 +43,41 @@ function fixture(){
  const broker=(quantity,price=110)=>({mode:'PAPER',async fill(r){return{mode:'PAPER',requestId:r.requestId,receiptId:'receipt-'+(++serial),quantity:String(quantity??r.quantity),price:String(price),at:new Date().toISOString()};}});
  return{q,db,id,account,scope,at,quote,row,plan,money,call,client,broker,open,cleanup:()=>dropScratchDb(target,db)};
 }
+function replaySql(){
+ const path=migrations.at(-1),execution=preparePaperHalfMigration({name:basename(path),sql:readFileSync(path,'utf8')},dirname(path));
+ try{return readFileSync(execution.path,'utf8');}finally{execution.cleanup();}
+}
 test('migration retry preserves a recorded partial fill, receipt, cash and service-only access',{skip},()=>{const f=fixture();try{
  f.call('FILL',{quantity:1,receipt:'migration-retry'});
  const before={money:f.money(),row:f.row(),plan:f.plan()};
- const sql=readFileSync(migrations.at(-1),'utf8');
+ const sql=replaySql();
  f.q(sql);f.q(sql);
  assert.deepEqual({money:f.money(),row:f.row(),plan:f.plan()},before);
  assert.equal(f.call('FILL',{quantity:1,receipt:'migration-retry'}).code,'REPLAYED');
  assert.deepEqual(f.money(),before.money);
+ // Exercise the actual deployment entry point with synthetic ledger metadata:
+ // all other files are marked applied; this existing policy's file is FAILED.
+ f.q(readFileSync(root+'/supabase/migrations/000_schema_migrations.sql','utf8'));
+ for(const file of readMigrationFiles().filter(x=>/^\d+_/.test(x.name))){
+  const failed=file.name===basename(migrations.at(-1));
+  f.q(`INSERT INTO schema_migrations(filename,checksum,status,verified,applied_by)
+   VALUES(${lit(file.name)},${lit(checksumOf(file.sql))},'${failed?'FAILED':'APPLIED'}',${!failed},'fixture')
+   ON CONFLICT(filename) DO UPDATE SET checksum=EXCLUDED.checksum,status=EXCLUDED.status,verified=EXCLUDED.verified`);
+ }
+ const dir=mkdtempSync(resolve(tmpdir(),'half-migration-runner-')),report=join(dir,'report.json');
+ try{
+  const url=new URL(target.url);url.pathname='/'+f.db;
+  const env={...process.env,SUPABASE_DB_URL:url.toString(),GITHUB_OUTPUT:'',GITHUB_STEP_SUMMARY:'',
+   GITHUB_ACTIONS:'',GITHUB_RUN_ID:'',GITHUB_SHA:'f'.repeat(40),MIGRATION_REPORT_PATH:report,
+   PATH:dirname(process.env.TEN_SLOT_PSQL||'/usr/bin/psql')+':'+process.env.PATH};
+  try{execFileSync(process.execPath,['scripts/apply-migrations.mjs','--apply'],{cwd:root,env,stdio:'pipe'});}
+  catch(error){const failed=JSON.parse(readFileSync(report,'utf8'));assert.fail(JSON.stringify({code:failed.code,failed:failed.failed}));}
+  const result=JSON.parse(readFileSync(report,'utf8'));
+  assert.equal(result.ok,true);assert.equal(result.verified.length,1);assert.equal(result.verified[0].policyReplay,true);
+  assert.equal(f.q(`SELECT status||':'||verified::text||':'||checksum FROM schema_migrations
+   WHERE filename='20261130123620_paper_half_spot_execution.sql'`)[0],'APPLIED:true:a5091b7f962149ca');
+  assert.deepEqual({money:f.money(),row:f.row(),plan:f.plan()},before);
+ }finally{rmSync(dir,{recursive:true,force:true});}
  assert.equal(f.q(`SELECT count(*) FROM pg_policies WHERE schemaname='public'
    AND tablename='paper_half_spot_plans' AND policyname='paper_half_spot_service'
    AND roles=ARRAY['service_role']::name[] AND cmd='ALL' AND permissive='PERMISSIVE'
@@ -70,7 +99,7 @@ for(const [name,definition] of [
    CREATE POLICY paper_half_spot_service ON public.paper_half_spot_plans ${definition}`);
  const before=f.q(`SELECT row_to_json(p) FROM pg_policies p WHERE schemaname='public'
    AND tablename='paper_half_spot_plans' AND policyname='paper_half_spot_service'`);
- assert.throws(()=>f.q(readFileSync(migrations.at(-1),'utf8')),/PAPER_HALF_SPOT_POLICY_MISMATCH/);
+ assert.throws(()=>f.q(replaySql()),/PAPER_HALF_SPOT_POLICY_MISMATCH/);
  assert.deepEqual(f.q(`SELECT row_to_json(p) FROM pg_policies p WHERE schemaname='public'
    AND tablename='paper_half_spot_plans' AND policyname='paper_half_spot_service'`),before);
 }finally{f.cleanup()}});
