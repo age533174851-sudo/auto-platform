@@ -33,7 +33,7 @@ function fixture(options={}){
  const {POST}=load(resolve(root,'src/app/api/paper/automation/route.ts'));
  const defaults=load(resolve(root,'src/lib/engine/paperRunner.ts')).readRunnerConfig(k=>process.env[k]);
  const post=(body={},auth='Bearer valid')=>POST({headers:new Headers(auth?{authorization:auth}:{}),json:async()=>({action:'start',botId:'fixture-bot',symbol:'BTCUSDT',interval:60,...body})});
- return {post,reads,writes,defaults,config:()=>cfg};
+ return {post,reads,writes,defaults,defaultSignal:load(resolve(root,'src/lib/engine/entrySignals.ts')).DEFAULT_ENTRY_SIGNAL,defaultTimeframe:load(resolve(root,'src/lib/risk/bars.ts')).DEFAULT_BAR_INTERVAL,config:()=>cfg};
 }
 test('restarting an existing bot preserves its risk, exits, leverage and independent policy',async()=>{
  const f=fixture();const r=await f.post();assert.equal(r.status,200);assert.deepEqual(f.config(),saved);
@@ -66,7 +66,7 @@ for(const config of [null,false,true,[], 'invalid-config',42])test(`non-object s
 });
 test('a new bot uses canonical defaults and keeps the one-position slot contract',async()=>{
  const f=fixture({missing:true});assert.equal((await f.post()).status,200);
- assert.deepEqual(f.config(),{...f.defaults,maxOpenPositions:1,signal:'trend-follow',timeframe:'1d',leverage:f.defaults.leverage});
+ assert.deepEqual(f.config(),{...f.defaults,maxOpenPositions:1,signal:f.defaultSignal,timeframe:f.defaultTimeframe,leverage:f.defaults.leverage});
 });
 test('stopping requires no config read, so a settings outage cannot prevent Stop',async()=>{
  const f=fixture({throwRead:true});const r=await f.post({action:'stop'});assert.equal(r.status,200);
@@ -84,4 +84,24 @@ test('auth, invalid input and unavailable DB never reach a control write',async(
 });
 test('a failed config save is exposed as failure, not successful start',async()=>{
  const f=fixture({failWrite:true});assert.equal((await f.post()).status,409);assert.deepEqual(f.config(),saved);
+});
+
+test('saved zero TP differs from the deployment default and explicit null risk is never defaulted',async()=>{
+ const f=fixture();assert.notEqual(f.defaults.takeProfitPct,saved.takeProfitPct);
+ assert.notEqual(f.defaults.riskPctPerTrade,saved.riskPctPerTrade);
+ assert.notEqual(f.defaults.stopPct,saved.stopPct);assert.notEqual(f.defaults.maxHoldHours,saved.maxHoldHours);
+ assert.equal((await f.post()).status,200);assert.equal(f.config().takeProfitPct,0);
+});
+test('an existing empty config receives canonical defaults rather than becoming unreadable',async()=>{
+ const f=fixture({config:{}});assert.equal((await f.post()).status,200);
+ assert.deepEqual(f.config(),{...f.defaults,maxOpenPositions:1,signal:f.defaultSignal,timeframe:f.defaultTimeframe,leverage:f.defaults.leverage});
+});
+for(const field of ['riskPctPerTrade','stopPct','maxHoldHours','takeProfitPct'])for(const value of [null,false,'1',-1,NaN,Infinity])
+ test(`${field}=${String(value)} blocks restart without rewriting the stored policy`,async()=>{
+  const original={...saved,[field]:value};const f=fixture({config:original});
+  assert.equal((await f.post()).status,409);assert.equal(f.writes.length,0);assert.deepEqual(f.config(),original);
+  assert.equal((await f.post({action:'stop'})).status,200);assert.deepEqual(f.config(),original);
+ });
+for(const field of ['riskPctPerTrade','stopPct','maxHoldHours'])test(`zero ${field} is rejected; it is not the explicit zero-TP policy`,async()=>{
+ const f=fixture({config:{...saved,[field]:0}});assert.equal((await f.post()).status,409);assert.equal(f.writes.length,0);
 });

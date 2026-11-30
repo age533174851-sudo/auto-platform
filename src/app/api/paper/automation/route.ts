@@ -185,6 +185,16 @@ export async function POST(req: NextRequest) {
       || Array.isArray(prev.data.config))))
       return json({ok:false,error:'control_failed',message:'기존 봇 설정을 확인하지 못해 변경하지 않았습니다'},503);
   }
+  // Preserve a saved risk policy only when its numeric inputs are readable.
+  // Missing keys still use canonical new-bot defaults; explicit null/string/
+  // boolean values are not permission to replace risk with a different preset.
+  for (const field of ['riskPctPerTrade','stopPct','maxHoldHours','takeProfitPct']) {
+    if (!prev.data || !Object.hasOwn(prev.data.config,field)) continue;
+    const value = prev.data.config[field];
+    if (typeof value !== 'number' || !Number.isFinite(value)
+      || (field === 'takeProfitPct' ? value < 0 : value <= 0))
+      return json({ok:false,error:'saved_config_invalid',message:`저장된 ${field} 값을 확인하지 못해 봇을 시작하지 않았습니다`},409);
+  }
   // Only an explicit valid edit repairs an invalid saved field. An omitted
   // field is not permission to silently switch strategy/timeframe/leverage.
   let signal = input.signal;
