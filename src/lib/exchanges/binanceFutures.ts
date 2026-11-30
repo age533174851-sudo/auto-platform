@@ -1441,6 +1441,20 @@ export async function getFuturesPositionMode(
 
 export interface FuturesOrderResult {
   success: boolean; message: string; orderId?: number | string;
+  /**
+   * **Algo Order 경로**(`/fapi/v1/algoOrder`)로 성공했을 때의 식별자. 레거시
+   * `orderId`와는 **다른 namespace**다 — 이 ID로 취소하려면 `DELETE
+   * /fapi/v1/algoOrder`를 써야지 `DELETE /fapi/v1/order`를 쓰면 404로 실패하고
+   * 활성 보호주문이 그대로 남는다.
+   *
+   * 이 칸이 set이면 downstream readback/cancel 경로가 **Algo 전용 경로**를
+   * 골라야 한다. 섞으면 2026-11 저장소에서 반복됐던 "Algo ID를 일반 DELETE로
+   * 보내 취소 성공으로 적음" 사고가 다시 난다. 응답에서 algoId가 오면 이
+   * 칸에만 넣고 `orderId`는 undefined로 둔다 — 두 ID를 한 자리에 넣지 않는다.
+   *
+   * 공식 응답 필드명: `algoId`.
+   */
+  algoId?: number | string;
   symbol?: string; side?: string; qty?: number; price?: number; raw?: any;
   /**
    * **지금 쓰는 일반 주문 경로**(`/fapi/v1/order`)가 그 주문 유형을
@@ -1552,11 +1566,12 @@ export function tpslFailureVerdict(i: {
         if (BLOCKED.test(algo)) {
           return {
             envUnsupported: true,
-            message: `${i.label}을(를) 걸 수 없습니다 — ${env}의 일반 주문 경로(${i.endpoint})도, `
-              + `Algo Order 경로(${i.algoEndpoint ?? '/fapi/v1/algoOrder'})도 둘 다 ${i.type}을(를) `
-              + `받지 않았습니다(-4120). 전량 청산·수량 지정 두 모양을 모두 두 경로에서 시도했습니다. `
+            message: `${i.label}을(를) 걸 수 없습니다 — ${env}의 일반 주문 경로(${i.endpoint})에서 `
+              + `전량 청산·수량 지정 두 모양을 모두 시도했고, Algo Order 경로`
+              + `(${i.algoEndpoint ?? '/fapi/v1/algoOrder'})에서도 첫 모양으로 한 번 더 시도했습니다. `
+              + `세 번 다 ${i.type}을(를) 받지 않았습니다(-4120). `
               + `키·권한·수량 문제는 아닙니다. Binance 2025-12-09 cutover 뒤에도 이 환경이 보호주문을 `
-              + `아예 받지 않거나, 두 경로 모두 같은 조합으로는 안 받는다는 뜻입니다.`,
+              + `아예 받지 않거나, 세 조합 모두로는 안 받는다는 뜻입니다.`,
           };
         }
         return {
@@ -1636,6 +1651,13 @@ export async function placeFuturesTPSL(
      * 원해도 방법이 없었다.
      */
     workingType?: 'MARK_PRICE' | 'CONTRACT_PRICE';
+    /**
+     * 멱등 키. 같은 clientOrderId로 재시도하면 거래소가 이미 들어온 주문을
+     * 중복 생성하지 않는다. 일반 경로로는 `newClientOrderId`, Algo 경로로는
+     * `clientAlgoId` 파라미터로 나간다 (필드명이 다를 뿐 같은 뜻).
+     * 거래소 제약: 최대 36자, `^[\.A-Z\:/a-z0-9_-]{1,36}$`.
+     */
+    clientOrderId?: string;
   },
   testnet = true,
 ): Promise<FuturesOrderResult> {
@@ -1647,6 +1669,7 @@ export async function placeFuturesTPSL(
       symbol: sym, side: opts.side, type: opts.type, stopPrice: opts.stopPrice,
       workingType: opts.workingType || 'MARK_PRICE',
     };
+    if (opts.clientOrderId) params.newClientOrderId = opts.clientOrderId;
     if (shape === 'quantity') {
       const q = opts.quantity ?? opts.fallbackQuantity;
       if (q == null || !Number.isFinite(Number(q)) || Number(q) <= 0) {
@@ -1665,8 +1688,8 @@ export async function placeFuturesTPSL(
    * 거절한 뒤에만 시도한다 — 아직 안 바뀐 환경에서는 일반 경로가 성공할
    * 수 있으므로 **일반 경로부터**다.
    *
-   * 필드명이 다르다: stopPrice→triggerPrice, 응답의 orderId→algoId. algoType은
-   * "CONDITIONAL" 필수.
+   * 필드명이 다르다: stopPrice→triggerPrice, newClientOrderId→clientAlgoId,
+   * 응답의 orderId→algoId. algoType은 "CONDITIONAL" 필수.
    */
   const attemptAlgo = async (shape: 'closePosition' | 'quantity') => {
     const params: Record<string, string | number> = {
@@ -1674,6 +1697,7 @@ export async function placeFuturesTPSL(
       symbol: sym, side: opts.side, type: opts.type, triggerPrice: opts.stopPrice,
       workingType: opts.workingType || 'MARK_PRICE',
     };
+    if (opts.clientOrderId) params.clientAlgoId = opts.clientOrderId;
     if (shape === 'quantity') {
       const q = opts.quantity ?? opts.fallbackQuantity;
       if (q == null || !Number.isFinite(Number(q)) || Number(q) <= 0) {
@@ -1724,12 +1748,24 @@ export async function placeFuturesTPSL(
         if (retriable2) {
           try {
             const d3: any = await attemptAlgo(first);
-            // 응답 필드명이 다르다: algoId가 신규, orderId가 레거시. 둘 다 본다.
-            const id = d3.algoId ?? d3.orderId;
+            // ── namespace를 섞지 않는다 ──
+            //
+            // 응답의 `algoId`는 Algo 전용 식별자다 — `DELETE /fapi/v1/algoOrder`
+            // 로만 취소할 수 있다. 일반 `orderId`와 한 자리에 넣으면 downstream
+            // readback/cancel이 일반 경로로 보내서 404로 실패하고 활성 보호주문이
+            // 그대로 남는다 (2026-11 저장소에서 반복된 사고의 패턴).
+            //
+            // 그래서 `algoId`는 전용 칸에 넣고 `orderId`는 그대로 비워 둔다.
+            // 아주 드물게 응답에 `orderId`가 섞여 오면(향후 거래소가 둘 다 주면)
+            // 그것만 orderId에 반영한다.
+            const algoId = d3.algoId;
+            const regularId = d3.orderId;
             return {
               success: true,
               message: `${label} 설정 (Algo 엔드포인트)`,
-              orderId: id, symbol: d3.symbol, raw: d3,
+              algoId: algoId,
+              orderId: regularId,
+              symbol: d3.symbol, raw: d3,
             };
           } catch (e3: any) {
             // Algo도 거절 → 환경 전체가 보호주문을 안 받는다 (혹은 그 조합을 안 받음)

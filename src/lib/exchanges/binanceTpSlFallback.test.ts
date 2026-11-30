@@ -250,7 +250,80 @@ export function runBinanceTpSlFallbackTests() {
     eq(algos.length, 1, `Algo 경로가 한 번 나가야 한다: ${algos.length}`);
     eq(r.success, true, `Algo가 받았는데 실패로 적었다: ${r.message}`);
     assert(/Algo 엔드포인트/.test(r.message), `Algo 경로를 썼다는 사실이 메시지에 없다: ${r.message}`);
-    // orderId 필드에 algoId가 와야 한다 (응답 필드명이 다른 자리)
-    eq(r.orderId, 99, `algoId를 orderId로 안 읽었다: ${r.orderId}`);
+    // ── namespace를 섞지 않는다 (사용자 지적 #884 리뷰) ──
+    //
+    // algoId는 전용 칸(`algoId`)에, 일반 `orderId`는 그대로 비워 둔다.
+    // 섞으면 downstream cancel이 일반 경로로 가서 활성 보호주문을 못 지운다.
+    eq(r.algoId, 99, `algoId를 전용 칸에 안 넣었다: algoId=${r.algoId}`);
+    eq(r.orderId, undefined, `algoId를 orderId에 섞어 넣었다: orderId=${r.orderId}`);
+  });
+
+  // ★★ 사용자 리뷰 #884: namespace 분리가 중요한 이유
+  //
+  // Algo 응답에 `algoId`가 오고 레거시 `orderId`도 함께 오면(향후 거래소가
+  // 둘 다 주는 응답 모양을 쓸 경우) 섞지 않는다 — 각자의 칸으로 보낸다.
+  netTest('★★ Algo 응답에 algoId·orderId가 둘 다 있으면 각자의 칸으로 보낸다', async () => {
+    const algoWithBoth = (url: string) => {
+      if (!url.includes(DEMO)) return null;
+      if (url.includes('/fapi/v1/time')) return { body: { serverTime: Date.now() } };
+      if (url.includes('/fapi/v1/algoOrder')) {
+        return { body: { algoId: 77, orderId: 88, clientAlgoId: 'z',
+          algoType: 'CONDITIONAL', orderType: 'STOP_MARKET',
+          symbol: 'BTCUSDT', algoStatus: 'NEW' } };
+      }
+      if (url.includes('/fapi/v1/order')) return { status: 400, body: { code: -4120, msg: M4120 } };
+      return { body: {} };
+    };
+    let r: any = null;
+    await withFetch(algoWithBoth, async () => {
+      r = await placeFuturesTPSL('k', 's', {
+        symbol: 'BTCUSDT', side: 'SELL', stopPrice: 100, type: 'STOP_MARKET',
+        fallbackQuantity: 0.5,
+      }, true);
+    });
+    eq(r.success, true);
+    eq(r.algoId, 77);
+    eq(r.orderId, 88);
+  });
+
+  // ★★ 사용자 리뷰 #884: clientOrderId를 멱등 키로 두 경로에 맞는 이름으로 보낸다
+  netTest('★★ clientOrderId → 일반은 newClientOrderId, Algo는 clientAlgoId (같은 값, 다른 이름)', async () => {
+    let regularBody: string | null = null;
+    let algoBody: string | null = null;
+    const captured = (url: string, init?: any) => {
+      if (!url.includes(DEMO)) return null;
+      if (url.includes('/fapi/v1/time')) return { body: { serverTime: Date.now() } };
+      // init이 없는 스텁이면 바디를 못 캡처하지만, 요청 URL이 전부 query이므로
+      // URL 자체에서 파라미터를 꺼낸다 (fapiSigned가 GET-style query로 서명).
+      if (url.includes('/fapi/v1/algoOrder')) {
+        algoBody = url;
+        return { body: { algoId: 42, algoStatus: 'NEW', symbol: 'BTCUSDT' } };
+      }
+      if (url.includes('/fapi/v1/order')) {
+        regularBody = url;
+        return { status: 400, body: { code: -4120, msg: M4120 } };
+      }
+      return { body: {} };
+    };
+    let r: any = null;
+    await withFetch(captured, async () => {
+      r = await placeFuturesTPSL('k', 's', {
+        symbol: 'BTCUSDT', side: 'SELL', stopPrice: 100, type: 'STOP_MARKET',
+        fallbackQuantity: 0.5,
+        clientOrderId: 'my-tpsl-42',
+      }, true);
+    });
+    eq(r.success, true);
+    // 일반 경로: newClientOrderId=my-tpsl-42
+    assert(regularBody != null && String(regularBody).includes('newClientOrderId=my-tpsl-42'),
+      `일반 경로 요청에 newClientOrderId가 없다: ${regularBody}`);
+    // Algo 경로: clientAlgoId=my-tpsl-42
+    assert(algoBody != null && String(algoBody).includes('clientAlgoId=my-tpsl-42'),
+      `Algo 경로 요청에 clientAlgoId가 없다: ${algoBody}`);
+    // 역으로, Algo 쪽에는 newClientOrderId가 없어야 하고, 일반 쪽에는 clientAlgoId가 없어야 한다
+    assert(!String(algoBody).includes('newClientOrderId='),
+      `Algo 경로에 newClientOrderId가 섞여 나갔다: ${algoBody}`);
+    assert(!String(regularBody).includes('clientAlgoId='),
+      `일반 경로에 clientAlgoId가 섞여 나갔다: ${regularBody}`);
   });
 }
