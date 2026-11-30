@@ -246,4 +246,87 @@ export function runWedomScaleInTests() {
     assert(!label.includes('분할'), `라벨이 분할을 약속한다: ${label}`);
     assert(label.includes('눌림'), label);
   });
+
+  // ── 검수(7266054598)가 낸 반례 둘 — 실측으로 재현하고 막았다 ──
+  //
+  // 둘 다 **fail-open** 이었다: 깨진 입력이 거부되지 않고 **행동**이 됐다.
+
+  test('★ 음수 거래량은 "안 거래됨"이 아니라 못 읽은 것이다', () => {
+    // 실측(고침 전): 하락 8봉 거래량 100 · 반등 4봉 거래량 -10 이면
+    // volumeRatio 0.84 → 0.12 로 떨어지고 exit:false → **exit:true** 가 됐다.
+    // 깨진 데이터가 "약한 반등"이라는 청산 신호가 되는 자리다.
+    const bars = (bounceVol: number): Bar[] => {
+      const out: Bar[] = [];
+      for (let i = 0; i < 8; i++) {
+        const c = 110 - (60 * i) / 7;
+        out.push({ openTime: i * 60000, open: c, high: c + 1, low: c - 1, close: c, volume: 100 });
+      }
+      for (let i = 8; i < 12; i++) {
+        const c = 50 + (15 * (i - 7)) / 4;
+        out.push({ openTime: i * 60000, open: c, high: c + 1, low: c - 1, close: c, volume: bounceVol });
+      }
+      return out;
+    };
+    const neg = wedomWeakBounce({ bars: bars(-10), atr: 10, side: 'LONG' });
+    eq(neg.exit, false, '음수 거래량으로 청산 신호를 냈다');
+    eq(neg.volumeRatio, null, '음수를 섞어 비율을 만들었다');
+    // 못 읽은 것(null)과 같은 결론이어야 한다
+    const nul = wedomWeakBounce({ bars: bars(null as any), atr: 10, side: 'LONG' });
+    eq(nul.exit, false);
+    eq(nul.volumeRatio, null);
+    // 멀쩡한 값은 그대로 읽는다 — 과하게 막지 않는다
+    const ok = wedomWeakBounce({ bars: bars(80), atr: 10, side: 'LONG' });
+    assert(ok.volumeRatio != null && ok.volumeRatio > 0.8, String(ok.volumeRatio));
+  });
+
+  test('거래량 0은 여전히 읽는다 — 0은 "안 거래됨"이다', () => {
+    const bars: Bar[] = Array.from({ length: 12 }, (_, i) => {
+      const c = i < 8 ? 110 - (60 * i) / 7 : 50 + (15 * (i - 7)) / 4;
+      return { openTime: i * 60000, open: c, high: c + 1, low: c - 1, close: c, volume: 0 };
+    });
+    const r = wedomWeakBounce({ bars, atr: 10, side: 'LONG' });
+    // 하락 평균이 0이면 비율을 만들 수 없다 — 그래도 **거부가 아니라 미산출**이고
+    // 결론은 '정리하지 않음'이다. 음수처럼 데이터가 깨진 것은 아니다.
+    eq(r.exit, false);
+  });
+
+  test('★ 유한하지 않은 설정은 한계를 지우지 못한다', () => {
+    // 실측(고침 전): `invalidateAtr: NaN` 이면 `pullbackAtr > NaN` 이 false 가
+    // 되어 "과도한 눌림에서 추가 진입 금지"가 **조용히 사라졌다** —
+    // 5 ATR 되돌림에서 side:LONG · step:1 이 나왔다.
+    const bars: Bar[] = Array.from({ length: 20 }, (_, i) => {
+      const c = i === 10 ? 1000 : (i < 10 ? 900 + i * 10 : 950);
+      return { openTime: i * 86400000, open: c, high: c, low: c, close: c, volume: 100 };
+    });
+    const base = { bars, atr: 10, trendUp: true, filledSteps: 0 };
+    // 기본 설정: 5 ATR 되돌림은 한계(3.5)를 넘어 막힌다
+    eq(wedomScaleIn(base).side, null);
+    // 깨진 설정으로 그 한계를 우회할 수 없다
+    for (const bad of [NaN, Infinity, -Infinity, undefined, null, '3.5']) {
+      const d = wedomScaleIn({ ...base, cfg: { ...WEDOM_SCALE_IN_DEFAULTS, invalidateAtr: bad as any } });
+      eq(d.side, null, `invalidateAtr=${String(bad)} 로 한계를 지나갔다`);
+      eq(d.step, null);
+    }
+    // `invalidateAtr <= 0` 에 대한 별도 관문은 **두지 않는다.** 변이로 돌려
+    // 보니 빼도 결과가 바뀌지 않았다 — `pullbackAtr` 은 항상 0 이상이므로
+    // (`close <= high <= swingHigh`) 한계가 0이든 음수든 비교가 먼저 걸려
+    // 막힌다. 통과하는 단정을 남기면 아무것도 막지 않는 검사가 된다.
+    // lookback 이 깨져도 봉 개수 검사를 건너뛰지 않는다
+    eq(wedomScaleIn({ ...base, cfg: { ...WEDOM_SCALE_IN_DEFAULTS, lookback: NaN } }).side, null);
+  });
+
+  test('★ 약반등도 깨진 설정으로 돌지 않는다', () => {
+    const bars: Bar[] = Array.from({ length: 12 }, (_, i) => {
+      const c = i < 8 ? 110 - (60 * i) / 7 : 50 + (15 * (i - 7)) / 4;
+      return { openTime: i * 60000, open: c, high: c + 1, low: c - 1, close: c, volume: i < 8 ? 100 : 20 };
+    });
+    // 멀쩡한 설정이면 약반등으로 잡힌다 (대조군)
+    eq(wedomWeakBounce({ bars, atr: 10, side: 'LONG' }).exit, true);
+    for (const k of ['window', 'minRecoverPct', 'minVolumeRatio', 'minDropAtr']) {
+      const r = wedomWeakBounce({ bars, atr: 10, side: 'LONG',
+        cfg: { ...WEDOM_WEAK_BOUNCE_DEFAULTS, [k]: NaN } as any });
+      eq(r.exit, false, `${k}=NaN 으로 청산 신호를 냈다`);
+      assert(r.reason.includes('설정값'), r.reason);
+    }
+  });
 }

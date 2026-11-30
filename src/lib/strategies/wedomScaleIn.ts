@@ -97,6 +97,40 @@ export interface ScaleInDecision {
 const fin = (v: unknown): number | null =>
   typeof v === 'number' && Number.isFinite(v) ? v : null;
 
+/**
+ * 거래량 칸. **음수는 0과 다르다.**
+ *
+ * 0은 "그 봉에 거래가 없었다"는 사실이고, 음수는 **데이터가 깨진 것**이다.
+ * 그런데 `fin()`은 유한하기만 하면 받으므로 음수가 평균에 섞여 들어가
+ * 반등 거래량을 끌어내린다 — 실측: 반등 네 봉의 거래량만 -10으로 바꾸면
+ * 같은 함수가 비율 0.84 → 0.12, `exit:false` → **`exit:true`** 로 뒤집힌다.
+ * 깨진 데이터가 "약한 반등"이라는 **청산 신호**가 되는 자리다.
+ *
+ * 그래서 음수는 `null`(못 읽음)로 접는다. 아래 비율 계산이 못 읽은 칸이
+ * 하나라도 있으면 비율을 만들지 않으므로, 결과는 **정리하지 않음**이다.
+ */
+const vol = (v: unknown): number | null => {
+  const n = fin(v);
+  return n != null && n >= 0 ? n : null;
+};
+
+/**
+ * 설정값이 전부 유한한가. **하나라도 아니면 돌지 않는다.**
+ *
+ * `NaN`은 비교를 전부 `false`로 만든다. 실측: `invalidateAtr: NaN`이면
+ * `pullbackAtr > cfg.invalidateAtr`가 false가 되어 **"과도한 눌림에서
+ * 추가 진입 금지"라는 한계가 조용히 사라진다** — 5 ATR 되돌림에서
+ * `side: LONG`이 나온다. 같은 이유로 `lookback`·`window`가 `NaN`이면
+ * 봉 개수 검사도 건너뛴다.
+ *
+ * 지금 등록된 래퍼는 기본 설정만 쓰지만, 버전별 프리셋이나 저장된 상태를
+ * 붙이는 순간 이 입력이 들어온다. **관문은 그 전에 있어야 한다.**
+ */
+const finiteCfg = (cfg: Record<string, unknown>, keys: readonly string[]): string | null => {
+  const bad = keys.filter((k) => fin(cfg?.[k]) == null);
+  return bad.length ? `설정값을 읽지 못했습니다: ${bad.join(', ')}` : null;
+};
+
 const no = (reason: string, pullbackAtr: number | null = null): ScaleInDecision =>
   ({ step: null, side: null, reason, pullbackAtr });
 
@@ -120,6 +154,8 @@ export function wedomScaleIn(i: {
   cfg?: ScaleInConfig;
 }): ScaleInDecision {
   const cfg = i.cfg ?? WEDOM_SCALE_IN_DEFAULTS;
+  const cfgBad = finiteCfg(cfg as unknown as Record<string, unknown>, ['lookback', 'invalidateAtr']);
+  if (cfgBad) return no(cfgBad);
   const steps = Array.isArray(cfg.stepsAtr) ? cfg.stepsAtr.filter((s) => fin(s) != null && s > 0) : [];
   if (steps.length === 0) return no('눌림 구간이 설정돼 있지 않습니다');
 
@@ -251,6 +287,9 @@ export function wedomWeakBounce(i: {
   cfg?: WeakBounceConfig;
 }): WeakBounceVerdict {
   const cfg = i.cfg ?? WEDOM_WEAK_BOUNCE_DEFAULTS;
+  const cfgBad = finiteCfg(cfg as unknown as Record<string, unknown>,
+    ['window', 'minRecoverPct', 'minVolumeRatio', 'minDropAtr']);
+  if (cfgBad) return keep(cfgBad);
 
   // 지금은 LONG만 본다. SHORT의 "약반등"은 거울이 아니라 다른 규칙이고,
   // 검증하지 않은 것을 돌리지 않는다.
@@ -268,7 +307,8 @@ export function wedomWeakBounce(i: {
   const highs = w.map((b) => fin(b?.high));
   const lows = w.map((b) => fin(b?.low));
   const closes = w.map((b) => fin(b?.close));
-  const vols = w.map((b) => fin(b?.volume));
+  // **음수 거래량은 못 읽은 것으로 접는다** — 위 `vol()` 머리말의 실측.
+  const vols = w.map((b) => vol(b?.volume));
   if (highs.some((v) => v == null) || lows.some((v) => v == null) || closes.some((v) => v == null)) {
     return keep('구간에 못 읽은 봉이 있습니다 — 정리하지 않습니다');
   }
