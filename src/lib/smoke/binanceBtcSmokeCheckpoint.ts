@@ -1,0 +1,105 @@
+// Local #914 candidate: read-only interrupted-attempt reconciliation.
+// A stale lease permits inspection, never another entry/close or a PASS write.
+import { btcSmokeReceiptIdOf, isBtcSmokeReceiptScope, type BtcReceiptScope } from './binanceBtcSmokeReceipt';
+import { protectiveClientOrderId } from '../engine/orderOwnership';
+import type { BtcSmokeReadTarget } from '../exchanges/binanceBtcSmokeReadback';
+
+type Row = Record<string, unknown>;
+const object = (v: unknown): Row | null => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Row : null;
+const timestamp = (v: unknown): number => typeof v === 'string' && v.trim() ? Date.parse(v) : NaN;
+const CLAIM_TTL_MS = 120_000;
+// Preserve the entire steps snapshot: an in-flight protection/close intent
+// changing during a venue read invalidates the result just like a new claim.
+function canonical(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonical);
+  const r = object(v);
+  return r ? Object.fromEntries(Object.keys(r).sort().map(k => [k, canonical(r[k])])) : v;
+}
+export function btcSmokeCheckpointVersion(row: Row): string | null {
+  try {
+    return JSON.stringify(canonical([row.id, row.user_id, row.connection_id, row.mode, row.symbol, row.side,
+      row.state, row.client_order_id, row.entry_order_id ?? null, timestamp(row.created_at), timestamp(row.updated_at),
+      row.settle_claimed_at == null ? null : timestamp(row.settle_claimed_at), row.closed_at ?? null,
+      row.entry_qty ?? null, row.entry_avg_price ?? null, row.margin_usd ?? null, row.leverage ?? null,
+      row.sl_order_id ?? null, row.tp_order_id ?? null, row.sl_trigger ?? null, row.tp_trigger ?? null,
+      row.verdict ?? null, row.reason ?? null,
+      row.hold_min ?? null, row.hold_until == null ? null : timestamp(row.hold_until), row.steps]));
+  } catch { return null; }
+}
+export type BtcSmokeCheckpointPlan =
+  | { code: 'CHECKPOINT_UNCONFIRMED' | 'LEASE_ACTIVE' | 'EXIT_INTENT_UNCONFIRMED' }
+  | { code: 'INSPECT_ONLY'; state: 'ENTERING' | 'CLOSING'; version: string;
+      entry: Extract<BtcSmokeReadTarget, { kind: 'ENTRY' }>;
+      exit: Exclude<BtcSmokeReadTarget, { kind: 'ENTRY' }> | null };
+
+/** Resolve only a persisted exact owned close/protection intent. No I/O. */
+export function btcSmokeSavedExitTarget(scope: BtcReceiptScope, savedSteps: unknown, exit: BtcSmokeReadTarget): Exclude<BtcSmokeReadTarget, { kind: 'ENTRY' }> | null {
+  const steps = object(savedSteps);
+  if (!isBtcSmokeReceiptScope(scope) || !steps || !exit) return null;
+  let exitTarget: Exclude<BtcSmokeReadTarget, { kind: 'ENTRY' }> | null = null;
+  if (exit.kind === 'EXIT') {
+    // The current close wrapper has no durable close client intent. Until
+    // one is actually persisted, do not invent one from a naming convention.
+    const intent = object(steps._btcSmokeCloseIntent);
+    const orderId = exit.orderId == null ? null : btcSmokeReceiptIdOf(exit.orderId);
+    if (!intent || intent.clientOrderId !== protectiveClientOrderId(scope.entryClientOrderId, 'EXIT')
+      || exit.clientOrderId !== intent.clientOrderId || (exit.orderId != null && !orderId)
+      || (intent.orderId != null && (!btcSmokeReceiptIdOf(intent.orderId) || btcSmokeReceiptIdOf(intent.orderId) !== orderId))) {
+      return null;
+    }
+    exitTarget = { kind: 'EXIT', clientOrderId: exit.clientOrderId, ...(orderId ? { orderId } : {}) };
+  } else if (exit.kind === 'ALGO_EXIT' && ['STOP_LOSS', 'TAKE_PROFIT'].includes(exit.purpose)) {
+    const saved = object(steps._binanceBtcAlgo);
+    if (!saved) return null;
+    const stop = exit.purpose === 'STOP_LOSS';
+    const spec = object(saved[stop ? 'stopSpec' : 'takeProfitSpec']);
+    const ref = saved[stop ? 'stop' : 'takeProfit'];
+    const id = exit.algoId == null ? null : btcSmokeReceiptIdOf(exit.algoId);
+    if (!spec || spec.clientAlgoId !== protectiveClientOrderId(scope.entryClientOrderId, exit.purpose)
+      || spec.kind !== (stop ? 'STOP_MARKET' : 'TAKE_PROFIT_MARKET')
+      || spec.closeSide !== (scope.entrySide === 'BUY' ? 'SELL' : 'BUY')
+      || typeof spec.trigger !== 'number' || !Number.isFinite(spec.trigger) || spec.trigger <= 0
+      || (exit.algoId != null && !id)
+      || (ref != null && (!object(ref) || btcSmokeReceiptIdOf(object(ref)!.algoId) !== id
+        || object(ref)!.clientAlgoId !== spec.clientAlgoId || object(ref)!.kind !== spec.kind
+        || object(ref)!.closeSide !== spec.closeSide || object(ref)!.trigger !== spec.trigger))) {
+      return null;
+    }
+    exitTarget = { kind: 'ALGO_EXIT', purpose: exit.purpose, ...(id ? { algoId: id } : {}) };
+  } else return null;
+  return exitTarget;
+}
+
+/** Use the persisted smoke_tests row, not a reconstructed success/flat flag. */
+export function btcSmokeCheckpointPlan(scope: BtcReceiptScope, checkpoint: unknown, exit?: BtcSmokeReadTarget): BtcSmokeCheckpointPlan {
+  const row = object(checkpoint), steps = row && object(row.steps);
+  if (!isBtcSmokeReceiptScope(scope) || !row || !steps || !object(steps._binanceBtcAlgo)
+    || row.id !== scope.runId || row.user_id !== scope.userId || row.connection_id !== scope.connectionId
+    || row.mode !== 'TESTNET' || row.symbol !== 'BTCUSDT'
+    || row.side !== (scope.entrySide === 'BUY' ? 'LONG' : 'SHORT')
+    || row.client_order_id !== scope.entryClientOrderId || row.closed_at != null
+    || (row.state !== 'ENTERING' && row.state !== 'CLOSING')) return { code: 'CHECKPOINT_UNCONFIRMED' };
+  const created = timestamp(row.created_at), updated = timestamp(row.updated_at);
+  const claim = row.settle_claimed_at != null || row.state === 'CLOSING'
+    ? timestamp(row.settle_claimed_at) : updated;
+  if (!Number.isFinite(created) || created < scope.startedAtMs || !Number.isFinite(updated)
+    || updated < created || updated > scope.observedAtMs || !Number.isFinite(claim)
+    || claim < created || claim > scope.observedAtMs) return { code: 'CHECKPOINT_UNCONFIRMED' };
+  // A new update can mean the process is still recording protection facts even
+  // when its original close claim is old. Do not inspect it as abandoned.
+  if (scope.observedAtMs - Math.max(claim, updated) <= CLAIM_TTL_MS) return { code: 'LEASE_ACTIVE' };
+  const entryId = row.entry_order_id == null ? null : btcSmokeReceiptIdOf(row.entry_order_id);
+  const savedVersion = btcSmokeCheckpointVersion(row);
+  if (!savedVersion || (row.entry_order_id != null && !entryId)) return { code: 'CHECKPOINT_UNCONFIRMED' };
+  if (exit != null && row.state !== 'CLOSING') return { code: 'EXIT_INTENT_UNCONFIRMED' };
+  const exitTarget = exit == null ? null : btcSmokeSavedExitTarget(scope, steps, exit);
+  if (exit != null && !exitTarget) return { code: 'EXIT_INTENT_UNCONFIRMED' };
+  return { code: 'INSPECT_ONLY', state: row.state as 'ENTERING' | 'CLOSING', version: savedVersion,
+    entry: { kind: 'ENTRY', ...(entryId ? { orderId: entryId } : {}) }, exit: exitTarget };
+}
+
+/** Re-read the owned row after awaiting venue reads; stale results cannot drive CAS. */
+export function btcSmokeCheckpointStillCurrent(plan: BtcSmokeCheckpointPlan, latest: unknown): boolean {
+  const row = object(latest);
+  return plan.code === 'INSPECT_ONLY' && row !== null && btcSmokeCheckpointVersion(row) === plan.version;
+}

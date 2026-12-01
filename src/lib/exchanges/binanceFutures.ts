@@ -5,6 +5,7 @@
 // ⚠️ 출금 권한 없는 키만. 서버에서만 호출. 프론트 노출 금지.
 // ─────────────────────────────────────────────────────────────
 import { createHmac, createHash } from 'crypto';
+import type { BtcReceiptScope } from '../smoke/binanceBtcSmokeReceipt';
 import {
   readPositionRiskWithProvenance,
   type PositionRiskProvenance, type SymbolPositionRisk,
@@ -2260,4 +2261,15 @@ export async function createBinanceBtcSmokeAlgo(
     list: () => getFuturesOpenAlgoOrders(key, secret, true, 'BTCUSDT'),
     cancel: algoId => fapiSigned('DELETE', '/fapi/v1/algoOrder', key, secret, true, { algoId }),
   });
+}
+
+/** Read-only BTC smoke evidence candidate; no route enables this factory yet. */
+export async function createBinanceBtcSmokeReadback(
+  key: string, secret: string, scope: BtcReceiptScope,
+) {
+  if (scope?.mode !== 'TESTNET' || scope?.isTestnetRaw !== true || scope?.symbol !== 'BTCUSDT'
+      || typeof key !== 'string' || !key.trim() || typeof secret !== 'string' || !secret.trim()) return null;
+  const { binanceBtcSmokeReadback } = await import('./binanceBtcSmokeReadback');
+  return binanceBtcSmokeReadback(scope, (path, params) =>
+    fapiSigned('GET', path, key, secret, true, params));
 }
