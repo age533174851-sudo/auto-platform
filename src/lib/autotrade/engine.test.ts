@@ -107,18 +107,28 @@ export function runAutotradeEngineTests() {
       const r = evaluateCondition(cond({ indicator: ind as any, ...pick[ind] }), snap);
       if (r.verdict === 'UNSUPPORTED') dead.push(ind);
     }
-    // 펀딩비는 선물 시세가, 일목구름은 계산이 아직 없다. **지어내지 않는다.**
-    eq(dead.sort().join(','), 'FundingRate,Ichimoku');
+    // 펀딩비만 남는다 — 봉에 없는 값이라 이 평가기가 받을 수 없다.
+    // **일목구름은 이 목록에서 빠졌다**: 계산은 `market/index.ts` 에
+    // 있었고 읽는 분기만 없었다(배선 누락). 지표를 지어낸 것이 아니다.
+    eq(dead.sort().join(','), 'FundingRate');
   });
 
-  test('★ 아직 못 하는 둘은 "곧 지원"이라고 적지 않는다', () => {
+  test('★ 봉에 없는 값(펀딩비)은 "곧 지원"이라고 적지 않는다', () => {
     const snap = buildSnapshot(rising(), vols());
-    for (const ind of ['FundingRate', 'Ichimoku'] as const) {
-      const r = evaluateCondition(cond({ indicator: ind }), snap);
-      eq(r.verdict, 'UNSUPPORTED');
-      assert(!!r.note && r.note.length > 10, `왜 안 되는지 안 적었다: ${ind}`);
-      assert(!(r.expected || '').includes('곧'), `"곧 지원"으로 적어 기다리게 만든다: ${ind}`);
-    }
+    const r = evaluateCondition(cond({ indicator: 'FundingRate' }), snap);
+    eq(r.verdict, 'UNSUPPORTED');
+    assert(!!r.note && r.note.length > 10, '왜 안 되는지 안 적었다: FundingRate');
+    assert(!(r.expected || '').includes('곧'), '"곧 지원"으로 적어 기다리게 만든다');
+  });
+
+  test('★ 고가·저가 없는 시세 경로의 일목은 UNSUPPORTED 가 아니라 DATA_MISSING 이다', () => {
+    // 영원히 안 걸리는 것(UNSUPPORTED)과 봉·고저가 오면 걸리는 것
+    // (DATA_MISSING)은 사용자가 할 일이 다르다. 뭉개지 않는다.
+    const snap = buildSnapshot(rising(), vols());   // highs·lows 를 안 넘긴다
+    const r = evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'golden_cross' }), snap);
+    eq(r.verdict, 'DATA_MISSING');
+    eq(r.pass, false);
+    assert(!!r.note && r.note.includes('고가'), `무엇이 없는지 안 적었다: ${r.note}`);
   });
 
   // ══ ③ 새로 생긴 지표가 실제로 맞는 값을 낸다 ══
@@ -279,11 +289,14 @@ export function runAutotradeEngineTests() {
     const snap = buildSnapshot(rising(), vols());
     const r = evaluateAll([
       cond({ indicator: 'RSI', operator: '>=', value: 1 }),     // 참
-      cond({ indicator: 'Ichimoku' }),                           // 미지원
+      // 미지원 자리를 **일목에서 펀딩비로 바꿨다.** 일목은 분기가
+      // 생겼으므로 더 이상 "영원히 안 걸리는" 예가 아니다. 판정 자체는
+      // 그대로 — 미지원이 하나라도 섞이면 allPass 가 아니다.
+      cond({ indicator: 'FundingRate' }),                        // 미지원
     ], snap);
     eq(r.allPass, false);
     eq(r.passCount, 1);
-    eq(r.unsupported.join(','), 'Ichimoku');
+    eq(r.unsupported.join(','), 'FundingRate');
     eq(r.neverPasses, true);
   });
 
@@ -358,5 +371,105 @@ export function runAutotradeEngineTests() {
     const r = evaluateCondition(cond({ indicator: 'DOGE_MAGIC' as any }), buildSnapshot(rising(), vols()));
     eq(r.verdict, 'UNSUPPORTED');
     eq(r.pass, false);
+  });
+
+  // ══ ④ 일목균형표 — 계산은 있었고 읽는 분기만 없었다 ══
+  //
+  // 전략 빌더는 '일목구름'을 고르게 해 준다(`INDICATOR_LABEL`). 그런데
+  // 평가기가 UNSUPPORTED 를 돌려줘서, 일목으로 만든 전략은 조건이 맞아도
+  // **영원히 진입하지 않았다.** 아래 시험들이 그 자리를 잠근다.
+
+  const ichSnap = (closes: number[]) =>
+    buildSnapshot(closes, vols(closes.length), hiOf(closes), loOf(closes));
+
+  test('★ 일목 전환선·기준선이 손계산과 같다', () => {
+    const closes = rising();
+    const snap = ichSnap(closes);
+    const his = hiOf(closes), los = loOf(closes);
+    const mid = (p: number) =>
+      (Math.max(...his.slice(-p)) + Math.min(...los.slice(-p))) / 2;
+    assert(snap.ichTenkan != null && snap.ichKijun != null, '전환·기준선이 스냅샷에 없다');
+    assert(Math.abs(snap.ichTenkan! - mid(9)) < 1e-9, `전환선 ${snap.ichTenkan} != ${mid(9)}`);
+    assert(Math.abs(snap.ichKijun! - mid(26)) < 1e-9, `기준선 ${snap.ichKijun} != ${mid(26)}`);
+  });
+
+  test('★ 상승에서 골든크로스는 통과, 데드크로스는 불충족', () => {
+    const snap = ichSnap(rising());
+    const g = evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'golden_cross' }), snap);
+    const d = evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'dead_cross' }), snap);
+    eq(g.verdict, 'PASS');
+    eq(d.verdict, 'FAIL');     // 안 맞은 것이다 — 모르는 것이 아니다
+  });
+
+  test('★ 하락에서는 반대로 데드크로스가 통과한다', () => {
+    const snap = ichSnap(falling());
+    eq(evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'dead_cross' }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'golden_cross' }), snap).verdict, 'FAIL');
+  });
+
+  test('★ signal 칸에 적어도 연산자 칸과 같게 읽는다', () => {
+    // 화면은 교차를 연산자 칸에도, signal 칸에도 넣을 수 있다.
+    const snap = ichSnap(rising());
+    const viaSignal = evaluateCondition(cond({ indicator: 'Ichimoku', signal: 'golden_cross' }), snap);
+    eq(viaSignal.verdict, 'PASS');
+  });
+
+  test('★ 구름 위/아래는 가격과 구름을 비교한다', () => {
+    const up = ichSnap(rising());
+    eq(evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'breakout_above' }), up).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'break_below' }), up).verdict, 'FAIL');
+    const down = ichSnap(falling());
+    eq(evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'break_below' }), down).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'Ichimoku', operator: '>' }), down).verdict, 'FAIL');
+  });
+
+  test('★ 구름 판정에 78봉이 없으면 밀지 않은 스팬으로 대신하지 않는다', () => {
+    // 52~77봉 — 선은 만들 수 있지만 **지금 봉 자리의 구름**은 아직 없다.
+    const snap = ichSnap(rising(60));
+    eq(evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'golden_cross' }), snap).verdict, 'PASS');
+    const cloud = evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'breakout_above' }), snap);
+    eq(cloud.verdict, 'DATA_MISSING');
+    eq(cloud.pass, false);
+    assert(!!cloud.note && cloud.note.includes('78'), `몇 봉이 필요한지 안 적었다: ${cloud.note}`);
+  });
+
+  test('★ 52봉 미만은 교차도 판정하지 않는다', () => {
+    const snap = ichSnap(rising(51));
+    const r = evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'golden_cross' }), snap);
+    eq(r.verdict, 'DATA_MISSING');
+    eq(r.pass, false);
+  });
+
+  test('★ 못 읽은 고가 한 개를 "구름 아래"로 적지 않는다', () => {
+    const closes = rising();
+    const his = hiOf(closes);
+    his[his.length - 1] = Number.NaN;            // 마지막 봉의 고가를 못 읽었다
+    const snap = buildSnapshot(closes, vols(), his, loOf(closes));
+    for (const op of ['golden_cross', 'break_below', 'breakout_above'] as const) {
+      const r = evaluateCondition(cond({ indicator: 'Ichimoku', operator: op }), snap);
+      eq(r.verdict, 'DATA_MISSING');
+      eq(r.pass, false);
+    }
+  });
+
+  test('★ 교차인지 구름인지 안 골랐으면 짐작해 통과시키지 않는다', () => {
+    const snap = ichSnap(rising());
+    const none = evaluateCondition(cond({ indicator: 'Ichimoku' }), snap);
+    eq(none.verdict, 'UNSUPPORTED');
+    eq(none.pass, false);
+    const weird = evaluateCondition(cond({ indicator: 'Ichimoku', operator: 'volume_surge' }), snap);
+    eq(weird.verdict, 'UNSUPPORTED');
+    assert(!!weird.note && weird.note.includes('golden_cross'),
+      `쓸 수 있는 것을 안 알려 준다: ${weird.note}`);
+  });
+
+  test('★ 일목 조건만으로 만든 전략이 neverPasses 가 아니다', () => {
+    // 이것이 이 묶음의 핵심이다 — `userStrategySignal` 은 `neverPasses` 면
+    // 진입을 거부한다. 예전에는 일목 조건 하나로 그 상태가 됐다.
+    const snap = ichSnap(rising());
+    const r = evaluateAll([cond({ indicator: 'Ichimoku', operator: 'golden_cross' })], snap);
+    eq(r.neverPasses, false);
+    eq(r.unsupported.length, 0);
+    eq(r.allPass, true);
   });
 }

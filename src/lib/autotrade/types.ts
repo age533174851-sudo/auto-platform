@@ -27,6 +27,17 @@ export interface IndicatorSnapshot {
   bbLower?:     number;
   stochK?:      number;
   stochD?:      number;
+  /** 일목 전환선(9봉 중간값). 고가·저가가 없거나 52봉 미만이면 없다 */
+  ichTenkan?:   number;
+  /** 일목 기준선(26봉 중간값) */
+  ichKijun?:    number;
+  /**
+   * **지금 봉 자리의 구름** 상·하단. 선행스팬을 26봉 앞으로 민 값이라
+   * 78봉(52+26) 이상 있어야 생긴다 — 밀지 않은 스팬으로 대신하지
+   * 않는다. 차트에 그려진 구름과 다른 것을 보고 판정하지 않기 위해서다.
+   */
+  ichCloudTop?:    number;
+  ichCloudBottom?: number;
 }
 
 /**

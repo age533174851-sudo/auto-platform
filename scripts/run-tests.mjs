@@ -308,6 +308,7 @@ import { runRunnerStaleConnectionTests } from './src/test/integration/runnerStal
 import { runSchedulePollTests } from './src/lib/autotrade/schedulePoll.test';
 import { runRunOutcomeTests } from './src/lib/autotrade/runOutcome.test';
 import { runAutotradeEngineTests } from './src/lib/autotrade/engine.test';
+import { runMarketIchimokuTests } from './src/lib/market/index.test';
 import { runStrategyFactoryTests } from './src/lib/autotrade/strategyFactory.test';
 import { runFirstEvalRaceTests } from './src/lib/autotrade/firstEvalRace.test';
 import { runScheduleToggleTests } from './src/lib/autotrade/scheduleToggle.test';
@@ -517,7 +518,7 @@ runContractSpecTests(); runQuantizeTests(); runDisplayScaleTests(); runStatusRep
 runWorkerCoverageTests(); runPositionParseTests(); runTraderScoreTests(); runConsensusSignalTests(); runWedomDisciplineTests(); runNineKstMonitorPolicyTests(); runYoutubeLiveTests(); runCreatorEdgeTests(); runClockAnchorTests();
 runCreatorLedgerTests();
 runCreatorIntakeTests();
-runSignalPathTests(); runVenueBarsTests(); runLoginDiagnosticTests(); runPairTests(); runVolatilityBaselineTests(); runRiskVetoTests(); runAutotradeEngineTests(); runLadderSizingTests(); runUserStrategySignalTests();
+runSignalPathTests(); runVenueBarsTests(); runLoginDiagnosticTests(); runPairTests(); runVolatilityBaselineTests(); runRiskVetoTests(); runAutotradeEngineTests(); runMarketIchimokuTests(); runLadderSizingTests(); runUserStrategySignalTests();
 runPaperSymbolsTests(); runTpslPlanTests(); runPreferencesTests(); runPanelPrefsTests(); runGlobalStopTests(); runNewsFeedTests(); runRichTextTests(); runTokensTests(); runTradingLayoutTests(); runAutoCockpitTests(); runExecutionProfileTests(); runDedicated100xTests(); runScalpSignalTests(); runRiskContextTests(); runConnectionTests(); runScalpRunTests(); runScheduleExitTests(); runOAuthProvidersTests(); runSignupOutcomeTests(); runProfileSimTests();
 runMonteCarloTests(); runRoundLedgerTests(); runIdempotencyTests(); runPendingReconcileTests(); runAutotradeTimingTests(); runEvaluationLoopTests(); runSchedulePollTests(); runScheduleToggleTests();
 runPickConnectionTests(); runOrderCycleTests(); runLeverageSyncTests(); runMismatchRecoveryTests(); runTabGroupsTests(); runOrderSizingTests(); runOwnerBootstrapTests(); runConvictionTests();
