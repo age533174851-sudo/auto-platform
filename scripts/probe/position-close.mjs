@@ -21,7 +21,8 @@
 // 사용법:
 //   PROBE_ENV로 빌드한 서버에
 //   node scripts/probe/position-close.mjs <port> [out]
-import { chromium } from 'playwright';
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(import.meta.url)('playwright');
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { seedAuthScript, blockAuthHost, assertProbeSignedIn } from './lib/auth.mjs';
 
@@ -47,7 +48,8 @@ const POSITIONS = [
 const TARGET = POSITIONS[1];   // 두 번째를 닫는다
 
 const browser = await chromium.launch({
-  executablePath: '/opt/pw-browsers/chromium-1194/chrome-linux/chrome',
+  executablePath: process.env.CHROMIUM_PATH || '/opt/pw-browsers/chromium-1194/chrome-linux/chrome',
+  args: ['--no-sandbox'],
 });
 const all = {};
 let fails = 0, unknowns = 0;
@@ -76,7 +78,7 @@ for (const [name, w, h] of VIEWPORTS) {
       status: closeOk ? 200 : 409, contentType: 'application/json',
       body: JSON.stringify(closeOk
         ? { ok: true, message: '포지션을 청산했습니다' }
-        : { ok: false, error: 'already_closed', message: '이미 청산된 포지션입니다' }),
+        : { ok: false, error: 'close_failed', message: '잔여 수량 또는 원가가 바뀌어 청산을 보류했습니다. 포지션을 다시 확인한 뒤 재평가해야 합니다.' }),
     });
   });
 
@@ -95,9 +97,10 @@ for (const [name, w, h] of VIEWPORTS) {
   }));
 
   // 하단 내비의 **포지션** 탭. 내부 id는 `trading`이다 (`page.tsx`).
-  await page.goto(`${B}/?tab=trading`, { waitUntil: 'networkidle' });
+  await page.goto(`${B}/?tab=trading`, { waitUntil: 'domcontentloaded', timeout: 120000 });
   await page.waitForTimeout(1600);
   await assertProbeSignedIn(page);
+  await page.getByTestId('position-item').first().waitFor({ timeout: 60000 });
 
   // ── 덮개를 걷는다 ──
   //
@@ -303,6 +306,22 @@ for (const [name, w, h] of VIEWPORTS) {
   if (!failed.sheet) bad(`${name}: ★ 실패했는데 창이 닫혀 사유가 사라졌습니다`);
   else if (!failed.message) bad(`${name}: 실패 사유가 화면에 없습니다`);
   else ok(`${name}: 실패 — 창 유지 + 사유 표시 (${failed.message.slice(0, 20)}…)`);
+  const errorVisibility = await page.evaluate(() => {
+    const message = document.querySelector('[data-testid="close-review-message"]');
+    if (!message) return { visible: false, reason: 'missing' };
+    const rect = message.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    return {
+      visible: rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight
+        && !!hit && (hit === message || message.contains(hit)),
+      top: rect.top, bottom: rect.bottom, viewportHeight: innerHeight,
+      hitTestid: hit?.closest('[data-testid]')?.getAttribute('data-testid') ?? null,
+    };
+  });
+  r.errorVisibility = errorVisibility;
+  if (!errorVisibility.visible) bad(`${name}: 청산 실패 사유가 첫 화면에서 가려졌습니다`);
+  else ok(`${name}: 긴 실패 사유가 스크롤 없이 실제로 보입니다`);
+
 
   try {
     const body = JSON.parse(closes[0] || '{}');
@@ -338,7 +357,10 @@ await browser.close();
 writeFileSync(`${OUT}/position-close.json`, JSON.stringify(all, null, 2));
 console.log(`\n스크린샷·측정값: ${OUT}`);
 if (fails) { console.error(`\n실패 ${fails}건`); process.exit(1); }
-if (unknowns) console.log(`\n확인 못 한 항목 ${unknowns}건 (위 · 표시 — 통과가 아닙니다)`);
+if (unknowns) {
+  console.log(`\n확인 못 한 항목 ${unknowns}건 (위 · 표시 — 통과가 아닙니다)`);
+  if (process.env.CI) process.exit(1);
+}
 console.log('\n✅ 전량청산 — 포지션 전부 표시 · 첫 클릭 요청 0건 · 정체성 일치 ·'
   + ' 취소 0건 · 확인 1건(연타 포함) · 본문 positionId만 · 실패 유지 · 성공 닫힘+재조회 ·'
   + ' 키보드 탈출 0 · 포커스 복원');

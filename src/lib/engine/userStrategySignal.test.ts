@@ -1,0 +1,250 @@
+// src/lib/engine/userStrategySignal.test.ts
+//
+// **전략 빌더로 만든 전략이 서버에서 실제로 도는가.**
+//
+// 기준 SHA `308365d3` 에서 전수 추적한 결과: `user_strategies` 를 읽는
+// 코드는 4군데이고 전부 동기화·집계였다. 주문을 만드는 코드는 없었다.
+// 조건 평가기(`/api/autotrade/tick`)는 "평가만" 한다고 스스로 적어 뒀고,
+// 브라우저(`AutoTradeEngine.tsx`)는 모의 체결조차 하지 않는다.
+//
+// 이 시험이 지키는 것
+// ───────────────────
+//  · 조건이 맞으면 **사용자가 적은 손절·익절 그대로** 방향이 나온다
+//  · 엔진이 모르는 조건은 "안 맞았다"가 아니라 **"영원히 안 걸린다"**
+//  · 봉·시세·손절이 없으면 **지어내지 않고 쉰다**
+//  · 다른 아홉 신호는 이 데이터를 **보지 않는다** (성적표 비교 가능성)
+import { test, eq, assert } from '../../test/harness';
+import {
+  userStrategySignal, USER_STRATEGY_MIN_BARS, type UserStrategySignalSpec,
+} from './userStrategySignal';
+import { entrySignal, ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL } from './entrySignals';
+import { planEntry, DEFAULT_RUNNER } from './paperRunner';
+import { readBotUserStrategy, parsePaperAutomationControl } from './paperAutomation';
+import type { Bar } from '../risk/bars';
+
+// ── 고정구 ───────────────────────────────────────────────────
+// 난수를 안 쓴다. 돌 때마다 다른 수가 나오면 빨간 줄을 재현할 수 없다.
+function risingBars(n = 60): Bar[] {
+  const out: Bar[] = [];
+  for (let i = 0; i < n; i++) {
+    const close = 100 + i * 0.4 + Math.sin(i / 3) * 1.2;
+    out.push({
+      openTime: 1_700_000_000_000 + i * 60_000,
+      open: close - 0.1, high: close * 1.01, low: close * 0.99, close, volume: 1000 + (i % 7) * 50,
+    });
+  }
+  return out;
+}
+const BARS = risingBars();
+const PRICE = BARS[BARS.length - 1].close;
+
+const buyRsi = (over: UserStrategySignalSpec = {}): UserStrategySignalSpec => ({
+  id: 'u1', name: '내 RSI 전략', action: 'buy',
+  conditions: [{ indicator: 'RSI', operator: '>=', value: 50 }],
+  stopLossPct: 2, takeProfitPct: 5, ...over,
+});
+
+export function runUserStrategySignalTests() {
+  console.log('[사용자 전략 — 서버 모의 봇이 실제로 돌리는가]');
+
+  test('★ 조건이 맞으면 방향이 나오고, 손절·익절은 사용자가 적은 그대로다', () => {
+    const v = userStrategySignal({ spec: buyRsi(), bars: BARS, markPrice: PRICE });
+    eq(v.side, 'LONG');
+    // 손절 2% → 가격 × 0.98. **깎지 않는다.**
+    assert(Math.abs(v.stopPrice! - PRICE * 0.98) < 1e-6, `손절 ${v.stopPrice} vs ${PRICE * 0.98}`);
+    assert(Math.abs(v.takeProfit! - PRICE * 1.05) < 1e-6, `익절 ${v.takeProfit}`);
+    assert(v.reason.includes('내 RSI 전략'), v.reason);
+  });
+
+  test('sell 은 SHORT 이고 손절·익절 방향이 뒤집힌다', () => {
+    const v = userStrategySignal({ spec: buyRsi({ action: 'sell' }), bars: BARS, markPrice: PRICE });
+    eq(v.side, 'SHORT');
+    assert(v.stopPrice! > PRICE, `숏 손절이 기준가 아래다: ${v.stopPrice}`);
+    assert(v.takeProfit! < PRICE, `숏 익절이 기준가 위다: ${v.takeProfit}`);
+  });
+
+  test('★ 엔진이 모르는 조건은 "영원히 안 걸린다"로 적는다', () => {
+    const v = userStrategySignal({
+      spec: buyRsi({ conditions: [{ indicator: 'Ichimoku' }] }), bars: BARS, markPrice: PRICE });
+    eq(v.side, null);
+    assert(v.reason.includes('걸리지 않습니다'), v.reason);
+    assert(v.reason.includes('Ichimoku'), v.reason);
+  });
+
+  test('조건이 안 맞으면 몇 개 통과했는지 적는다', () => {
+    const v = userStrategySignal({
+      spec: buyRsi({ conditions: [{ indicator: 'RSI', operator: '<=', value: 1 }] }),
+      bars: BARS, markPrice: PRICE });
+    eq(v.side, null);
+    assert(v.reason.includes('0/1'), v.reason);
+    assert(!v.reason.includes('걸리지 않습니다'), `기다리면 될 것을 안 된다고 적었다: ${v.reason}`);
+  });
+
+  test('★ 봉이 모자라면 종가로 지어내지 않고 쉰다', () => {
+    const few = BARS.slice(0, USER_STRATEGY_MIN_BARS - 1);
+    const v = userStrategySignal({ spec: buyRsi(), bars: few, markPrice: PRICE });
+    eq(v.side, null);
+    assert(v.reason.includes('봉이 모자랍니다'), v.reason);
+    eq(userStrategySignal({ spec: buyRsi(), bars: null, markPrice: PRICE }).side, null);
+    eq(userStrategySignal({ spec: buyRsi(), bars: undefined, markPrice: PRICE }).side, null);
+  });
+
+  test('값이 깨진 봉은 세지 않는다', () => {
+    const broken = BARS.map(b => ({ ...b, high: NaN }));
+    const v = userStrategySignal({ spec: buyRsi(), bars: broken, markPrice: PRICE });
+    eq(v.side, null);
+    assert(v.reason.includes('0/'), v.reason);   // 쓸 수 있는 봉이 0개
+  });
+
+  test('★ 손절이 없으면 대신 정해 주지 않는다', () => {
+    for (const bad of [undefined, null, 0, -1, 'abc', NaN]) {
+      const v = userStrategySignal({
+        spec: buyRsi({ stopLossPct: bad as any }), bars: BARS, markPrice: PRICE });
+      eq(v.side, null);
+      assert(v.reason.includes('손절'), v.reason);
+    }
+  });
+
+  test('익절은 선택이다 — 없으면 익절 없이 들어간다', () => {
+    const v = userStrategySignal({
+      spec: buyRsi({ takeProfitPct: undefined }), bars: BARS, markPrice: PRICE });
+    eq(v.side, 'LONG');
+    eq(v.takeProfit, undefined);
+  });
+
+  test('시세를 모르면 들어가지 않는다', () => {
+    for (const p of [null, undefined, 0, -1, NaN]) {
+      eq(userStrategySignal({ spec: buyRsi(), bars: BARS, markPrice: p as any }).side, null);
+    }
+  });
+
+  test('방향을 모르면 들어가지 않는다', () => {
+    for (const a of ['', 'long', 'BUY ', undefined, null, 1]) {
+      const v = userStrategySignal({ spec: buyRsi({ action: a as any }), bars: BARS, markPrice: PRICE });
+      eq(v.side, null);
+      assert(v.reason.includes('방향'), v.reason);
+    }
+  });
+
+  test('조건이 하나도 없으면 통과가 아니다', () => {
+    for (const c of [[], null, undefined, 'x']) {
+      const v = userStrategySignal({ spec: buyRsi({ conditions: c as any }), bars: BARS, markPrice: PRICE });
+      eq(v.side, null);
+      assert(v.reason.includes('조건이 하나도 없습니다'), v.reason);
+    }
+    eq(userStrategySignal({ spec: null, bars: BARS, markPrice: PRICE }).side, null);
+  });
+
+  // ══ 배선 — 만들어 놓고 안 쓰는 것을 막는다 ══
+
+  test('★ entrySignal 이 user-strategy 를 이 함수로 보낸다', () => {
+    const v = entrySignal('user-strategy', {
+      trend: null, view: null, markPrice: PRICE, bars: BARS, userStrategy: buyRsi() });
+    eq(v.side, 'LONG');
+    // 같은 입력을 직접 부른 것과 같아야 한다 — 두 길이 갈라지면 안 된다.
+    const direct = userStrategySignal({ spec: buyRsi(), bars: BARS, markPrice: PRICE });
+    eq(v.reason, direct.reason);
+    eq(v.stopPrice, direct.stopPrice);
+  });
+
+  test('★ 다른 신호는 사용자 전략 데이터를 보지 않는다', () => {
+    // 보면 저장소가 적어 둔 전략의 판정이 사용자 데이터에 따라 달라지고,
+    // 그러면 전략들의 성적표를 비교할 수 없다.
+    for (const id of ENTRY_SIGNAL_IDS) {
+      if (id === 'user-strategy') continue;
+      const withSpec = entrySignal(id, {
+        trend: 'uptrend', view: null, markPrice: PRICE, bars: BARS, nowMs: 1_700_003_600_000,
+        userStrategy: buyRsi() });
+      const without = entrySignal(id, {
+        trend: 'uptrend', view: null, markPrice: PRICE, bars: BARS, nowMs: 1_700_003_600_000 });
+      eq(withSpec.side, without.side);
+      eq(withSpec.reason, without.reason);
+    }
+  });
+
+  test('★ 목록·라벨·라우팅 표가 빠짐없이 채워져 있다', () => {
+    assert((ENTRY_SIGNAL_IDS as readonly string[]).includes('user-strategy'),
+      '목록에 없으면 화면이 고를 수 없다');
+    for (const id of ENTRY_SIGNAL_IDS) {
+      assert(!!ENTRY_SIGNAL_LABEL[id], `${id} 에 라벨이 없다`);
+      const v = entrySignal(id, { trend: null, view: null, markPrice: null, bars: null });
+      assert(!v.reason.includes('알 수 없는 진입 전략'), `${id} 가 라우팅 표에 없다`);
+    }
+  });
+
+  test('★ planEntry 가 사용자 전략으로 실제 주문 계획을 만든다 (끝까지)', () => {
+    const r: any = planEntry({
+      symbol: 'BTCUSDT', regimeStatus: 'ok', trend: 'uptrend', view: null,
+      bars: BARS, markPrice: PRICE, availableUsd: 10_000, openCount: 0,
+      signal: 'user-strategy', userStrategy: buyRsi(), nowMs: 1_700_003_600_000,
+      cfg: { ...DEFAULT_RUNNER, maxOpenPositions: 1 },
+    } as any);
+    eq(r.kind, 'OPEN');
+    eq(r.side, 'LONG');
+    assert(r.quantity > 0, `수량이 0이다: ${r.quantity}`);
+    // **사용자가 적은 손절 2% 가 그대로 쓰인다** — 공용 기본값으로 덮이지 않는다.
+    assert(Math.abs(r.stopPrice - PRICE * 0.98) < 1e-4, `손절이 바뀌었다: ${r.stopPrice}`);
+    assert(Math.abs(r.takeProfit - PRICE * 1.05) < 1e-4, `익절이 바뀌었다: ${r.takeProfit}`);
+  });
+
+  test('planEntry 는 전략이 쉬면 들어가지 않는다', () => {
+    const r: any = planEntry({
+      symbol: 'BTCUSDT', regimeStatus: 'ok', trend: 'uptrend', view: null,
+      bars: BARS, markPrice: PRICE, availableUsd: 10_000, openCount: 0,
+      signal: 'user-strategy', userStrategy: buyRsi({ conditions: [{ indicator: 'Ichimoku' }] }),
+      nowMs: 1_700_003_600_000, cfg: { ...DEFAULT_RUNNER, maxOpenPositions: 1 },
+    } as any);
+    eq(r.kind, 'NONE');
+    assert(r.reason.includes('Ichimoku'), r.reason);
+  });
+
+  // ══ 설정 검증 — 모양이 틀리면 조용히 다른 전략으로 돌지 않는다 ══
+
+  test('★ 설정에서 읽을 때 모양이 틀리면 사유를 적고 거부한다', () => {
+    const cases: Array<[any, string]> = [
+      [{ userStrategy: 'nope' }, '모양'],
+      [{ userStrategy: { conditions: [] } }, '조건'],
+      [{ userStrategy: { conditions: [{}], action: 'buy', stopLossPct: 2 } }, '지표'],
+      [{ userStrategy: { conditions: [{ indicator: 'RSI' }], action: 'hold', stopLossPct: 2 } }, '방향'],
+      [{ userStrategy: { conditions: [{ indicator: 'RSI' }], action: 'buy' } }, '손절'],
+      [{ userStrategy: { conditions: [{ indicator: 'RSI' }], action: 'buy', stopLossPct: 0 } }, '손절'],
+      [{ userStrategy: { conditions: [{ indicator: 'RSI' }], action: 'buy', stopLossPct: 2, takeProfitPct: 'x' } }, '익절'],
+    ];
+    for (const [cfg, word] of cases) {
+      const r = readBotUserStrategy(cfg);
+      eq(r.spec, null);
+      assert(!!r.bad && r.bad.includes(word), `'${word}' 사유가 없다: ${r.bad}`);
+    }
+  });
+
+  test('안 적은 것과 틀린 것을 구분한다', () => {
+    // 안 적었으면 저장된 것을 지켜야 하므로 사유가 없어야 한다.
+    eq(readBotUserStrategy({}).bad, null);
+    eq(readBotUserStrategy({}).spec, null);
+    eq(readBotUserStrategy(null).bad, null);
+  });
+
+  test('올바른 전략은 그대로 읽힌다', () => {
+    const r = readBotUserStrategy({ userStrategy: buyRsi() });
+    eq(r.bad, null);
+    assert(r.spec != null, '읽히지 않았다');
+    eq(String(r.spec!.name), '내 RSI 전략');
+  });
+
+  test('★ 봇 켜기 요청이 모양 틀린 전략을 400으로 거절한다', () => {
+    const base = { action: 'start', botId: 'btcusdt-user-strategy', symbol: 'BTCUSDT', interval: 60 };
+    eq(parsePaperAutomationControl({ ...base, userStrategy: { conditions: [] } } as any), null);
+    eq(parsePaperAutomationControl({ ...base, userStrategy: 'nope' } as any), null);
+    const ok = parsePaperAutomationControl({ ...base, signal: 'user-strategy', userStrategy: buyRsi() } as any);
+    assert(ok != null, '올바른 요청이 거절됐다');
+    eq(ok!.signal, 'user-strategy');
+    assert(ok!.userStrategy != null, '전략이 안 실렸다');
+  });
+
+  test('전략을 안 보낸 요청은 그대로 통과한다 (저장된 것을 지킨다)', () => {
+    const r = parsePaperAutomationControl({
+      action: 'start', botId: 'btcusdt-trend-follow', symbol: 'BTCUSDT', interval: 60 } as any);
+    assert(r != null, '거절됐다');
+    eq(r!.userStrategy, null);   // null = "안 적었다"
+  });
+}

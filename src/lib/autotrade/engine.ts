@@ -1,5 +1,31 @@
 // src/lib/autotrade/engine.ts
 // 시그널 평가 엔진 — 가격 시계열에서 지표 계산 + 조건 매칭
+//
+// ★ 고친 고장 두 가지 — 둘 다 "사용자가 만든 전략이 안 돈다"로 보였다
+// ═════════════════════════════════════════════════════════════════
+//
+// ① 화면이 고르게 해 주는 지표 12개 중 6개가 평가 분기가 없었다.
+//
+//    기준 SHA 308365d3 에서 직접 재서:
+//      죽은 지표 6개: MACD, BB, FundingRate, Ichimoku, Stochastic, ATR
+//
+//    ATR 은 특히 — `buildSnapshot` 이 계산해서 스냅샷에 **넣어 놓고**
+//    읽는 분기가 없어 버리고 있었다.
+//
+// ② `checkComparison` 이 모르는 연산자를 **조용히 `<=` 로** 처리했다.
+//
+//    화면은 연산자 15개를 전부 고르게 한다(StrategyBuilderPage 926행).
+//    `checkComparison` 이 아는 것은 5개(`<=` `<` `>=` `>` `==`)다.
+//    나머지 10개는 `default:` 로 떨어져 `<=` 가 됐다. 측정값:
+//
+//      RSI = 100.0 일 때  "RSI 70 상향 돌파"  ->  pass=false
+//
+//    100 은 70 위다. 사용자가 고른 뜻으로는 **참**인데 거짓이 나왔다.
+//    `100 <= 70` 을 계산했기 때문이다. 조용히 **정반대**로 돈 것이다.
+//
+//    `CLAUDE.md`: "사용자가 만든 전략의 진입조건을 자동으로 낮추지 않는다."
+//    모르는 연산자를 아는 연산자로 바꿔 치는 것은 조건을 바꾸는 것이다.
+//    이제 **모르면 모른다고 한다**(`UNSUPPORTED`).
 
 import type { StrategyCondition } from '@/lib/strategies/types';
 import type { IndicatorSnapshot, ConditionEvalResult } from './types';
@@ -48,20 +74,163 @@ export function calcVolumeAvg(volumes: number[], period = 20): number | null {
 }
 
 // ─── 스냅샷 생성 ──────────────────────────────────────────────
-// ATR 근사 (고저 없이 종가 변동폭 기반, 14기간)
-function calcATR(closes: number[], period = 14): number | null {
+
+/**
+ * EMA **수열**. MACD 는 마지막 값 하나로 만들 수 없다 — 시그널선이
+ * "MACD 선의 EMA" 라서 MACD 선의 과거값이 필요하다.
+ *
+ * `calcEMA` 와 같은 식으로 시작한다(첫 값은 SMA). 두 곳이 다른 식을 쓰면
+ * 같은 봉에서 다른 EMA 가 나온다.
+ */
+export function emaSeries(values: number[], period: number): number[] | null {
+  if (!Number.isFinite(period) || period < 1) return null;
+  if (values.length < period) return null;
+  const k = 2 / (period + 1);
+  let ema = values.slice(0, period).reduce((s, v) => s + v, 0) / period;
+  const out: number[] = [ema];
+  for (let i = period; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+    out.push(ema);
+  }
+  return out;
+}
+
+/** MACD — 빠른 EMA − 느린 EMA, 시그널선은 그 EMA, 히스토그램은 둘의 차 */
+export function calcMACD(
+  closes: number[], fast = 12, slow = 26, signalPeriod = 9,
+): { macd: number; signal: number; hist: number } | null {
+  const fastSeries = emaSeries(closes, fast);
+  const slowSeries = emaSeries(closes, slow);
+  if (!fastSeries || !slowSeries) return null;
+  // 두 수열의 시작 봉이 다르다. 짧은 쪽(느린 EMA)에 맞춰 꼬리를 자른다.
+  const n = Math.min(fastSeries.length, slowSeries.length);
+  if (n < 1) return null;
+  const macdLine: number[] = [];
+  for (let i = 0; i < n; i++) {
+    macdLine.push(fastSeries[fastSeries.length - n + i] - slowSeries[slowSeries.length - n + i]);
+  }
+  const sigSeries = emaSeries(macdLine, signalPeriod);
+  if (!sigSeries) return null;   // 시그널선을 만들 만큼 길지 않다
+  const macd = macdLine[macdLine.length - 1];
+  const signal = sigSeries[sigSeries.length - 1];
+  if (!Number.isFinite(macd) || !Number.isFinite(signal)) return null;
+  return { macd, signal, hist: macd - signal };
+}
+
+/** 볼린저밴드 — SMA ± (표준편차 × 배수) */
+export function calcBollinger(
+  closes: number[], period = 20, mult = 2,
+): { upper: number; mid: number; lower: number } | null {
+  if (closes.length < period || period < 2) return null;
+  const slice = closes.slice(-period);
+  const mid = slice.reduce((s, v) => s + v, 0) / period;
+  const variance = slice.reduce((s, v) => s + (v - mid) ** 2, 0) / period;
+  const sd = Math.sqrt(variance);
+  if (!Number.isFinite(mid) || !Number.isFinite(sd)) return null;
+  return { upper: mid + sd * mult, mid, lower: mid - sd * mult };
+}
+
+/**
+ * 스토캐스틱 %K·%D.
+ *
+ * **고가·저가가 없으면 돌려주지 않는다.** 종가로 고·저를 대신하면
+ * 숫자는 나오지만 그것은 스토캐스틱이 아니다. 없는 값을 지어내는 것보다
+ * "못 쟀다"가 낫다 — 지어낸 값으로는 왜 틀렸는지도 알 수 없다.
+ */
+export function calcStochastic(
+  highs: number[] | undefined, lows: number[] | undefined, closes: number[],
+  period = 14, smooth = 3,
+): { k: number; d: number } | null {
+  if (!Array.isArray(highs) || !Array.isArray(lows)) return null;
+  const n = Math.min(highs.length, lows.length, closes.length);
+  if (n < period + smooth - 1) return null;
+  const kSeries: number[] = [];
+  for (let end = n - (smooth - 1); end <= n; end++) {
+    const hi = Math.max(...highs.slice(end - period, end));
+    const lo = Math.min(...lows.slice(end - period, end));
+    const c = closes[end - 1];
+    if (!Number.isFinite(hi) || !Number.isFinite(lo) || !Number.isFinite(c)) return null;
+    const range = hi - lo;
+    // 봉 전체가 한 값이면 %K 는 정의되지 않는다. 50 으로 적지 않는다.
+    if (!(range > 0)) return null;
+    kSeries.push(((c - lo) / range) * 100);
+  }
+  const k = kSeries[kSeries.length - 1];
+  const d = kSeries.reduce((s, v) => s + v, 0) / kSeries.length;
+  if (!Number.isFinite(k) || !Number.isFinite(d)) return null;
+  return { k, d };
+}
+
+/**
+ * ATR. 고가·저가가 있으면 **진짜 True Range**, 없으면 종가 변동폭 근사.
+ *
+ * 어느 쪽으로 쟀는지 `basis` 로 같이 돌려준다. 근사는 갭을 못 보므로
+ * 변동성을 **낮게** 센다 — 그걸 모르고 손절 폭을 잡으면 좁게 잡힌다.
+ *
+ * ★ 왜 `export` 가 아닌가 — 저장소에 ATR 이 이미 둘 더 있다
+ * ──────────────────────────────────────────────────────────
+ * 처음에 이것을 export 했더니 `check-wiring` 이 막았다. 옳은 지적이다:
+ *
+ *   src/lib/autobot/index.ts  calcATR({highs,lows,closes,period=20})  모자라면 **0**
+ *   src/lib/market/index.ts   calcATR(OHLCV[], period=14)             모자라면 **0**
+ *   여기                      closes + 선택 고저, period=14            모자라면 **null**
+ *
+ * 셋은 입력도 기본 주기도 다르고, 무엇보다 **모르는 상황의 답이 다르다.**
+ * 앞의 둘은 `0` 을 돌려주는데 그건 "변동성 없음"으로 읽힌다 —
+ * `CLAUDE.md` 의 "UNKNOWN 을 0 으로 적지 않는다" 에 걸리는 자리다.
+ * 고치려면 그 둘을 쓰는 곳의 동작이 바뀌므로 이 변경에 섞지 않았다.
+ *
+ * 그래서 넷째 **공용** 판정을 만들지 않고 이 파일 안에만 둔다. 시험은
+ * 실제로 쓰이는 길(`buildSnapshot` 의 `atr`·`atrBasis`)로 확인한다.
+ */
+function calcATR(
+  closes: number[], highs?: number[], lows?: number[], period = 14,
+): { value: number; basis: 'true_range' | 'close_only' } | null {
+  const hasHL = Array.isArray(highs) && Array.isArray(lows)
+    && highs.length >= period + 1 && lows.length >= period + 1;
+  if (hasHL) {
+    const n = Math.min(highs!.length, lows!.length, closes.length);
+    if (n < period + 1) return null;
+    let sum = 0;
+    for (let i = n - period; i < n; i++) {
+      const prevClose = closes[i - 1];
+      const tr = Math.max(
+        highs![i] - lows![i],
+        Math.abs(highs![i] - prevClose),
+        Math.abs(lows![i] - prevClose),
+      );
+      if (!Number.isFinite(tr)) return null;
+      sum += tr;
+    }
+    return { value: sum / period, basis: 'true_range' };
+  }
   if (closes.length < period + 1) return null;
   let sum = 0;
   const start = closes.length - period;
   for (let i = start; i < closes.length; i++) {
-    sum += Math.abs(closes[i] - closes[i - 1]);
+    const d = Math.abs(closes[i] - closes[i - 1]);
+    if (!Number.isFinite(d)) return null;
+    sum += d;
   }
-  return sum / period;
+  return { value: sum / period, basis: 'close_only' };
 }
 
-export function buildSnapshot(closes: number[], volumes: number[]): IndicatorSnapshot {
+/**
+ * 스냅샷.
+ *
+ * `highs`·`lows` 는 **선택**이다 — 안 넘기던 예전 호출이 그대로 돌아야
+ * 한다. 넘기면 ATR 이 진짜 True Range 가 되고 스토캐스틱이 생긴다.
+ * `fetchCandles` 는 이미 둘을 돌려주는데 여기서 버리고 있었다.
+ */
+export function buildSnapshot(
+  closes: number[], volumes: number[], highs?: number[], lows?: number[],
+): IndicatorSnapshot {
   const current = closes[closes.length - 1];
   const prev    = closes[closes.length - 2];
+  const atr   = calcATR(closes, highs, lows, 14);
+  const macd  = calcMACD(closes);
+  const bb    = calcBollinger(closes);
+  const stoch = calcStochastic(highs, lows, closes);
   return {
     rsi:          calcRSI(closes, 14) ?? undefined,
     ema20:        calcEMA(closes, 20) ?? undefined,
@@ -71,8 +240,103 @@ export function buildSnapshot(closes: number[], volumes: number[]): IndicatorSna
     volumeAvg:    calcVolumeAvg(volumes, 20) ?? undefined,
     priceChange:  prev > 0 ? ((current - prev) / prev) * 100 : 0,
     currentPrice: current,
-    atr:          calcATR(closes, 14) ?? undefined,
+    atr:          atr?.value,
+    atrBasis:     atr?.basis,
+    macd:         macd?.macd,
+    macdSignal:   macd?.signal,
+    macdHist:     macd?.hist,
+    bbUpper:      bb?.upper,
+    bbMid:        bb?.mid,
+    bbLower:      bb?.lower,
+    stochK:       stoch?.k,
+    stochD:       stoch?.d,
   };
+}
+
+/**
+ * 봉 묶음 하나로 스냅샷을 만든다.
+ *
+ * **왜 `buildSnapshot` 을 그냥 부르지 않는가.** 부르는 쪽이 네 배열을
+ * 손으로 꺼내 넘기면 하나를 빠뜨릴 수 있고, 실제로 그랬다 — 라우트가
+ * `fetchCandles` 가 준 `highs`·`lows` 를 받아 놓고 안 넘겨서 ATR 이
+ * 종가 근사였고 스토캐스틱은 아예 안 돌았다.
+ *
+ * 묶어서 통째로 받으면 **뺄 것이 없다.** `CLAUDE.md`: "체크리스트를
+ * 자동으로 눌러 주는 것보다 체크리스트 자체를 없애는 것이 낫다."
+ *
+ * **`highs`·`lows` 가 선택이 아니라 필수인 이유.** 선택으로 뒀더니
+ * 즉석 변이에서 라우트를 `snapshotFromCandles({ closes, volumes })` 로
+ * 되돌려도 아무 시험도 빨개지지 않았다(실측: M9 GREEN). 필수로 두면
+ * 그 변이가 **컴파일되지 않는다** — 시험으로 지키는 것보다 낫다.
+ *
+ * 고가·저가가 정말 없는 호출은 `buildSnapshot` 을 직접 쓴다. 그 자리는
+ * ATR 이 종가 근사가 되고 스토캐스틱이 안 나온다는 것을 아는 자리다.
+ */
+export function snapshotFromCandles(c: {
+  closes: number[]; volumes: number[]; highs: number[]; lows: number[];
+}): IndicatorSnapshot {
+  return buildSnapshot(c.closes, c.volumes, c.highs, c.lows);
+}
+
+// ─── 판정 조립 ────────────────────────────────────────────────
+
+const fail = (indicator: string, current: string, expected: string): ConditionEvalResult =>
+  ({ indicator, pass: false, current, expected, verdict: 'FAIL' });
+
+const ok = (indicator: string, pass: boolean, current: string, expected: string): ConditionEvalResult =>
+  ({ indicator, pass, current, expected, verdict: pass ? 'PASS' : 'FAIL' });
+
+/** 봉이 모자라거나 값이 없다 — **봉이 쌓이면 맞을 수 있다** */
+const missing = (indicator: string, note: string): ConditionEvalResult =>
+  ({ indicator, pass: false, current: '데이터 없음', expected: '', verdict: 'DATA_MISSING', note });
+
+/** 엔진이 모른다 — **영원히 안 맞는다.** 기다려도 소용없다고 적어 준다 */
+const unsupported = (indicator: string, note: string): ConditionEvalResult =>
+  ({ indicator, pass: false, current: '지원 안 됨', expected: '', verdict: 'UNSUPPORTED', note });
+
+/**
+ * 연산자를 **안 고른** 상태인가.
+ *
+ * 타입상 `Operator` 에 `''` 는 없지만, 이 값은 `user_strategies.conditions`
+ * jsonb 에서 온다 — 표에는 타입이 없다. 빈 문자열이 실제로 올 수 있고,
+ * 그걸 "모르는 연산자"로 처리하면 멀쩡한 기본값 전략이 UNSUPPORTED 가 된다.
+ */
+function noOp(op: unknown): boolean { return op == null || op === ''; }
+
+/** `checkComparison` 이 실제로 아는 연산자. 이 목록 밖은 UNSUPPORTED 다 */
+export const COMPARISON_OPS = ['<=', '<', '>=', '>', '=='] as const;
+
+/**
+ * 숫자 비교. **모르는 연산자에는 `null`을 돌려준다.**
+ *
+ * 예전에는 `default: return actual <= expected` 였다. 그래서
+ * `breakout_above`(돌파)가 `<=`(이하)로 계산됐다 — 사용자가 고른 것과
+ * 정반대다. 모르면 모른다고 해야 부르는 쪽이 UNSUPPORTED 로 적는다.
+ */
+export function checkComparison(actual: number, op: string | undefined, expected: number): boolean | null {
+  switch (op) {
+    case '<=': return actual <= expected;
+    case '<':  return actual <  expected;
+    case '>=': return actual >= expected;
+    case '>':  return actual >  expected;
+    case '==': return Math.abs(actual - expected) < 0.001;
+    // 연산자를 안 고른 경우에만 예전 기본값(이하)을 쓴다 — 기존 동작 유지.
+    case undefined: case '': return actual <= expected;
+    default:   return null;
+  }
+}
+
+/** 비교 한 줄을 판정으로. 모르는 연산자는 UNSUPPORTED 로 샌다 */
+function compared(
+  indicator: string, actual: number, op: string | undefined, expected: number,
+  currentText: string, opText?: string,
+): ConditionEvalResult {
+  const r = checkComparison(actual, op, expected);
+  if (r === null) {
+    return unsupported(indicator,
+      `연산자 '${op}' 는 ${indicator} 에 쓸 수 없습니다 — 쓸 수 있는 것: ${COMPARISON_OPS.join(' ')}`);
+  }
+  return ok(indicator, r, currentText, `${opText ?? op ?? '≤'} ${expected}`);
 }
 
 // ─── 단일 조건 평가 ──────────────────────────────────────────
@@ -81,14 +345,16 @@ export function evaluateCondition(
   snap: IndicatorSnapshot,
 ): ConditionEvalResult {
   const { indicator, operator, value, signal } = cond;
+  // 화면은 '골든크로스'를 연산자 칸에도, signal 칸에도 넣을 수 있다.
+  // 한쪽만 보면 같은 전략이 고른 자리에 따라 다르게 돈다.
+  const cross = signal ?? operator;
+  const num = (fallback: number) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
 
   // RSI
   if (indicator === 'RSI') {
     const v = snap.rsi;
-    if (v == null) return { indicator: 'RSI', pass: false, current: '데이터 없음', expected: String(value ?? '?') };
-    const expected = typeof value === 'number' ? value : 30;
-    const pass = checkComparison(v, operator, expected);
-    return { indicator: 'RSI', pass, current: v.toFixed(1), expected: `${operator || '≤'} ${expected}` };
+    if (v == null) return missing('RSI', 'RSI 14 를 만들 봉이 모자랍니다');
+    return compared('RSI', v, operator, num(30), v.toFixed(1));
   }
 
   // EMA / SMA — 가격이 EMA 위/아래
@@ -96,103 +362,198 @@ export function evaluateCondition(
     const period = cond.period ?? 20;
     const emaVal = period === 20 ? snap.ema20 : period === 60 ? snap.ema60 : snap.ema120;
     if (emaVal == null || snap.currentPrice == null) {
-      return { indicator, pass: false, current: '데이터 없음', expected: '' };
+      return missing(indicator, `${indicator}${period} 를 만들 봉이 모자랍니다`);
     }
-    // cross_above: 현재가가 EMA 위 (간단한 근사)
-    let pass = false;
-    if (operator === 'cross_above')      pass = snap.currentPrice > emaVal;
-    else if (operator === 'cross_below') pass = snap.currentPrice < emaVal;
-    else if (operator === '>')           pass = snap.currentPrice > emaVal;
-    else if (operator === '<')           pass = snap.currentPrice < emaVal;
-    else                                 pass = snap.currentPrice > emaVal;  // 기본
-    return {
-      indicator: `${indicator}${period}`,
-      pass,
-      current: `가격 ${snap.currentPrice.toFixed(2)}`,
-      expected: `${operator || '>'} ${indicator}${period} ${emaVal.toFixed(2)}`,
-    };
+    const label = `${indicator}${period}`;
+    // `>=`·`<=` 도 받는다. 가격이 선 '위/아래'냐는 반평면 판정이라
+    // 등호 유무가 뜻을 바꾸지 않고, **예전 기본 분기가 사실상 `>` 였다.**
+    // 여기서 막으면 지금 돌던 전략이 멈춘다.
+    const ABOVE = ['cross_above', 'breakout_above', '>', '>='];
+    const BELOW = ['cross_below', 'break_below', '<', '<='];
+    let pass: boolean;
+    if (ABOVE.includes(String(operator)))      pass = snap.currentPrice > emaVal;
+    else if (BELOW.includes(String(operator))) pass = snap.currentPrice < emaVal;
+    else if (noOp(operator))                   pass = snap.currentPrice > emaVal;   // 기존 기본값
+    else {
+      return unsupported(label,
+        `연산자 '${operator}' 는 ${indicator} 에 쓸 수 없습니다`
+        + ` — 쓸 수 있는 것: ${[...ABOVE, ...BELOW].join(' ')}`);
+    }
+    return ok(label, pass, `가격 ${snap.currentPrice.toFixed(2)}`,
+      `${operator || '>'} ${label} ${emaVal.toFixed(2)}`);
   }
 
-  // MA_Cross — EMA20 vs EMA60 골든/데드 크로스 (스냅샷 비교)
+  // MA_Cross — EMA20 vs EMA60
   if (indicator === 'MA_Cross') {
     if (snap.ema20 == null || snap.ema60 == null) {
-      return { indicator: 'MA_Cross', pass: false, current: '데이터 없음', expected: '' };
+      return missing('MA_Cross', 'EMA20·EMA60 을 만들 봉이 모자랍니다');
     }
     const isGolden = snap.ema20 > snap.ema60;
-    const pass = signal === 'golden_cross' ? isGolden
-              : signal === 'dead_cross'    ? !isGolden
-              : false;
-    return {
-      indicator: 'MA Cross',
-      pass,
-      current: `EMA20 ${snap.ema20.toFixed(2)} vs EMA60 ${snap.ema60.toFixed(2)}`,
-      expected: signal === 'golden_cross' ? '골든크로스' : '데드크로스',
-    };
+    const current = `EMA20 ${snap.ema20.toFixed(2)} vs EMA60 ${snap.ema60.toFixed(2)}`;
+    if (cross === 'golden_cross') return ok('MA Cross', isGolden, current, '골든크로스');
+    if (cross === 'dead_cross')   return ok('MA Cross', !isGolden, current, '데드크로스');
+    // 예전에는 여기서 조용히 false 였다 — "안 맞았다"로 보였지만 사실은
+    // **무엇을 보라고 했는지 안 고른 것**이다.
+    return unsupported('MA Cross',
+      '골든크로스 / 데드크로스 중 하나를 골라야 합니다'
+      + (cross ? ` (받은 값: '${cross}')` : ''));
+  }
+
+  // MACD
+  if (indicator === 'MACD') {
+    if (snap.macd == null || snap.macdSignal == null || snap.macdHist == null) {
+      return missing('MACD', 'MACD(12·26·9) 를 만들 봉이 모자랍니다 — 약 35봉 이상 필요합니다');
+    }
+    const current = `MACD ${snap.macd.toFixed(4)} vs 시그널 ${snap.macdSignal.toFixed(4)}`;
+    if (cross === 'golden_cross' || cross === 'cross_above') {
+      return ok('MACD', snap.macd > snap.macdSignal, current, '골든크로스 (MACD > 시그널)');
+    }
+    if (cross === 'dead_cross' || cross === 'cross_below') {
+      return ok('MACD', snap.macd < snap.macdSignal, current, '데드크로스 (MACD < 시그널)');
+    }
+    // 숫자 비교는 **히스토그램**에 건다 — MACD 선 자체는 가격 단위라
+    // 종목마다 자릿수가 달라 사용자가 값을 정하기 어렵다.
+    if (operator && (COMPARISON_OPS as readonly string[]).includes(operator)) {
+      return compared('MACD', snap.macdHist, operator, num(0),
+        `히스토그램 ${snap.macdHist.toFixed(4)}`, `히스토그램 ${operator}`);
+    }
+    if (noOp(operator)) {
+      return ok('MACD', snap.macd > snap.macdSignal, current, '골든크로스 (MACD > 시그널)');
+    }
+    return unsupported('MACD',
+      `연산자 '${operator}' 는 MACD 에 쓸 수 없습니다 — 쓸 수 있는 것: golden_cross dead_cross ${COMPARISON_OPS.join(' ')}`);
+  }
+
+  // 볼린저밴드
+  if (indicator === 'BB') {
+    if (snap.bbUpper == null || snap.bbLower == null || snap.bbMid == null || snap.currentPrice == null) {
+      return missing('BB', '볼린저밴드(20·2σ) 를 만들 봉이 모자랍니다');
+    }
+    const current = `가격 ${snap.currentPrice.toFixed(2)} (하단 ${snap.bbLower.toFixed(2)}`
+      + ` · 중심 ${snap.bbMid.toFixed(2)} · 상단 ${snap.bbUpper.toFixed(2)})`;
+    const BB_ABOVE = ['cross_above', 'breakout_above', '>', '>='];
+    const BB_BELOW = ['cross_below', 'break_below', '<', '<='];
+    if (BB_ABOVE.includes(String(operator))) {
+      return ok('BB', snap.currentPrice > snap.bbUpper, current, '상단 돌파');
+    }
+    if (BB_BELOW.includes(String(operator))) {
+      return ok('BB', snap.currentPrice < snap.bbLower, current, '하단 이탈');
+    }
+    if (noOp(operator)) {
+      return ok('BB', snap.currentPrice < snap.bbLower, current, '하단 이탈');
+    }
+    return unsupported('BB',
+      `연산자 '${operator}' 는 볼린저밴드에 쓸 수 없습니다`
+      + ` — 쓸 수 있는 것: ${[...BB_ABOVE, ...BB_BELOW].join(' ')}`);
+  }
+
+  // 스토캐스틱
+  if (indicator === 'Stochastic') {
+    if (snap.stochK == null || snap.stochD == null) {
+      // **고가·저가 없이 종가로 지어내지 않는다.** 왜 없는지 적는다.
+      return missing('Stochastic',
+        '스토캐스틱은 고가·저가가 있어야 합니다 — 이 시세 경로가 고가·저가를 주지 않았거나 봉이 모자랍니다');
+    }
+    const current = `%K ${snap.stochK.toFixed(1)} · %D ${snap.stochD.toFixed(1)}`;
+    if (cross === 'golden_cross' || cross === 'cross_above') {
+      return ok('Stochastic', snap.stochK > snap.stochD, current, '%K 가 %D 위 (골든크로스)');
+    }
+    if (cross === 'dead_cross' || cross === 'cross_below') {
+      return ok('Stochastic', snap.stochK < snap.stochD, current, '%K 가 %D 아래 (데드크로스)');
+    }
+    if (operator && (COMPARISON_OPS as readonly string[]).includes(operator)) {
+      return compared('Stochastic', snap.stochK, operator, num(20), current, `%K ${operator}`);
+    }
+    if (noOp(operator)) {
+      return ok('Stochastic', snap.stochK <= 20, current, '%K ≤ 20 (과매도)');
+    }
+    return unsupported('Stochastic',
+      `연산자 '${operator}' 는 스토캐스틱에 쓸 수 없습니다 — 쓸 수 있는 것: golden_cross dead_cross ${COMPARISON_OPS.join(' ')}`);
+  }
+
+  // ATR — 계산은 예전에도 했고 읽는 분기만 없었다
+  if (indicator === 'ATR') {
+    if (snap.atr == null) return missing('ATR', 'ATR 14 를 만들 봉이 모자랍니다');
+    const basisText = snap.atrBasis === 'true_range' ? '고저 기준' : '종가 근사';
+    const current = `${snap.atr.toFixed(4)} (${basisText})`;
+    if (noOp(operator)) {
+      // ATR 은 종목마다 자릿수가 다르다. 기본 비교값을 정할 근거가 없으므로
+      // **짐작해서 통과시키지 않는다.**
+      return unsupported('ATR', 'ATR 은 비교 연산자와 값을 지정해야 합니다 (예: ≥ 1.5)');
+    }
+    return compared('ATR', snap.atr, operator, num(0), current);
   }
 
   // Volume — 거래량 급증
   if (indicator === 'Volume') {
     if (snap.volume == null || snap.volumeAvg == null) {
-      return { indicator: 'Volume', pass: false, current: '데이터 없음', expected: '' };
+      return missing('Volume', '평균 거래량(20) 을 만들 봉이 모자랍니다');
+    }
+    if (!(snap.volumeAvg > 0)) {
+      return missing('Volume', '평균 거래량이 0 입니다 — 배수를 낼 수 없습니다');
     }
     const ratio = snap.volume / snap.volumeAvg;
-    let pass = false;
-    if (operator === 'volume_surge') pass = ratio >= 2;
-    else if (typeof value === 'number') pass = checkComparison(ratio, operator, value);
-    else pass = ratio >= 1.5;
-    return {
-      indicator: 'Volume',
-      pass,
-      current: `${ratio.toFixed(2)}배`,
-      expected: '평균 대비 ≥ 2배',
-    };
+    const current = `${ratio.toFixed(2)}배`;
+    if (operator === 'volume_surge') return ok('Volume', ratio >= 2, current, '평균 대비 ≥ 2배');
+    if (noOp(operator)) return ok('Volume', ratio >= 1.5, current, '평균 대비 ≥ 1.5배');
+    return compared('Volume', ratio, operator, num(2), current, `평균 대비 ${operator}`);
   }
 
   // PriceChange — 가격 변동률 %
   if (indicator === 'PriceChange') {
-    if (snap.priceChange == null) {
-      return { indicator: 'PriceChange', pass: false, current: '데이터 없음', expected: '' };
-    }
-    const expected = typeof value === 'number' ? value : 5;
-    const pass = checkComparison(snap.priceChange, operator, expected);
-    return {
-      indicator: 'PriceChange',
-      pass,
-      current: `${snap.priceChange.toFixed(2)}%`,
-      expected: `${operator || '≥'} ${expected}%`,
-    };
+    if (snap.priceChange == null) return missing('PriceChange', '직전 봉이 없어 변동률을 낼 수 없습니다');
+    return compared('PriceChange', snap.priceChange, operator, num(5),
+      `${snap.priceChange.toFixed(2)}%`, operator ?? '≥');
   }
 
-  // 미지원 지표
-  return {
-    indicator,
-    pass: false,
-    current: '지원 안 됨',
-    expected: '엔진이 곧 지원',
-  };
-}
-
-function checkComparison(actual: number, op: string | undefined, expected: number): boolean {
-  switch (op) {
-    case '<=': return actual <= expected;
-    case '<':  return actual <  expected;
-    case '>=': return actual >= expected;
-    case '>':  return actual >  expected;
-    case '==': return Math.abs(actual - expected) < 0.001;
-    default:   return actual <= expected;
+  // 아직 데이터 경로가 없는 지표 — **곧 지원이라고 적지 않는다.**
+  // 그 문구 때문에 "기다리면 되는 줄" 알고 전략을 켜 둔다.
+  if (indicator === 'FundingRate') {
+    return unsupported('FundingRate',
+      '펀딩비는 선물 시세 경로가 있어야 합니다 — 이 평가기는 봉(종가·거래량)만 받습니다');
   }
+  if (indicator === 'Ichimoku') {
+    return unsupported('Ichimoku',
+      '일목구름은 전환·기준·선행스팬 계산이 아직 없습니다');
+  }
+
+  return unsupported(String(indicator), '이 평가기가 모르는 지표입니다');
 }
 
 // ─── 전체 평가 (AND 결합) ──────────────────────────────────
+export interface EvaluateAllResult {
+  allPass: boolean;
+  details: ConditionEvalResult[];
+  passCount: number;
+  /** 엔진이 모르는 조건 — 이게 하나라도 있으면 이 전략은 **영원히 안 걸린다** */
+  unsupported: string[];
+  /** 봉·시세가 모자라 못 본 조건 — 쌓이면 맞을 수 있다 */
+  dataMissing: string[];
+  /**
+   * 기다려도 소용없는 상태.
+   *
+   * 화면은 이걸 "조건 불충족"과 **다르게** 그려야 한다. 예전에는 둘이
+   * 똑같이 보였고, 그래서 사용자가 영원히 안 걸릴 전략을 켜 두고
+   * 기다렸다.
+   */
+  neverPasses: boolean;
+}
+
 export function evaluateAll(
   conditions: StrategyCondition[],
   snap: IndicatorSnapshot,
-): { allPass: boolean; details: ConditionEvalResult[]; passCount: number } {
+): EvaluateAllResult {
   const details = conditions.map(c => evaluateCondition(c, snap));
   const passCount = details.filter(d => d.pass).length;
+  const unsupported = details.filter(d => d.verdict === 'UNSUPPORTED').map(d => d.indicator);
+  const dataMissing = details.filter(d => d.verdict === 'DATA_MISSING').map(d => d.indicator);
   return {
+    // **판정 자체는 바꾸지 않는다.** 미지원은 통과가 아니다 (fail-closed 유지).
     allPass: passCount === conditions.length && conditions.length > 0,
     details,
     passCount,
+    unsupported,
+    dataMissing,
+    neverPasses: unsupported.length > 0 || conditions.length === 0,
   };
 }
