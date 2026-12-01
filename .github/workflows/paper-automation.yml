@@ -15,6 +15,7 @@ on:
       - 'src/components/SmokeExposureRecovery.tsx'
       - 'src/components/AutotradeControl.tsx'
       - 'scripts/probe/smoke-exposure-flow.mjs'
+      - 'scripts/probe/smoke-close-intent-pg.mjs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -74,6 +75,9 @@ jobs:
       - name: Browser to API to durable ledger, with browser closed during ticks
         run: |
           NODE_PATH="$RUNNER_TEMP/paper-probe/node_modules" PAPER_AUTO_POSTGREST_BIN="$RUNNER_TEMP/postgrest" node scripts/probe/paper-automation-flow.mjs
+      - name: BTC TESTNET close journal concurrency and interrupted submission, without venue calls
+        run: |
+          PAPER_AUTO_POSTGREST_BIN="$RUNNER_TEMP/postgrest" node scripts/probe/smoke-close-intent-pg.mjs
       - name: Owner recovery UI to API to PostgreSQL, resumed in a new browser
         run: |
           NODE_PATH="$RUNNER_TEMP/paper-probe/node_modules" PAPER_AUTO_POSTGREST_BIN="$RUNNER_TEMP/postgrest" node scripts/probe/smoke-exposure-flow.mjs

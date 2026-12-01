@@ -42,5 +42,5 @@ try{
  x=await reset();r=await record(local,x.row,x.at,payload(),x.row.steps);q(`UPDATE smoke_tests SET settle_claimed_at=now()+interval '1 second' WHERE id='${id}'`);assert.equal(await finish(local,r.fence,{state:'PASS',steps:r.fence.steps}),false);assert.equal((await read()).state,'CLOSING');pass('new claim prevents stale outcome overwrite');
  x=await reset();const p=payload();p.quantity=.004;r=await record(local,x.row,x.at,p,x.row.steps);assert.equal(r.ok,false);assert.equal((await read()).steps._btcSmokeCloseIntent,undefined);pass('larger prepared quantity cannot be journaled');
  const evidence={cases:results.length,results,realLoopbackPostgres:true,realPostgrestSdk:true,authSynthetic:true,venueCalls:0,productionCalls:0};
- writeFileSync(process.env.CLOSE_INTENT_EVIDENCE||'/workspace/traigo-r56-close-intent-pg.json',JSON.stringify(evidence,null,2)+'\n');console.log(JSON.stringify(evidence));
+ writeFileSync(process.env.CLOSE_INTENT_EVIDENCE||join(tmpdir(),'btc-smoke-close-intent-evidence.json'),JSON.stringify(evidence,null,2)+'\n');console.log(JSON.stringify(evidence));
 }finally{rest.kill('SIGTERM');await new Promise(r=>rest.exitCode!==null?r():rest.once('exit',r));dropScratchDb(target,db);rmSync(dir,{recursive:true,force:true});}
