@@ -14,7 +14,7 @@ const q=sql=>psql(target,db,sql),lit=v=>"'"+String(typeof v==='object'?JSON.stri
 const session=probeSession(),uid=session.user.id,other='00000000-0000-4000-8000-000000000002',cid='cc000000-0000-4000-8000-000000000001',foreignCid='cc000000-0000-4000-8000-000000000002',id='abcdef56-7800-4000-8000-000000000001';
 const ids={entry:'90071992547409931',exit:'90071992547409940',algo:'90071992547409930'},client='smo-abcdef5678BTCUSDE0',baseMs=Date.now()-300000;
 q(`CREATE TABLE auth.users(id uuid PRIMARY KEY);INSERT INTO auth.users VALUES('${uid}'),('${other}')`);
-for(const f of ['004_exchange_connections.sql','063_exchange_connections_drift.sql'])psqlFile(target,db,join(root,'supabase/migrations',f));
+for(const f of ['004_exchange_connections.sql','063_exchange_connections_drift.sql','012_live_orders.sql'])psqlFile(target,db,join(root,'supabase/migrations',f));
 const encryption=randomBytes(32).toString('hex'),key=createHmac('sha256','traigo-key-derivation').update(encryption).digest(),iv=randomBytes(16),cipher=createCipheriv('aes-256-gcm',key,iv),encrypted=Buffer.concat([cipher.update('fixture-secret'),cipher.final()]),enc=[iv,cipher.getAuthTag(),encrypted].map(x=>x.toString('hex')).join(':');
 const spec={clientAlgoId:'smo-abcdef5678BTCUSDS0',kind:'STOP_MARKET',closeSide:'SELL',trigger:61000};
 const steps={FILL:{state:'FAIL',note:'historical UNKNOWN must remain unchanged'},_binanceBtcAlgo:{stopSpec:spec,stop:{...spec,algoId:ids.algo}},_btcSmokeCloseIntent:{clientOrderId:'smo-abcdef5678BTCUSDX0',orderId:ids.exit}};
@@ -39,6 +39,7 @@ if(u.hostname==='demo-fapi.binance.com'){
  const c=JSON.parse(fs.readFileSync(${JSON.stringify(control)},'utf8')),p=Object.fromEntries(u.searchParams);fs.appendFileSync(${JSON.stringify(callsFile)},JSON.stringify({method,path:u.pathname,orderId:p.orderId,algoId:p.algoId,origClientOrderId:p.origClientOrderId})+'\\n');
  for(let n=0;fs.existsSync(${JSON.stringify(barrier)})&&n<1000;n++)await new Promise(r=>setTimeout(r,10));
  if(c.mode==='http403')return Response.json({code:-2015,msg:'fixture-secret signature deliberately hidden'},{status:403});
+ if(c.mode==='missingOrder'&&u.pathname==='/fapi/v1/order')return Response.json({code:-2013},{status:404});
  const x=p.orderId===c.ids.exit||p.origClientOrderId==='smo-abcdef5678BTCUSDX0',partial=c.mode===(x?'partialExit':'partialEntry'),t=c.baseMs;let data;
  if(u.pathname==='/fapi/v1/algoOrder')data={algoId:c.ids.algo,clientAlgoId:'smo-abcdef5678BTCUSDS0',algoType:'CONDITIONAL',orderType:'STOP_MARKET',symbol:'BTCUSDT',side:'SELL',positionSide:'BOTH',closePosition:true,triggerTime:t+5000,actualOrderId:c.ids.exit};
  else if(u.pathname==='/fapi/v1/order')data={orderId:x?c.ids.exit:c.ids.entry,clientOrderId:x?'smo-abcdef5678BTCUSDX0':'smo-abcdef5678BTCUSDE0',symbol:'BTCUSDT',side:x?'SELL':'BUY',positionSide:'BOTH',reduceOnly:x,status:partial?'PARTIALLY_FILLED':'FILLED',executedQty:partial?'0.001':'0.002',time:t+(x?5000:1000),updateTime:t+(x?5400:1400)};
@@ -50,7 +51,7 @@ if(!['127.0.0.1','localhost','[::1]'].includes(u.hostname))throw Error('External
 let rest,web,gateway;const trace=[],results=[];
 const mode=value=>{writeFileSync(control,JSON.stringify({mode:value,baseMs,ids}));writeFileSync(callsFile,'');};
 const venue=()=>readFileSync(callsFile,'utf8').split('\n').filter(Boolean).map(JSON.parse);
-const snapshot=()=>q('SELECT md5(coalesce(jsonb_agg(to_jsonb(s) ORDER BY id)::text,\'[]\')) FROM smoke_tests s')[0];
+const snapshot=()=>q("SELECT md5((SELECT coalesce(jsonb_agg(to_jsonb(s) ORDER BY id)::text,'[]') FROM smoke_tests s)||(SELECT coalesce(jsonb_agg(to_jsonb(o) ORDER BY id)::text,'[]') FROM live_orders o))")[0];
 async function stop(p){if(p&&p.exitCode===null){const done=new Promise(r=>p.once('close',r));p.kill('SIGTERM');await done}}
 try{
  rest=spawn(process.env.PAPER_AUTO_POSTGREST_BIN,[join(dir,'rest.conf')],{stdio:'ignore'});
@@ -106,6 +107,33 @@ try{
  await get('invalid checkpoint blocks before signer',{status:409,code:'CHECKPOINT_UNCONFIRMED',gets:0});
  q(`UPDATE smoke_tests SET updated_at=${oldUpdate} WHERE id='${id}'`);
  await race('checkpoint claim changed during signed GET',`UPDATE smoke_tests SET settle_claimed_at=NOW() WHERE id='${id}'`,`UPDATE smoke_tests SET state='UNKNOWN',updated_at=${lit(new Date(baseMs).toISOString())},settle_claimed_at=NULL WHERE id='${id}'`,'CHECKPOINT_CHANGED');
+ q(`UPDATE smoke_tests SET state='ENTERING',entry_qty=NULL,entry_order_id=NULL,client_order_id=NULL,updated_at=${oldUpdate},steps='{"PREFLIGHT":{"state":"PASS"}}'::jsonb WHERE id='${id}'`);
+ const intentId='dd000000-0000-4000-8000-000000000001';
+ const insertIntent=(owner=uid,coid=client)=>q(`INSERT INTO live_orders(id,user_id,connection_id,signal_id,exchange,mode,symbol,side,order_type,reduce_only,quantity,client_order_id,status,attempt_count,created_at,sent_at,updated_at) VALUES('${intentId}','${owner}','${cid}','smoke-test:${id}','binance','TESTNET','BTCUSDT','BUY','MARKET',false,0.002,'${coid}','SENT',1,${lit(new Date(baseMs+100).toISOString())},${lit(new Date(baseMs+500).toISOString())},${oldUpdate})`);
+ await get('missing entry intent cannot reconstruct a submission',{status:409,code:'ENTRY_INTENT_DATA_REQUIRED',gets:0});
+ insertIntent();
+ await get('lost entry checkpoint uses actual persisted order intent',{code:'RECONCILE_ONLY',gets:2,after:b=>{assert.equal(b.entryQuantitySource,'PERSISTED_ORDER_INTENT');assert.equal(b.expectedEntryQuantity,'0.002');assert.equal(b.evidence.quantity,'0.002');assert.equal(b.recoveryComplete,false)}});
+ q(`UPDATE live_orders SET updated_at=created_at WHERE id='${intentId}'`);
+ await get('dispatch claim can precede an updated_at write',{code:'RECONCILE_ONLY',gets:2});
+ q(`UPDATE live_orders SET sent_at=NOW() WHERE id='${intentId}'`);
+ await get('recent sent_at keeps an old updated_at active',{status:409,code:'LEASE_ACTIVE',gets:0});
+ q(`UPDATE live_orders SET sent_at=${lit(new Date(baseMs+500).toISOString())},updated_at=${oldUpdate} WHERE id='${intentId}'`);
+ mode('missingOrder');await get('dispatch claim without a venue receipt is unconfirmed',{status:503,code:'RECEIPTS_UNCONFIRMED',gets:1,after:b=>{assert.equal(b.evidence.quantity,undefined);assert.equal(b.recoveryComplete,false)}});mode('full');
+ q(`UPDATE live_orders SET sent_at=${lit(new Date(baseMs+2000).toISOString())} WHERE id='${intentId}'`);
+ await get('receipt before persisted submission is unconfirmed',{status:503,code:'RECEIPTS_UNCONFIRMED',gets:1,after:b=>assert.equal(b.evidence.quantity,undefined)});
+ q(`UPDATE live_orders SET sent_at=${lit(new Date(baseMs+500).toISOString())} WHERE id='${intentId}'`);
+ mode('partialEntry');await get('intent quantity is not substituted for partial actual fill',{code:'PARTIAL_RECEIPTS',gets:2,after:b=>{assert.equal(b.expectedEntryQuantity,'0.002');assert.equal(b.evidence.quantity,'0.001');assert.equal(b.roundTripComplete,false)}});
+ mode('full');q(`UPDATE live_orders SET updated_at=NOW() WHERE id='${intentId}'`);
+ await get('fresh entry intent keeps the checkpoint active',{status:409,code:'LEASE_ACTIVE',gets:0});
+ q(`UPDATE live_orders SET updated_at=${oldUpdate},status='INTENT' WHERE id='${intentId}'`);
+ await get('unsubmitted ledger intent does not prove a dispatched entry',{status:409,code:'ENTRY_INTENT_DATA_REQUIRED',gets:0});
+ q(`UPDATE live_orders SET status='UNKNOWN' WHERE id='${intentId}'`);
+ await race('entry intent changed during signed GET',`UPDATE live_orders SET quantity=0.003 WHERE id='${intentId}'`,`UPDATE live_orders SET quantity=0.002 WHERE id='${intentId}'`,'CHECKPOINT_CHANGED');
+ q(`INSERT INTO live_orders(client_order_id,signal_id,user_id,connection_id,exchange,mode,symbol,side,quantity) VALUES('ambiguous-fixture','smoke-test:${id}','${uid}','${cid}','binance','TESTNET','BTCUSDT','BUY',0.002)`);
+ await get('two ledger rows cannot select an arbitrary intent',{status:409,code:'ENTRY_INTENT_DATA_REQUIRED',gets:0});
+ q(`DELETE FROM live_orders;`);insertIntent(other);
+ await get('foreign owner ledger does not supply entry scope',{status:409,code:'ENTRY_INTENT_DATA_REQUIRED',gets:0});
+ q(`DELETE FROM live_orders; UPDATE smoke_tests SET state='UNKNOWN',entry_qty=0.002,entry_order_id='${ids.entry}',client_order_id='${client}',updated_at=${lit(new Date(baseMs).toISOString())},steps=${lit(steps)}::jsonb WHERE id='${id}'`);
  const final=JSON.parse(q(`SELECT jsonb_build_object('state',state,'verdict',verdict,'fill',steps#>>'{FILL,state}') FROM smoke_tests WHERE id='${id}'`)[0]);assert.deepEqual(final,{state:'UNKNOWN',verdict:'UNKNOWN',fill:'FAIL'});assert.ok(trace.every(x=>x.method==='GET'));
  const output={productionNextToOwnerAuthToPostgrestPg:true,authAndVenueSynthetic:true,actualSignerHmac:true,losslessInt64:true,cases:results.length,results,dbHttpMethods:[...new Set(trace.map(x=>x.method))],historicalState:final,venueWrites:0,dbWritesByApi:0,productionCalls:0,buildExit,normalOperationalAuthenticationProven:false};
  writeFileSync(process.env.RECEIPTS_EVIDENCE||join(tmpdir(),'btc-smoke-receipts-evidence.json'),JSON.stringify(output,null,2)+'\n');console.log(JSON.stringify({cases:results.length,allPass:true,productionNextToPg:true,venueWrites:0,dbWritesByApi:0,actualUserAuthentication:false}));

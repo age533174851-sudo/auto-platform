@@ -6,7 +6,7 @@ import {registerHooks} from 'node:module';
 import {existsSync} from 'node:fs';
 import {createHmac} from 'node:crypto';
 registerHooks({resolve(s,c,next){if(s.startsWith('.')&&c.parentURL){const u=new URL(s+'.ts',c.parentURL);if(u.protocol==='file:'&&existsSync(u))return next(u.href,c);}return next(s,c);}});
-const {btcSmokeCheckpointPlan:plan,btcSmokeCheckpointStillCurrent:current}=await import('../src/lib/smoke/binanceBtcSmokeCheckpoint.ts');
+const {btcSmokeCheckpointPlan:plan,btcSmokeCheckpointStillCurrent:current,btcSmokeEntryIntentOf:entryIntentOf}=await import('../src/lib/smoke/binanceBtcSmokeCheckpoint.ts');
 const {createBinanceBtcSmokeReadback}=await import('../src/lib/exchanges/binanceFutures.ts');
 const client='smo-abcdef5678BTCUSDE0',entryId='90071992547409931',exitId='90071992547409940',algoId='90071992547409930';
 const iso=n=>new Date(n).toISOString();
@@ -90,4 +90,40 @@ test('unknown quantity after lost ACK does not manufacture a receipt',async t=>{
 test('widened time window stops signed restart reads before transport',async t=>{
  const r=row('CLOSING');r.created_at=iso(100100);const x=await signed(t,r);
  assert.deepEqual(x.result,{code:'CHECKPOINT_UNCONFIRMED',requests:0});assert.equal(x.calls.length,0);
+});
+
+function submittedIntent(r){return{id:'dd000000-0000-4000-8000-000000000001',user_id:r.user_id,connection_id:r.connection_id,
+  signal_id:'smoke-test:'+r.id,exchange:'binance',mode:'TESTNET',symbol:'BTCUSDT',side:'BUY',order_type:'MARKET',reduce_only:false,
+  client_order_id:client,quantity:'0.002',status:'SENT',exchange_order_id:null,attempt_count:1,
+  created_at:iso(110000),sent_at:iso(120000),updated_at:iso(200000)};}
+function lostEntering(){return{...row('ENTERING'),client_order_id:null,entry_order_id:null,entry_qty:null,steps:{PREFLIGHT:{state:'PASS'}}};}
+const submittedScope=(r,i)=>entryIntentOf(r,i,scope().observedAtMs).scope;
+test('submitted intent fills only read scope, without inventing smoke fill or protection',()=>{
+  const r=lostEntering(),before=structuredClone(r),i=submittedIntent(r),p=plan(submittedScope(r,i),r,undefined,i);
+  assert.equal(p.code,'INSPECT_ONLY');assert.deepEqual(p.entry,{kind:'ENTRY'});assert.equal(current(p,r,i),true);
+  assert.deepEqual(r,before);assert.equal(r.entry_qty,null);assert.equal(r.steps._binanceBtcAlgo,undefined);
+  assert.equal(submittedScope(r,i).startedAtMs,120000);
+});
+test('smaller receipt scope cannot replace persisted submitted quantity',()=>{
+  const r=lostEntering(),i={...submittedIntent(r),quantity:'0.004'},validScope=submittedScope(r,i);assert.equal(plan(validScope,r,undefined,i).code,'INSPECT_ONLY');assert.equal(plan({...validScope,expectedQuantity:'0.002'},r,undefined,i).code,'CHECKPOINT_UNCONFIRMED');
+  const valid=entryIntentOf(r,i,scope().observedAtMs);assert.equal(valid.scope.expectedQuantity,'0.004');
+});
+for(const age of [120000,120001])test('submitted intent lease boundary '+age,()=>{
+  const r=lostEntering(),i={...submittedIntent(r),updated_at:iso(scope().observedAtMs-age)};
+  assert.equal(plan(submittedScope(r,i),r,undefined,i).code,age===120000?'LEASE_ACTIVE':'INSPECT_ONLY');
+});
+for(const [field,value]of [['quantity','0.003'],['status','FILLED'],['client_order_id','other'],['user_id','foreign'],['connection_id','foreign'],['signal_id','foreign'],['sent_at',iso(120001)],['updated_at',iso(200001)]])test('submitted intent snapshot changed '+field+' invalidates proof',()=>{
+  const r=lostEntering(),i=submittedIntent(r),p=plan(submittedScope(r,i),r,undefined,i);assert.equal(p.code,'INSPECT_ONLY');
+  assert.equal(current(p,r,{...i,[field]:value}),false);
+});
+test('submitted intent missing on second read cannot confirm scope',()=>{
+  const r=lostEntering(),i=submittedIntent(r),p=plan(submittedScope(r,i),r,undefined,i);assert.equal(current(p,r,null),false);
+});
+test('dispatch sent_at is tracked even when updated_at is still the insertion time',()=>{
+  const r=lostEntering(),i={...submittedIntent(r),updated_at:iso(110000)};
+  assert.equal(plan(submittedScope(r,i),r,undefined,i).code,'INSPECT_ONLY');
+});
+test('fresh dispatch sent_at keeps an old ledger update active',()=>{
+  const r=lostEntering(),i={...submittedIntent(r),sent_at:iso(499000)};
+  assert.equal(plan(submittedScope(r,i),r,undefined,i).code,'LEASE_ACTIVE');
 });

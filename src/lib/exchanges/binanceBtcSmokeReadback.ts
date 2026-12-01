@@ -94,10 +94,11 @@ export function binanceBtcSmokeReadback(scope: BtcReceiptScope, read: ReadTransp
     }
   }
   return {
-    async interrupted(checkpoint: unknown, readCurrent: () => Promise<unknown>, exit?: BtcSmokeReadTarget): Promise<BtcSmokeInterruptedRead> {
-      const plan = btcSmokeCheckpointPlan(s, checkpoint, exit);
+    async interrupted(checkpoint: unknown, readCurrent: () => Promise<unknown>, exit?: BtcSmokeReadTarget,
+      entryIntent?: { snapshot: unknown; readCurrent: () => Promise<unknown> }): Promise<BtcSmokeInterruptedRead> {
+      const plan = btcSmokeCheckpointPlan(s, checkpoint, exit, entryIntent?.snapshot);
       if (plan.code !== 'INSPECT_ONLY') return { code: plan.code, requests: 0 };
-      if (typeof readCurrent !== 'function') return { code: 'CHECKPOINT_RECHECK_UNAVAILABLE', requests: 0 };
+      if (typeof readCurrent !== 'function' || (entryIntent && typeof entryIntent.readCurrent !== 'function')) return { code: 'CHECKPOINT_RECHECK_UNAVAILABLE', requests: 0 };
       const entry = await readOne(plan.entry);
       let result: { entry: BtcReceiptEvidence; exit?: BtcReceiptEvidence; roundTrip?: BtcSmokeReadEvidence } = { entry: entry.evidence };
       let requests = entry.requests;
@@ -110,7 +111,8 @@ export function binanceBtcSmokeReadback(scope: BtcReceiptScope, read: ReadTransp
       // No write/claim is performed here. Even matching receipts require fresh
       // position, both books, active protection and an atomic recovery claim.
       try {
-        if (!btcSmokeCheckpointStillCurrent(plan, await readCurrent())) return { code: 'CHECKPOINT_CHANGED', requests };
+        const latest = await readCurrent(), latestIntent = entryIntent ? await entryIntent.readCurrent() : undefined;
+        if (!btcSmokeCheckpointStillCurrent(plan, latest, latestIntent)) return { code: 'CHECKPOINT_CHANGED', requests };
       } catch { return { code: 'CHECKPOINT_RECHECK_UNAVAILABLE', requests }; }
       return { code: 'RECONCILE_ONLY', state: plan.state, requests, ...result,
         missingExitIntent: plan.state === 'CLOSING' && plan.exit === null,

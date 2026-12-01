@@ -8,7 +8,7 @@ require.extensions['.ts']=(m,f)=>m._compile(ts.transpileModule(readFileSync(f,'u
 const uid='aa000000-0000-4000-8000-000000000001',cid='cc000000-0000-4000-8000-000000000001',id='abcdef56-7800-4000-8000-000000000001',client='smo-abcdef5678BTCUSDE0';
 let config,calls;function reset(){config={createdAt:Date.now()-10000};calls={auth:[],queries:[],creds:[],reads:[]};}
 function row(){const spec={clientAlgoId:'smo-abcdef5678BTCUSDS0',kind:'STOP_MARKET',closeSide:'SELL',trigger:61000};return{id,user_id:uid,connection_id:cid,symbol:'BTCUSDT',side:'LONG',mode:'TESTNET',state:'UNKNOWN',client_order_id:client,entry_order_id:'90071992547409931',entry_qty:'0.002',created_at:new Date(config.createdAt).toISOString(),steps:{FILL:{state:'FAIL'},_binanceBtcAlgo:{stopSpec:spec,stop:{...spec,algoId:'90071992547409930'}}}};}
-const db={from(table){assert.ok(['smoke_tests','exchange_connections'].includes(table));const q={table,filters:[]};calls.queries.push(q);return{select(s){q.select=s;return this},eq(k,v){q.filters.push([k,v]);return this},async maybeSingle(){if(table==='exchange_connections')return{data:config.connectionMissing?null:{id:cid,user_id:uid,exchange_id:'binance',is_testnet:true},error:null};if(config.dbThrow)throw Error('fixture-secret');return{data:config.missing?null:{...row(),...config.row,...(calls.reads.length&&config.changedRow?config.changedRow:{})},error:config.dbError?{message:'fixture-secret'}:null}}}}};
+const db={from(table){assert.ok(['smoke_tests','exchange_connections','live_orders'].includes(table));const q={table,filters:[]};calls.queries.push(q);return{select(s){q.select=s;return this},eq(k,v){q.filters.push([k,v]);return this},limit(){return this},then(a,b){return this.maybeSingle().then(a,b)},async maybeSingle(){if(table==='live_orders')return{data:calls.reads.length&&config.changedIntentRows?config.changedIntentRows:config.intentRows??[],error:config.intentError?{message:'fixture-secret'}:null};if(table==='exchange_connections')return{data:config.connectionMissing?null:{id:cid,user_id:uid,exchange_id:'binance',is_testnet:true},error:null};if(config.dbThrow)throw Error('fixture-secret');return{data:config.missing?null:{...row(),...config.row,...(calls.reads.length&&config.changedRow?config.changedRow:{})},error:config.dbError?{message:'fixture-secret'}:null}}}}};
 const stub=(p,exports)=>{const f=require.resolve(p);require.cache[f]={id:f,filename:f,loaded:true,exports};};
 stub(root+'/src/lib/supabase/admin.ts',{async resolveUserId(...args){calls.auth.push(args);if(config.authThrow)throw Error('fixture-secret');return args[0]==='Bearer fixture-owner'?uid:null},getSupabaseAdmin(){return config.noDb?null:db}});
 stub(root+'/src/lib/exchanges/loadCreds.ts',{async loadBinanceCreds(...args){calls.creds.push(args);return{ok:true,exchange:'binance',isTestnetRaw:true,testnet:true,key:'fixture-key',secret:'fixture-secret',...config.creds}}});
@@ -70,4 +70,33 @@ for (const [code,status] of [['CHECKPOINT_CHANGED',409],['CHECKPOINT_RECHECK_UNA
 test('checkpoint API: unverified interrupted receipt remains unavailable',async()=>{
   reset();checkpointRow('ENTERING');config.receiptState='UNVERIFIED';const r=await request();assert.equal(r.status,503);
   assert.equal(r.body.code,'RECEIPTS_UNCONFIRMED');assert.equal(r.body.recoveryComplete,false);assert.equal(r.body.roundTripComplete,false);
+});
+
+function ledgerCheckpoint(){
+  checkpointRow('ENTERING',{client_order_id:null,entry_order_id:null,entry_qty:null,steps:{PREFLIGHT:{state:'PASS'}}});
+  const at=n=>new Date(config.createdAt+n).toISOString();
+  return {id:'dd000000-0000-4000-8000-000000000001',user_id:uid,connection_id:cid,
+    signal_id:'smoke-test:'+id,exchange:'binance',mode:'TESTNET',symbol:'BTCUSDT',side:'BUY',order_type:'MARKET',
+    reduce_only:false,quantity:'0.002',client_order_id:client,status:'SENT',exchange_order_id:null,
+    attempt_count:1,created_at:at(1000),sent_at:at(2000),updated_at:at(3000)};
+}
+test('entry ledger API: lost process metadata is read from the exact persisted order intent',async()=>{
+  reset();config.intentRows=[ledgerCheckpoint()];const r=await request();assert.equal(r.status,200);assert.equal(r.body.code,'RECONCILE_ONLY');
+  assert.equal(r.body.entryQuantitySource,'PERSISTED_ORDER_INTENT');assert.equal(r.body.expectedEntryQuantity,'0.002');
+  assert.equal(r.body.recoveryComplete,false);assert.equal(r.body.mayStartSmoke,false);
+  const q=calls.queries.find(x=>x.table==='live_orders');assert.match(q.select,/quantity::text/);
+  for(const filter of [['user_id',uid],['connection_id',cid],['mode','TESTNET'],['signal_id','smoke-test:'+id]])assert.ok(q.filters.some(x=>JSON.stringify(x)===JSON.stringify(filter)));
+  assert.equal(calls.reads[0].scope.entryClientOrderId,client);assert.equal(calls.reads[0].kind,'interrupted');
+});
+for(const patch of [{user_id:'foreign'},{connection_id:'foreign'},{signal_id:'smoke-test:foreign'},{exchange:'gate'},{mode:'LIVE'},{symbol:'ETHUSDT'},{side:'SELL'},{order_type:'LIMIT'},{reduce_only:true},{quantity:.002},{quantity:'0'},{quantity:'0.000000001'},{client_order_id:'manual'},{id:'bad'},{status:'INTENT'},{sent_at:null},{attempt_count:0},{exchange_order_id:'algo:51'}])test('entry ledger API: unconfirmed intent blocks signer '+JSON.stringify(patch),async()=>{
+  reset();config.intentRows=[{...ledgerCheckpoint(),...patch}];const r=await request();assert.equal(r.status,409);assert.equal(r.body.code,'ENTRY_INTENT_DATA_REQUIRED');assert.equal(calls.creds.length,0);assert.equal(calls.reads.length,0);
+});
+for(const count of [0,2])test('entry ledger API: '+count+' intent rows cannot identify one submission',async()=>{
+  reset();const intent=ledgerCheckpoint();config.intentRows=Array.from({length:count},()=>intent);const r=await request();assert.equal(r.status,409);assert.equal(calls.creds.length,0);
+});
+test('entry ledger API: a recently updated intent remains active',async()=>{
+  reset();config.intentRows=[{...ledgerCheckpoint(),updated_at:new Date(Date.now()-1000).toISOString()}];const r=await request();assert.equal(r.status,409);assert.equal(r.body.code,'LEASE_ACTIVE');assert.equal(calls.creds.length,0);
+});
+test('entry ledger API: changed persisted intent discards signed receipt proof',async()=>{
+  reset();const intent=ledgerCheckpoint();config.intentRows=[intent];config.changedIntentRows=[{...intent,quantity:'0.003'}];const r=await request();assert.equal(r.status,409);assert.equal(r.body.code,'ENTRY_INTENT_CHANGED');assert.equal(r.body.evidence,undefined);
 });

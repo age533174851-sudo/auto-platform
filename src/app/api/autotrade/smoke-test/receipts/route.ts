@@ -5,7 +5,8 @@ import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { loadBinanceCreds } from '@/lib/exchanges/loadCreds';
 import { createBinanceBtcSmokeReadback } from '@/lib/exchanges/binanceFutures';
 import { btcSmokeReceiptIdOf, isBtcSmokeReceiptScope, type BtcReceiptScope } from '@/lib/smoke/binanceBtcSmokeReceipt';
-import { btcSmokeSavedExitTarget, btcSmokeCheckpointVersion, btcSmokeCheckpointPlan } from '@/lib/smoke/binanceBtcSmokeCheckpoint';
+import { btcSmokeSavedExitTarget, btcSmokeCheckpointVersion, btcSmokeCheckpointPlan,
+  btcSmokeEntryIntentOf, btcSmokeEntryIntentVersion } from '@/lib/smoke/binanceBtcSmokeCheckpoint';
 import type { BtcSmokeReadTarget, BtcSmokeInterruptedRead, BtcSmokeReadEvidence } from '@/lib/exchanges/binanceBtcSmokeReadback';
 
 export const dynamic = 'force-dynamic';
@@ -45,12 +46,28 @@ export async function GET(req: NextRequest) {
       || !['LONG', 'SHORT'].includes(row.side)) return fail('BTC_TESTNET_SCOPE_REQUIRED', 409);
     // Required scope for pure intent validation; the signed reader receives the
     // actual raw environment flag from the narrowed credential read below.
-    const requiredScope: BtcReceiptScope = { mode: row.mode, isTestnetRaw: true, symbol: row.symbol,
+    const observedAtMs = Date.now();
+    const readEntryIntent = async () => {
+      const r = await (sb as any).from('live_orders')
+        .select('id,user_id,connection_id,signal_id,exchange,mode,symbol,side,order_type,reduce_only,quantity::text,client_order_id,status,exchange_order_id,attempt_count,created_at,sent_at,updated_at')
+        .eq('user_id', userId).eq('connection_id', row.connection_id).eq('mode', 'TESTNET')
+        .eq('exchange', 'binance').eq('symbol', 'BTCUSDT').eq('signal_id', `smoke-test:${row.id}`).limit(2);
+      if (r.error || !Array.isArray(r.data)) throw new Error('ENTRY_INTENT_UNREADABLE');
+      return r.data.length === 1 ? r.data[0] : null;
+    };
+    let entryIntent: unknown;
+    let intended: ReturnType<typeof btcSmokeEntryIntentOf> = null;
+    if (row.state === 'ENTERING' && row.entry_qty === null && row.entry_order_id == null && choice === 'ENTRY_ONLY') {
+      try { entryIntent = await readEntryIntent(); } catch { return fail('ENTRY_INTENT_UNREADABLE', 503); }
+      intended = btcSmokeEntryIntentOf(row, entryIntent, observedAtMs);
+      if (!intended) return fail('ENTRY_INTENT_DATA_REQUIRED', 409);
+    }
+    const requiredScope: BtcReceiptScope = intended?.scope ?? { mode: row.mode, isTestnetRaw: true, symbol: row.symbol,
       userId, connectionId: row.connection_id, runId: row.id, entryClientOrderId: row.client_order_id,
       entrySide: row.side === 'LONG' ? 'BUY' : 'SELL', expectedQuantity: row.entry_qty,
-      startedAtMs: Date.parse(row.created_at), observedAtMs: Date.now() };
+      startedAtMs: Date.parse(row.created_at), observedAtMs };
     if (!isBtcSmokeReceiptScope(requiredScope)) return fail('ENTRY_INTENT_DATA_REQUIRED', 409);
-    const entryId = row.entry_order_id == null ? null : btcSmokeReceiptIdOf(row.entry_order_id);
+    const entryId = intended ? intended.orderId : row.entry_order_id == null ? null : btcSmokeReceiptIdOf(row.entry_order_id);
     if (row.entry_order_id != null && !entryId) return fail('ENTRY_ORDER_ID_UNCONFIRMED', 409);
     const entry: Extract<BtcSmokeReadTarget, { kind: 'ENTRY' }> = { kind: 'ENTRY', ...(entryId ? { orderId: entryId } : {}) };
     let exit: Exclude<BtcSmokeReadTarget, { kind: 'ENTRY' }> | null = null;
@@ -68,7 +85,7 @@ export async function GET(req: NextRequest) {
     if (interrupted) {
       // An active/invalid checkpoint cannot enter recovery inspection. Check
       // before credentials so it cannot trigger authenticated venue requests.
-      const plan = btcSmokeCheckpointPlan(requiredScope, row, exit ?? undefined);
+      const plan = btcSmokeCheckpointPlan(requiredScope, row, exit ?? undefined, entryIntent);
       if (plan.code !== 'INSPECT_ONLY') return fail(plan.code, 409);
     }
     // This opt-in filters raw TESTNET + Binance + owner in the credential query
@@ -82,7 +99,8 @@ export async function GET(req: NextRequest) {
     let read: { evidence: BtcSmokeReadEvidence; requests: number };
     let checkpoint: Extract<BtcSmokeInterruptedRead, { code: 'RECONCILE_ONLY' }> | null = null;
     if (interrupted) {
-      const inspected = await reader.interrupted(row, readAttempt, exit ?? undefined);
+      const inspected = await reader.interrupted(row, readAttempt, exit ?? undefined,
+        intended ? { snapshot: entryIntent, readCurrent: readEntryIntent } : undefined);
       if (inspected.code !== 'RECONCILE_ONLY') {
         return fail(inspected.code, inspected.code === 'CHECKPOINT_RECHECK_UNAVAILABLE' ? 503 : 409);
       }
@@ -97,12 +115,19 @@ export async function GET(req: NextRequest) {
     if (connection.error) return fail('CONNECTION_RECHECK_UNAVAILABLE', 503);
     if (!connection.data || connection.data.id !== row.connection_id || connection.data.user_id !== userId || connection.data.is_testnet !== true
       || connection.data.exchange_id !== 'binance') return fail('CONNECTION_SCOPE_CHANGED', 409);
+    if (intended) {
+      let latestIntent: unknown;
+      try { latestIntent = await readEntryIntent(); } catch { return fail('ENTRY_INTENT_RECHECK_UNAVAILABLE', 503); }
+      if (btcSmokeEntryIntentVersion(latestIntent) !== intended.version) return fail('ENTRY_INTENT_CHANGED', 409);
+    }
     const state = read.evidence.state;
     return NextResponse.json({
       ok: state !== 'UNVERIFIED',
       code: state === 'UNVERIFIED' ? 'RECEIPTS_UNCONFIRMED' : state === 'PARTIAL' ? 'PARTIAL_RECEIPTS'
         : checkpoint ? 'RECONCILE_ONLY' : exit ? 'ROUND_TRIP_RECEIPTS_VERIFIED' : 'ENTRY_RECEIPT_VERIFIED',
       testId: row.id, symbol: 'BTCUSDT', choice, observedAt: new Date(scope.observedAtMs).toISOString(),
+      expectedEntryQuantity: scope.expectedQuantity,
+      entryQuantitySource: intended ? 'PERSISTED_ORDER_INTENT' : 'SMOKE_FILL_QUANTITY',
       evidence: read.evidence, requests: read.requests,
       roundTripComplete: exit !== null && state === 'VERIFIED',
       positionAndBooksConfirmed: false, protectionConfirmed: false,
