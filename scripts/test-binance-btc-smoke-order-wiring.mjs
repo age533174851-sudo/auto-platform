@@ -11,11 +11,11 @@ registerHooks({ resolve(s,c,next) {
   const start = c.parentURL?.endsWith('/smoke/startAttempt.ts');
   const settle = c.parentURL?.endsWith('/smoke/settleAttempt.ts');
   if ((start||settle) && s === '../exchanges/loadCreds') return next(stub(
-    "export const loadFuturesCreds=async()=>({ok:true,exchange:'binance',key:'fixture',secret:'fixture',testnet:true,isTestnetRaw:true});"),c);
+    "export const loadFuturesCreds=async()=>({ok:true,exchange:'binance',key:'fixture',secret:'fixture',testnet:true,isTestnetRaw:true});export const loadBinanceCreds=loadFuturesCreds;"),c);
   if (start && s === '../risk/killSwitch') return next(stub(
     "export const killSwitchGate=async()=>({allowed:true});"),c);
   if ((start||settle) && s === '../engine/venuePositionOps') return next(stub(
-    "export const readOpenPosition=async()=>globalThis.__btcSmokePos; export const readAllOpenOrdersForSmoke=async()=>globalThis.__btcSmokeAlgo.map(x=>({kind:'ALGO',symbol:x.symbol})); export const readConnectionExposureForSmoke=async()=>({}); export const readProtectiveOrders=async()=>[]; export const cancelExact=async()=>{throw Error('unexpected regular cancellation')}; export const closeSymbolPosition=async(...a)=>globalThis.__btcSmokeClose(...a);"),c);
+    "export const readOpenPosition=async()=>globalThis.__btcSmokePos; export const readAllOpenOrdersForSmoke=async()=>globalThis.__btcSmokeAlgo.map(x=>({kind:'ALGO',symbol:x.symbol})); export const readConnectionExposureForSmoke=async()=>({}); export const readProtectiveOrders=async()=>[]; export const cancelExact=async()=>{throw Error('unexpected regular cancellation')}; export const closeSymbolPosition=async(...a)=>globalThis.__btcSmokeClose(...a);export const prepareSymbolClose=async(...a)=>globalThis.__btcSmokePrepare(...a);export const sendSymbolClose=async(...a)=>globalThis.__btcSmokeSend(...a);"),c);
   if (settle && s === '../ledger/writeLedger') return next(stub(
     "export const recordLedgerEvent=async()=>{};"),c);
   if (entry && s === '../exchanges/futuresExec') return next(stub(
@@ -33,7 +33,7 @@ registerHooks({ resolve(s,c,next) {
 const {executeOrder} = await import('../src/lib/engine/orderExecutor.ts');
 const {startAttempt} = await import('../src/lib/smoke/startAttempt.ts');
 const {settleAttempt} = await import('../src/lib/smoke/settleAttempt.ts');
-const {placeFuturesOrder} = await import('../src/lib/exchanges/binanceFutures.ts');
+const {placeFuturesOrder,sendPreparedClose} = await import('../src/lib/exchanges/binanceFutures.ts');
 const market = 62000;
 const baseArgs = {userId:'user',connectionId:'fixture', signalId:'smoke-test:fixture',clientOrderId:'smo-abcdef5678BTCUSDE0',
   exchange:'binance',mode:'TESTNET',apiKey:'fixture',apiSecret:'fixture',source:'MANUAL',
@@ -54,36 +54,38 @@ function ledger(actions) {
   }};
 }
 function smokeDb(actions, persistOk) {
-  const localOrders=ledger(actions), id='abcdef5678-0000-0000-0000-000000000001';
-  let smoke=null;
-  return { from(table) {
-    if (table==='live_orders') return localOrders.from(table);
-    assert.equal(table,'smoke_tests');
-    return { insert(x){smoke={...x,id};return this},
-      update(x){
-        if(x.steps?._binanceBtcAlgo && !x.state) {
-          actions.push(['persist-intent',structuredClone(x.steps._binanceBtcAlgo)]);
-          if(!persistOk) {this.denied=true;return this;}
-        }
-        smoke={...smoke,...structuredClone(x)};return this;
-      },eq(){return this},select(){return this},order(){return this},limit(){return this},
-      single:async()=>({data:smoke}), maybeSingle(){return {data:this.denied?null:smoke};},
-      then(a,b){return Promise.resolve({data:smoke?[smoke]:[]}).then(a,b);}
+  const localOrders=ledger(actions),id='abcdef5678-0000-0000-0000-000000000001';let smoke=null;
+  return{from(table){
+    if(table==='live_orders')return localOrders.from(table);assert.equal(table,'smoke_tests');
+    let patch=null,cast=false;const filters=[];
+    const execute=async()=>{
+      if(patch){
+        const matches=filters.every(([k,v])=>k==='steps'?JSON.stringify(smoke.steps)===JSON.stringify(JSON.parse(v)):smoke[k]==null?v===null:k==='entry_qty'?String(smoke[k])===String(v):smoke[k]===v);
+        if(!matches)return{data:null,error:null};
+        if(patch.steps?._binanceBtcAlgo&&!patch.state&&!patch.steps._btcSmokeCloseIntent){actions.push(['persist-intent',structuredClone(patch.steps._binanceBtcAlgo)]);if(!persistOk)return{data:null,error:null};}
+        if(patch.steps?._btcSmokeCloseIntent&&!smoke.steps?._btcSmokeCloseIntent)actions.push(['persist-close-intent',structuredClone(patch.steps._btcSmokeCloseIntent)]);
+        smoke={...smoke,...structuredClone(patch)};
+      }
+      const out=structuredClone(smoke);if(out&&cast&&out.entry_qty!=null)out.entry_qty=String(out.entry_qty);
+      return{data:out,error:null};
     };
-  }, get row(){return smoke;} };
+    return{insert(x){smoke={...x,id,created_at:new Date().toISOString(),updated_at:new Date().toISOString(),closed_at:null,settle_claimed_at:null};return this;},update(x){patch=x;return this;},eq(k,v){filters.push([k,v]);return this;},is(k,v){filters.push([k,v]);return this;},select(f){cast=!!f?.includes('entry_qty::text');return this;},order(){return this;},limit(){return this;},single:execute,maybeSingle:execute,then(a,b){return execute().then(r=>({...r,data:r.data?[r.data]:[]})).then(a,b);}};
+  },get row(){return structuredClone(smoke);},claim(){const at=new Date().toISOString();smoke={...smoke,state:'CLOSING',settle_claimed_at:at};return at;}};
 }
 async function scenario(t, {persistOk=true,hedge=false,fillAck=true,wrongFillOwner=false,viaStart=false,viaSettle=false}={}) {
   const prior=globalThis.fetch, actions=[], algo=[];
   let marketOrders=0, placed=null;
   globalThis.__btcSmokePos={ok:true,found:false,qty:0,side:null};
   globalThis.__btcSmokeAlgo=algo;
+  globalThis.__btcSmokePrepare=async(v,symbol,side,idFor)=>{const quantity=globalThis.__btcSmokePos.qty,clientOrderId=idFor(quantity);return{code:'READY',prepared:{venue:'binance',symbol,positionSide:side,quantity,orderSide:'SELL',reduceOnly:true,observedQty:quantity,clientOrderId,positionMode:'ONE_WAY',inner:{symbol,side:'SELL',quantity,fullClose:true,observedQty:quantity,observedSide:side,clientOrderId,reason:'fixture'}}};};
+  globalThis.__btcSmokeSend=async(v,p)=>{const r=await sendPreparedClose('fixture','fixture',p.inner,true);return{attempted:true,ok:r.success,error:r.success?null:r.message};};
   globalThis.__btcSmokeClose=async()=>{
     const r=await placeFuturesOrder('fixture','fixture',{
       symbol:'BTCUSDT',side:'SELL',type:'MARKET',quantity:globalThis.__btcSmokePos.qty,reduceOnly:true,
       clientOrderId:'smo-abcdef5678BTCUSDX0'},true);
     return {attempted:true,ok:r.success,error:r.success?null:r.message};
   };
-  t.after(()=>{globalThis.fetch=prior;delete globalThis.__btcSmokePos;delete globalThis.__btcSmokeAlgo;delete globalThis.__btcSmokeClose});
+  t.after(()=>{globalThis.fetch=prior;delete globalThis.__btcSmokePos;delete globalThis.__btcSmokeAlgo;delete globalThis.__btcSmokeClose;delete globalThis.__btcSmokePrepare;delete globalThis.__btcSmokeSend});
   globalThis.fetch=async (url, opts={}) => {
     const u=new URL(url), q=u.searchParams, method=opts.method??'GET', path=u.pathname;
     assert.equal(u.origin,'https://demo-fapi.binance.com');
@@ -113,7 +115,7 @@ async function scenario(t, {persistOk=true,hedge=false,fillAck=true,wrongFillOwn
         globalThis.__btcSmokePos={ok:true,found:true,qty:Number(d.executedQty),side:'LONG'};
         return reply(fillAck?d:{...d,status:'NEW',executedQty:'0',avgPrice:'0'});
       }
-      assert.equal(q.get('reduceOnly'),'true');
+      assert.equal(q.get('reduceOnly'),'true');assert.equal(q.get('newClientOrderId'),'smo-abcdef5678BTCUSDX0');
       globalThis.__btcSmokePos={ok:true,found:false,qty:0,side:null};
       return reply(d);
     }
@@ -135,7 +137,7 @@ async function scenario(t, {persistOk=true,hedge=false,fillAck=true,wrongFillOwn
     const db=smokeDb(actions,persistOk);
     const r=await startAttempt(db,{userId:'user',connectionId:'fixture',symbol:'BTCUSDT',side:'LONG',
       marginUsd:62,leverage:5,holdMin:5,source:'GITHUB_DISPATCH'});
-    const close=viaSettle&&r.ok ? await settleAttempt(db,db.row) : null;
+    let close=null;if(viaSettle&&r.ok){const row=db.row,claimedAt=db.claim();close=await settleAttempt(db,row,{claimedAt});}
     return {r,actions,algo,marketOrders,row:db.row,close};
   }
   const r=await executeOrder(ledger(actions),{...baseArgs,btcSmokeAlgo:{isTestnetRaw:true,persist:async rec=>{
@@ -199,6 +201,9 @@ test('actual start and settle use the same persisted Algo identity through readb
   assert.equal(x.row.steps.POSITION_ZERO.state,'PASS');
   assert.equal(x.row.steps.ORDERS_ZERO.state,'PASS');
   assert.equal(x.marketOrders,2);
+  const journal=x.actions.findIndex(y=>y[0]==='persist-close-intent');
+  const closeSend=x.actions.findIndex(y=>y[0]==='POST'&&y[1]==='/fapi/v1/order'&&y[2].reduceOnly==='true');
+  assert.ok(journal>=0&&journal<closeSend);assert.equal(x.row.steps._btcSmokeCloseIntent.clientOrderId,'smo-abcdef5678BTCUSDX0');
   assert.equal(x.algo.length,0);
   assert.deepEqual(x.actions.filter(y=>y[0]==='DELETE').map(y=>y[2].algoId),['101','102']);
 });

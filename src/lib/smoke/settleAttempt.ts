@@ -21,6 +21,7 @@ import { orphanCleanupPlan, cleanupOutcome, residualVerdict, ownedClientOrderId,
 import { ownedOrderIds, cancelLedger } from '../engine/protectionLedger';
 import { cancelCompletion, type CancelCompletion } from './cancelRun';
 import type { SmokeAlgoRef, SmokeAlgoSpec } from '../exchanges/binanceBtcSmokeAlgo';
+import { recordBtcSmokeCloseIntent, saveBtcSmokeCloseOutcome } from './binanceBtcSmokeCloseIntent';
 
 const step = (state: string, note: string) => ({ state, note: String(note ?? '').slice(0, 400) });
 
@@ -28,6 +29,8 @@ const step = (state: string, note: string) => ({ state, note: String(note ?? '')
 export type SettlePhase = 'CLOSING' | 'CLEANING_PROTECTION';
 
 export interface SettleOptions {
+  /** The exact successful CLOSING claim, required only by scoped BTC Algo attempts. */
+  claimedAt?: string;
   /**
    * 사람이 "지금 테스트 종료"를 눌러 부른 것인가.
    *
@@ -74,6 +77,7 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
     : step('PASS', `${row.hold_min}분 유지 완료`);
 
   const patch: Record<string, any> = {};
+  let closeFence: Record<string, any> | null = null;
   const taggedAlgo = Object.prototype.hasOwnProperty.call(steps, '_binanceBtcAlgo');
   const algo = steps._binanceBtcAlgo;
   const taggedEntryId = taggedAlgo ? ownedClientOrderId({
@@ -90,13 +94,21 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
   const phase = async (p: SettlePhase) => {
     try { await opts.onPhase?.(p); } catch { /* 표시가 실패해도 청산은 계속한다 */ }
   };
+  const blocked = (reason: string): SettleResult => ({ id: row.id, symbol: row.symbol ?? null,
+    verdict: 'UNKNOWN', reason, evidence,
+    completion: opts.cancel ? cancelCompletion({ positionZero: null }) : null });
 
   try {
-    const { loadFuturesCreds } = await import('../exchanges/loadCreds');
+    const { loadFuturesCreds, loadBinanceCreds } = await import('../exchanges/loadCreds');
     const ops = await import('../engine/venuePositionOps');
 
-    const creds = await loadFuturesCreds(sb, row.user_id, row.connection_id);
+    if (taggedAlgo && (row.mode !== 'TESTNET' || row.symbol !== 'BTCUSDT'
+      || !taggedEntryId || row.client_order_id !== taggedEntryId)) return blocked('BTC_CLOSE_SCOPE_UNCONFIRMED');
+    const creds = taggedAlgo
+      ? await loadBinanceCreds(sb, row.user_id, row.connection_id, { testnetOnly: true })
+      : await loadFuturesCreds(sb, row.user_id, row.connection_id);
     if (!creds.ok) {
+      if (taggedAlgo) return blocked('BTC_CLOSE_CREDENTIALS_UNCONFIRMED');
       // **자격증명을 못 읽으면 닫을 수가 없다.** 이건 UNKNOWN이지
       // "닫았다"가 아니다. HOLDING으로 되돌려 다음 주기에 다시 시도한다.
       steps.CLOSE = step('UNKNOWN', `거래소 자격증명을 읽지 못했습니다: ${(creds as any).message}`);
@@ -128,7 +140,22 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
     await phase('CLOSING');
     const closeT0 = Date.now();
     const before = await ops.readOpenPosition(venue, row.symbol);
-    const closeRes = await ops.closeSymbolPosition(venue, row.symbol, before.side ?? row.side);
+    let closeRes: Awaited<ReturnType<typeof ops.closeSymbolPosition>>;
+    if (taggedAlgo) {
+      const p = await ops.prepareSymbolClose(venue, row.symbol, row.side,
+        () => protectiveClientOrderId(taggedEntryId!, 'EXIT'));
+      if (p.code !== 'READY' && p.code !== 'ALREADY_FLAT') return blocked('BTC_CLOSE_PREPARATION_UNCONFIRMED');
+      if (p.code === 'READY' && !p.prepared) return blocked('BTC_CLOSE_PREPARATION_UNCONFIRMED');
+      const journal = await recordBtcSmokeCloseIntent(sb, row, opts.claimedAt,
+        p.code === 'READY' ? p.prepared : null, steps);
+      if (journal.ok === false) return blocked(journal.code);
+      closeFence = journal.fence;
+      if (Object.prototype.hasOwnProperty.call(journal.fence.steps, '_btcSmokeCloseIntent')) {
+        steps._btcSmokeCloseIntent = journal.fence.steps._btcSmokeCloseIntent;
+      }
+      closeRes = journal.prepared ? await ops.sendSymbolClose(venue, journal.prepared)
+        : { attempted: false, ok: true, error: null };
+    } else closeRes = await ops.closeSymbolPosition(venue, row.symbol, before.side ?? row.side);
     const after = await ops.readOpenPosition(venue, row.symbol);
     const closeMs = Date.now() - closeT0;
     // 마감 시각으로부터 얼마나 늦게 닫혔는가. **못 읽으면 null이다.**
@@ -364,7 +391,11 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
   const verdict = opts.cancel ? (completion!.ok ? 'CANCELLED' : 'FAIL') : v.code;
   const reason = opts.cancel ? completion!.reason : v.reason;
 
-  await save(sb, row.id, { ...patch, state, steps, verdict, reason });
+  if (taggedAlgo) {
+    if (!closeFence || !await saveBtcSmokeCloseOutcome(sb, closeFence, { ...patch, state, steps, verdict, reason })) {
+      return blocked('BTC_CLOSE_OUTCOME_UNCONFIRMED');
+    }
+  } else await save(sb, row.id, { ...patch, state, steps, verdict, reason });
   return { id: row.id, symbol: row.symbol ?? null, verdict, reason, evidence, completion };
 }
 
