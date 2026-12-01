@@ -1,5 +1,6 @@
 // src/app/api/crypto/route.ts — Binance public ticker (no key needed)
 import { NextRequest, NextResponse } from 'next/server';
+import { parseTicker24h } from '@/lib/trading/streamEndpoints';
 export const dynamic = 'force-dynamic';
 
 const KRW_FALLBACK = 1375;
@@ -62,7 +63,8 @@ export async function GET(req: NextRequest) {
         } else {
           const usd = parseFloat(t.lastPrice);
           data.push({ ...coin, price: Math.round(usd*krw), priceUsd: +usd.toFixed(6),
-            change24h: +parseFloat(t.priceChangePercent).toFixed(2),
+            // MINI 응답에는 priceChangePercent가 없다 — 시가·현재가로 낸다.
+            change24h: (() => { const c = parseTicker24h(t)?.changePct; return c == null ? null : +c.toFixed(2); })(),
             volume24h: +parseFloat(t.quoteVolume).toFixed(0), category:'crypto', status:'live' });
         }
       }
