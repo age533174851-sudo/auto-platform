@@ -1,21 +1,6 @@
 #!/usr/bin/env node
-// 오프라인 탐침 — Anthropic 이 "생각만 하고 본문을 못 낸" 응답을 버리지
-// 않고 토큰 예산을 올려 다시 묻는지 본다. 실제 API 호출·자격증명·운영
-// 변경 없음.  사용: node --test scripts/test-council-anthropic-budget.mjs
-//
-// 왜 이 탐침이 있는가 — 실제로 회차가 통째로 날아갔다
-// ────────────────────────────────────────────────────
-// 2026-12-01T01:56Z 실행(run 46557302240, head e069b158) 로그:
-//
-//     [warn] ANTHROPIC 빈 응답 (stop_reason=max_tokens, blocks=thinking)
-//     [council] 실패로 끝냅니다 — 남긴 댓글 0건
-//     [info] R1 댓글이 없어 R2를 건너뜁니다.
-//
-// `blocks=thinking`은 모델이 생각 블록만 내고 본문(text) 블록을 못 냈다는
-// 뜻이다. `max_tokens: 3000`을 생각에 다 썼다. 그때 코드는 빈 문자열을
-// **조용히** 돌려줬고, 그래서 재시도도 없었고 회차가 의견 0건으로 끝났다.
-//
-// 3000 토큰을 쓰고 결과가 0자이면 그건 아끼는 것이 아니다.
+// Offline production-script probe. Retries preserve the request ceiling and
+// share the full R1/R2 reservation cap. No real credentials or provider calls.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -24,7 +9,7 @@ import vm from 'node:vm';
 import { isTransientError, withRetry } from './lib/ai-retry.mjs';
 import { councilOutcome } from './lib/council-outcome.mjs';
 
-const sourcePath = fileURLToPath(new URL('./ai-issue-council.mjs', import.meta.url));
+const sourcePath = process.env.COUNCIL_OFFLINE_SOURCE || fileURLToPath(new URL('./ai-issue-council.mjs', import.meta.url));
 const source = readFileSync(sourcePath, 'utf8');
 
 // 프로브는 지역 모듈 경계만 주입한다. 스크립트에 새 import 가 생기면 이
@@ -57,7 +42,10 @@ const head = 'e069b158bd4f6c44460cb9e52ce42ca4d2cbab5a';
  * ANTHROPIC 하나만 켜고 회차를 돌린다.
  * @param replies `/v1/messages` 응답을 순서대로 돌려주는 배열
  */
-async function observe(replies) {
+async function observe(replies, overrides = {}, modelDelayMs = 0) {
+  let clockNow = Date.now();
+  class FixtureDate extends Date { static now() { return clockNow; } }
+  let discoveries = 0;
   const posted = [];
   const budgets = [];
   const logs = [];
@@ -65,6 +53,7 @@ async function observe(replies) {
     EVENT_NAME: 'workflow_dispatch', GITHUB_REPOSITORY: 'fixture/repo',
     ISSUE_NUMBER: '724', BASE_BRANCH: 'main', GITHUB_TOKEN: 'fixture-github-only',
     ANTHROPIC_API_KEY: 'fixture-anthropic-only', ANTHROPIC_MODEL: 'fixture-claude',
+    ...overrides,
   };
   const response = data => (
     data && typeof data.__status === 'number'
@@ -92,9 +81,12 @@ async function observe(replies) {
       }
       if (url.pathname === `${base}/pulls` && method === 'GET') return response([]);
     }
+    if (url.origin === 'https://api.anthropic.com' && url.pathname === '/v1/models' && method === 'GET') { discoveries++; clockNow += modelDelayMs; return response({data:[{id:'fixture-claude'}]}); }
     if (url.origin === 'https://api.anthropic.com' && url.pathname === '/v1/messages' && method === 'POST') {
       budgets.push(JSON.parse(options.body).max_tokens);
       const next = replies[Math.min(budgets.length - 1, replies.length - 1)];
+      clockNow += next?.__advanceMs || 0;
+      if (next?.__timeout) { const error = new Error("fixture timeout"); error.name = "TimeoutError"; throw error; }
       return response(next);
     }
     throw new Error(`탐침이 모르는 주소: ${method} ${address}`);
@@ -103,29 +95,26 @@ async function observe(replies) {
   const context = vm.createContext({
     ...injected, fetch, URL, console: { log: (...a) => logs.push(a.join(' ')) },
     process: { env, exit: () => {}, argv: ['node', 'ai-issue-council.mjs'] },
-    setTimeout, clearTimeout, AbortSignal, Date, JSON, Math, Number, String, Boolean,
+    setTimeout: callback => { callback(); return 0; }, clearTimeout() {}, AbortSignal, Date: FixtureDate, JSON, Math, Number, String, Boolean,
     Array, Object, Error, RegExp, Promise, encodeURIComponent, decodeURIComponent,
   });
   try {
     await vm.runInContext(executable, context, { filename: 'ai-issue-council.mjs' });
   } catch { /* main() 이 실패로 끝낼 수 있다 — 관측값으로 판단한다 */ }
-  // main() 이 비동기라 끝날 때까지 한 틱 이상 기다린다.
-  for (let i = 0; i < 40 && budgets.length === 0; i += 1) await new Promise(r => setTimeout(r, 25));
-  await new Promise(r => setTimeout(r, 50));
-  return { posted, budgets, logs };
+  return { posted, budgets, logs, discoveries };
 }
 
 const thinkingOnly = { content: [{ type: 'thinking', thinking: '…' }], stop_reason: 'max_tokens' };
 const realAnswer = { content: [{ type: 'text', text: 'Offline Claude fixture opinion' }], stop_reason: 'end_turn' };
 const emptyEndTurn = { content: [], stop_reason: 'end_turn' };
 
-test('★ 생각만 하고 본문을 못 내면 예산을 올려 다시 묻는다', async () => {
+test('thinking-only retries within the same ceiling', async () => {
   const { budgets } = await observe([thinkingOnly, realAnswer]);
   assert.ok(budgets.length >= 2,
     `한 번 비었다고 버렸다 — 호출 ${budgets.length}회 (예산 ${budgets.join(', ')})`);
-  assert.ok(budgets[1] > budgets[0],
-    `다시 물었지만 예산이 그대로다: ${budgets.join(' -> ')}`);
-  assert.equal(budgets[1], budgets[0] * 2, `예산이 두 배가 아니다: ${budgets.join(' -> ')}`);
+  assert.ok(budgets[1] <= budgets[0],
+    `재시도가 요청 상한을 올렸다: ${budgets.join(' -> ')}`);
+  assert.equal(budgets[1], budgets[0], `재시도가 요청 상한을 바꿨다: ${budgets.join(' -> ')}`);
 });
 
 test('★ 예전 상한 3000 으로 되돌아가지 않았다', async () => {
@@ -178,4 +167,55 @@ test('예산 상한은 환경변수로 바꿀 수 있고 천장이 있다', () =
     '예산을 환경변수로 못 바꾼다');
   assert.match(source, /COUNCIL_ANTHROPIC_MAX_TOKENS_CAP\b/,
     '예산 천장이 없다 — 재시도가 무한정 올린다');
+});
+
+const configured = { COUNCIL_ANTHROPIC_MAX_TOKENS: '6000' };
+test('configured 6000 applies to both rounds without implicit 8000 floor', async () => {
+  const r = await observe([realAnswer], configured);
+  assert.deepEqual(r.budgets, [6000,6000]); assert.equal(r.posted.length,2);
+});
+test('503 retries preserve the same max_tokens and reserve the entire round', async () => {
+  const r = await observe([{__status:503},realAnswer], configured);
+  assert.deepEqual(r.budgets,[6000,6000]);assert.ok(r.budgets.reduce((a,b)=>a+b,0)<=12000);
+});
+test('thinking-only output cannot exhaust 8+16+32k or reset for R2', async () => {
+  const r=await observe([thinkingOnly], configured);
+  assert.deepEqual(r.budgets,[6000,6000]); assert.equal(r.posted.length,0);
+});
+test('text at max_tokens is not a complete opinion',async()=>{
+  const r=await observe([{content:[{type:'text',text:'TRUNCATED_FIXTURE'}],stop_reason:'max_tokens'},realAnswer],configured);
+  assert.ok(r.posted.length>0);assert.equal(r.posted.some(b=>b.includes('TRUNCATED_FIXTURE')),false);
+  assert.ok(r.budgets.reduce((a,b)=>a+b,0)<=12000);
+});
+test('404 rediscovery shares token and request caps; no hidden second message attempt',async()=>{
+  const r=await observe([{__status:404}],{...configured,COUNCIL_ANTHROPIC_ROUND_TOKENS:'16000'});
+  assert.deepEqual(r.budgets,[6000,6000,4000]);assert.ok(r.budgets.length+r.discoveries<=6);assert.equal(r.discoveries,2);assert.equal(r.posted.length,0);
+});
+test('timeout keeps its reservation and cannot reset the round budget',async()=>{
+  const r=await observe([{__timeout:true}],configured);assert.deepEqual(r.budgets,[6000,6000]);assert.equal(r.posted.length,0);
+});
+test('R2 uses only the remaining round reservation',async()=>{
+  const r=await observe([realAnswer],{COUNCIL_ANTHROPIC_ROUND_TOKENS:'10000'});assert.deepEqual(r.budgets,[8000,2000]);assert.equal(r.posted.length,2);
+});
+test('legacy CAP can lower the per-request limit, never raise it on retry',async()=>{
+  const r=await observe([realAnswer],{COUNCIL_ANTHROPIC_MAX_TOKENS_CAP:'4000'});assert.deepEqual(r.budgets,[4000,4000]);
+});
+for(const value of ['NaN','Infinity','-1','0','1.5','null','9000'])test('invalid maximum fails before model discovery/messages: '+value,async()=>{
+  const r=await observe([realAnswer],{ANTHROPIC_MODEL:'',COUNCIL_ANTHROPIC_MAX_TOKENS:value});assert.deepEqual(r.budgets,[]);assert.equal(r.discoveries,0);assert.equal(r.posted.length,0);
+});
+for(const [name,value]of [['COUNCIL_ANTHROPIC_MAX_TOKENS_CAP','NaN'],['COUNCIL_ANTHROPIC_ROUND_TOKENS','Infinity'],['COUNCIL_ANTHROPIC_ROUND_TOKENS','16001']])test('invalid cap fails closed: '+name+value,async()=>{
+  const r=await observe([realAnswer],{ANTHROPIC_MODEL:'',[name]:value});assert.deepEqual(r.budgets,[]);assert.equal(r.discoveries,0);
+});
+
+test('elapsed round deadline includes a timed-out generation',async()=>{
+ const r=await observe([{__timeout:true,__advanceMs:240001}],configured);assert.deepEqual(r.budgets,[6000]);assert.equal(r.posted.length,0);
+});
+test('elapsed round deadline includes model discovery',async()=>{
+ const r=await observe([realAnswer],{...configured,ANTHROPIC_MODEL:''},240001);assert.deepEqual(r.budgets,[]);assert.equal(r.discoveries,1);
+});
+test('initial discovery and repeated 404 stay inside six requests total',async()=>{
+ const r=await observe([{__status:404}],{...configured,ANTHROPIC_MODEL:'',COUNCIL_ANTHROPIC_ROUND_TOKENS:'16000'});assert.deepEqual(r.budgets,[6000,6000,4000]);assert.equal(r.discoveries+r.budgets.length,6);
+});
+test('403 is permanent and never causes discovery/retry',async()=>{
+ const r=await observe([{__status:403}],configured);assert.deepEqual(r.budgets,[6000]);assert.equal(r.discoveries,0);assert.equal(r.posted.length,0);
 });
