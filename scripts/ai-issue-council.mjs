@@ -14,9 +14,11 @@ const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || "";
 
 const rawGeminiModel = (process.env.GEMINI_MODEL || "").trim();
+const GEMINI_DEFAULT_MODEL = "gemini-3.8-flash";
+const GEMINI_OVERLOAD_FALLBACK = "gemini-3.5-flash-lite";
 let geminiModel =
   !rawGeminiModel || rawGeminiModel === "gemini-2.5-flash"
-    ? "gemini-3.8-flash"
+    ? GEMINI_DEFAULT_MODEL
     : rawGeminiModel;
 
 const OPENAI_MODEL = (process.env.OPENAI_MODEL || "gpt-4.1-mini").trim();
@@ -140,30 +142,32 @@ async function requestGemini(model, system, user) {
 }
 
 async function callGemini(system, user) {
-  // **일시 장애는 지수 백오프로 다시 부른다.** 전에는 `HTTP 503`만 보고
-  // 고정 3초·1회였다. 타임아웃(`TimeoutError`)은 그 문자열 검사에 걸리지
-  // 않아 **재시도 없이 실패**했고, 혼잡이 3초를 넘으면 그대로 끝났다.
-  // 판정과 백오프는 `lib/ai-retry.mjs` 한 곳에 있다.
-  const noteRetry = ({ attempt, delayMs, error }) => {
-    const why = redact(String(error?.message || error?.name || error)).slice(0, 140);
-    console.log(`[info] GEMINI(${geminiModel}) 일시 장애 ${attempt}차 — ${delayMs}ms 후 재시도: ${why}`);
-  };
+  let model = geminiModel;
+  const requestWithRetry = () => withRetry(() => requestGemini(model, system, user), {
+    attempts: RETRY_ATTEMPTS,
+    baseMs: RETRY_BASE_MS,
+    sleep,
+    onRetry: ({ attempt, delayMs, error }) => {
+      const why = redact(String(error?.message || error?.name || error)).slice(0, 140);
+      const failedModel = model;
+      // 혼잡이 계속되면 마지막 재시도를 Flash-Lite에 사용한다.
+      if (model === GEMINI_DEFAULT_MODEL && /^HTTP 503:/.test(why) && attempt === Math.floor(RETRY_ATTEMPTS) - 1) {
+        model = GEMINI_OVERLOAD_FALLBACK;
+      }
+      console.log(`[info] GEMINI(${failedModel}) 일시 장애 ${attempt}차 — ${delayMs}ms 후 ${model} 재시도: ${why}`);
+    },
+  });
+  let text;
   try {
-    return await withRetry(() => requestGemini(geminiModel, system, user), {
-      attempts: RETRY_ATTEMPTS, baseMs: RETRY_BASE_MS, sleep, onRetry: noteRetry,
-    });
+    text = await requestWithRetry();
   } catch (e) {
-    // 모델이 없는 것(404)은 일시 장애가 아니다 — 다시 걸어도 같은 답이
-    // 온다. 쓸 수 있는 모델을 다시 고르고 그쪽으로 한 번 간다.
-    if (String(e.message || "").includes("HTTP 404")) {
-      await resolveGeminiModel();
-      return await withRetry(() => requestGemini(geminiModel, system, user), {
-        attempts: RETRY_ATTEMPTS, baseMs: RETRY_BASE_MS, sleep, onRetry: noteRetry,
-      });
-    }
-    // 영구 오류(400·401·403 …)는 그대로 던진다. 재시도는 원인을 가린다.
-    throw e;
+    // 원래 모델의 404만 모델 검색으로 복구한다. 마지막 재시도의 404는 그대로 남긴다.
+    if (model !== geminiModel || !/^HTTP 404:/.test(String(e?.message))) throw e;
+    model = await resolveGeminiModel();
+    text = await requestWithRetry();
   }
+  if (text) geminiModel = model;
+  return text;
 }
 
 async function callOpenAI(system, user) {
