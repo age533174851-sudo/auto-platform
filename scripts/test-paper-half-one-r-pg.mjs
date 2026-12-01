@@ -71,8 +71,33 @@ test('native PG: ten +1R slots survive cumulative half fills, cancellation, proc
    s=await load(id);assert.equal(s.closed,true);assert.equal(s.sleeve.positions.SYNTHETIC??0,0);assert.equal(s.protections.length,0);assert.ok(s.sleeve.fees>0);
   }
   assert.equal(halves,10);assert.equal(failures,1);if(restartCommand())assert.equal(databaseRestarts,1);
-  const count=Number(q('SELECT count(*) FROM adaptive_slots')[0]);assert.equal(count,10);
-  console.log(JSON.stringify({provenance:'SYNTHETIC_FIXTURE',persistedIndependentSlots:10,newNodeProcessReloads:10,databaseRestarts,actualHalfTargetsFilled:halves,
+  const cancellationRaces=[];
+  for(const terminalFirst of [false,true]){
+   const id='pg-cancel-race-'+Number(terminalFirst),initial=fresh(id,10000,f.at,f.entry,f.stop,'ADAPTIVE',H.id);
+   q('INSERT INTO adaptive_slots VALUES('+lit(id)+',0,'+lit(JSON.stringify(initial))+'::jsonb)');
+   let d=await reserve(id,frame(0),store);await commit(id,receipt(d.state),store);
+   d=await reserve(id,frame(0),store);await commit(id,receipt(d.state),store);
+   d=await reserve(id,frame(1,105),store);assert.equal(d.decision.kind,'TAKE_HALF');
+   const pending=d.state,goal=pending.halfTake.target;
+   const partial=receipt(pending,{status:'PARTIAL',filled:1});partial.fee=partial.averagePrice*.0005;
+   const terminal=receipt(pending,{status:'CANCELLED'});
+   const ordered=terminalFirst?[terminal,partial]:[partial,terminal];
+   const outcomes=await Promise.all(ordered.map(report=>commit(id,report,store)));
+   assert.equal(outcomes.filter(x=>x.code==='CAS_CONFLICT').length,1);
+   let saved=await load(id);
+   if(!terminalFirst){
+    assert.equal(saved.halfTake.filled,1);assert.equal(saved.partialTaken,false);
+    assert.equal((await commit(id,terminal,store)).code,'STALE_REPORT');
+    await commit(id,{...terminal,expectedVersion:saved.version},store);
+   }else assert.equal((await commit(id,{...partial,expectedVersion:saved.version},store)).code,'STALE_REPORT');
+   saved=await load(id);assert.equal(saved.halfTake.filled,goal);assert.equal(saved.partialTaken,true);
+   assert.equal(saved.sleeve.positions.SYNTHETIC,goal);assert.ok(Math.abs(saved.sleeve.fees-pending.sleeve.fees-terminal.fee)<1e-12);
+   assert.equal((await commit(id,terminal,store)).code,'DUPLICATE_REPORT');assert.deepEqual(await load(id),saved);
+   d=await reserve(id,frame(1,105),store);assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.quantity,goal);
+   cancellationRaces.push({terminalFirst,confirmedHalf:goal,residual:goal,duplicateCredits:0});
+  }
+  const count=Number(q('SELECT count(*) FROM adaptive_slots')[0]);assert.equal(count,12);
+  console.log(JSON.stringify({provenance:'SYNTHETIC_FIXTURE',persistedIndependentSlots:12,cancellationRaces,newNodeProcessReloads:10,databaseRestarts,actualHalfTargetsFilled:halves,
    unusableFactsProtectionAndExits:10,protectionFailure:failures,flat:10,ownedProtectionCleanup:10,duplicateCredits:0,productionWrites:0,operatingV2TenSlots:false}));
  }finally{dropScratchDb(target,db);}
 });

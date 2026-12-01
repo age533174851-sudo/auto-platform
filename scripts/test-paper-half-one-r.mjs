@@ -208,3 +208,29 @@ for(const factsAt of [NaN,undefined,f.at+86400000]){
   assert.equal(a.stop,breakEven(before));assert.equal(a.sleeve.fees,before.sleeve.fees);
  });
 }
+
+for(const terminalFirst of [false,true])test(`cancel/fill CAS race preserves final cumulative half (${terminalFirst?'terminal':'partial'} first)`,async()=>{
+ const initial=decide(opened(),profit(opened())).state;
+ let snapshot=clone(initial);
+ const store={async load(){return clone(snapshot);},async compareAndSwap(id,version,next){
+  if(snapshot.id!==id||snapshot.version!==version)return false;snapshot=clone(next);return true;}};
+ const partial=report(initial,{status:'PARTIAL',filled:1});partial.fee=partial.averagePrice*P.feeRate;
+ // This terminal cancellation confirms the final cumulative quantity, including
+ // fills that raced with cancellation. A cancel request alone is not a receipt.
+ const terminal=report(initial,{status:'CANCELLED'}),goal=initial.halfTake.target;
+ const ordered=terminalFirst?[terminal,partial]:[partial,terminal];
+ const r=await Promise.all(ordered.map(receipt=>commit(initial.id,receipt,store)));
+ assert.equal(r.filter(x=>x.code==='CAS_CONFLICT').length,1);
+ if(!terminalFirst){
+  assert.equal(snapshot.halfTake.filled,1);assert.equal(snapshot.partialTaken,false);
+  assert.equal((await commit(initial.id,terminal,store)).code,'STALE_REPORT');
+  await commit(initial.id,{...terminal,expectedVersion:snapshot.version},store);
+ }else assert.equal((await commit(initial.id,{...partial,expectedVersion:snapshot.version},store)).code,'STALE_REPORT');
+ assert.equal(snapshot.halfTake.filled,goal);assert.equal(snapshot.partialTaken,true);
+ assert.equal(snapshot.sleeve.positions.SYNTHETIC,goal);
+ assert.ok(Math.abs(snapshot.sleeve.fees-initial.sleeve.fees-terminal.fee)<1e-12);
+ const durable=clone(snapshot);assert.equal((await commit(initial.id,terminal,store)).code,'DUPLICATE_REPORT');
+ assert.deepEqual(snapshot,durable);
+ const d=decide(clone(snapshot),profit(snapshot,2));assert.equal(d.decision.kind,'MOVE_STOP');
+ assert.equal(d.decision.intent.quantity,goal);assert.ok(d.decision.intent.price>=breakEven(snapshot));
+});
