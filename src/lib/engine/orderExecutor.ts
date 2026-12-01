@@ -22,7 +22,9 @@ import { futuresApplyLeverage, unknownResultVerdict } from '../exchanges/futures
 import { executionIdentityComplete } from '../execution/profile';
 import type { StopPolicy, TakeProfitPolicy } from '../strategies/profiles';
 import { stopReattachVerdict, reattachPositionEvidence } from './stopReattach';
-import { fillFactsOf } from './orderFillFacts';
+import { binanceBtcSmokeFillFacts, fillFactsOf } from './orderFillFacts';
+import type { SmokeAlgoRecord, SmokeAlgoSpec } from '../exchanges/binanceBtcSmokeAlgo';
+import { venueIdOf } from '../exchanges/losslessJson';
 import { RECONCILE_QUERY_STATUSES } from './pendingReconcile';
 import { quantizeOrder } from '../exchanges/quantize';
 import {
@@ -51,6 +53,8 @@ export interface ExecuteArgs {
   userId?: string | null;
   connectionId?: string | null;
   signalId: string;
+  // The confirmed TESTNET smoke caller only. Never sent by generic order routes.
+  btcSmokeAlgo?: { isTestnetRaw: unknown; persist: (p: SmokeAlgoRecord) => Promise<boolean> };
   clientOrderId: string;
   exchange: 'binance' | 'gate';
   mode: 'TESTNET' | 'LIVE';
@@ -250,6 +254,7 @@ export interface ExecuteResult {
    * 생성 응답(`slOrderId`)은 접수를 뜻하고, 이 값은 사실을 뜻한다.
    * 진입 완료 판정(`enteredVerdict`)은 이쪽만 본다.
    */
+  btcSmokeAlgo?: SmokeAlgoRecord;
   protection?: {
     readOk: boolean;
     stop: ProtectiveEvidence;
@@ -856,6 +861,19 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
   try {
     if (exchange === 'binance') {
       const bf = await import('@/lib/exchanges/binanceFutures');
+      const smokeScope = args.btcSmokeAlgo;
+      const smokeAlgo = smokeScope && mode === 'TESTNET' && !args.reduceOnly && orderType === 'MARKET'
+        && policy === 'REQUIRED' && plan.symbol === 'BTCUSDT' && args.signalId.startsWith('smoke-test:')
+        && /^smo-[a-zA-Z0-9]{10}BTCUSDE0$/.test(clientOrderId)
+        && !args.exitPlan && !noFixedSl && Number(args.stopLoss) > 0
+        ? await bf.createBinanceBtcSmokeAlgo(apiKey, apiSecret, smokeScope.isTestnetRaw, plan.symbol) : null;
+      if (smokeScope) {
+        if (!smokeAlgo || (await bf.getFuturesPositionMode(apiKey, apiSecret, true)).mode !== 'ONE_WAY') {
+          await update({ status: 'FAILED', error_message: 'TESTNET BTC Algo 스모크는 확인된 단방향 모드에만 허용됩니다' });
+          return { ok: false, status: 'FAILED', clientOrderId,
+            message: 'TESTNET BTC Algo 스모크 연결 또는 단방향 모드를 확인하지 못해 진입하지 않았습니다' };
+        }
+      }
 
       // ── 2) 거래소에 이미 같은 주문이 있는지 확인 ──
       try {
@@ -1120,7 +1138,23 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
       // reconcile은 ACKED를 보지 않으므로 스스로 고쳐지지도 않는다.
       //
       // 거래소가 증명한 것만 적는다. 증명하지 못한 것은 null이고 0이 아니다.
-      const fill = fillFactsOf(res.raw);
+      let fill = fillFactsOf(res.raw);
+      if (smokeAlgo) {
+        const entryId = venueIdOf(res.orderId);
+        const exact = (r: any) => entryId !== null && venueIdOf(r?.orderId) === entryId
+          && r?.clientOrderId === clientOrderId && r?.symbol === plan.symbol && r?.side === side;
+        // MARKET ACK is not a fill. Use a single signed order read for the same
+        // exchange and client IDs. Unknown never triggers a second market send.
+        if (!exact(res.raw) || !binanceBtcSmokeFillFacts(fill).settled) {
+          try {
+            const observed = await bf.findOrderByClientId(apiKey, apiSecret, plan.symbol, clientOrderId, true);
+            fill = observed.found && exact(observed.order) ? fillFactsOf(observed.order) : fillFactsOf(null);
+          } catch { fill = fillFactsOf(null); }
+        }
+      }
+      // Preserve exchange entry evidence even if protection fails and unwind follows.
+      // This does not change whether the attempt requires cleanup or may be repeated.
+      const btcSmokeEntryEvidence = smokeAlgo ? binanceBtcSmokeFillFacts(fill) : null;
       await update({
         status: fill.status, exchange_order_id: String(res.orderId),
         filled_qty: fill.filledQty, avg_price: fill.avgPrice,
@@ -1132,6 +1166,9 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
       let slId: string | undefined, tpId: string | undefined;
       const closeSide: 'BUY' | 'SELL' = side === 'BUY' ? 'SELL' : 'BUY';
       let slError = '';
+      let smokeRecord: SmokeAlgoRecord | undefined;
+      let smokeProtection: ExecuteResult['protection'] = null;
+      let smokeVerified = false;
 
       // ── 보호주문도 거래소 격자 위에 올린다 ──
       //
@@ -1160,7 +1197,47 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
 
       // 청산 주문에는 보호주문을 붙이지 않는다. 붙이면 포지션이 없어진 뒤에도
       // 남아서 다음 진입을 예상치 못하게 닫는다.
-      if (!args.reduceOnly && args.stopLoss && policy !== 'NONE') {
+      if (smokeAlgo && smokeScope) {
+        const execution = btcSmokeEntryEvidence;
+        if (!execution?.settled || execution.avgPrice == null) {
+          // No known fill to protect/unwind by assumed size. startAttempt
+          // hands a possibly open position to signed, reduce-only settlement.
+          return { ok: false, status: 'UNKNOWN', clientOrderId, ...execution,
+            exchangeOrderId: venueIdOf(res.orderId) ?? undefined, positionModeConfirmed: true,
+            leverageConfirmed: true, message: '진입 체결을 확인하지 못했습니다. 재주문 없이 대조합니다.' };
+        }
+        const { attachBtcSmokeAlgo } = await import('../exchanges/binanceBtcSmokeAlgo');
+        const { stopPct, takeProfitPct, requireTakeProfit } = args.exitPct ?? {};
+        const basis = execution.avgPrice;
+        const direction = plan.side === 'LONG' ? 1 : -1;
+        const slTrig = tick !== null && typeof stopPct === 'number' && Number.isFinite(stopPct) && stopPct > 0
+          ? roundTrigger(basis * (1 - direction * stopPct / 100), plan.side, 'STOP', tick).price : null;
+        const tpTrig = tick !== null && typeof takeProfitPct === 'number' && Number.isFinite(takeProfitPct) && takeProfitPct > 0
+          ? roundTrigger(basis * (1 + direction * takeProfitPct / 100), plan.side, 'TAKE_PROFIT', tick).price : null;
+        const spec = (kind: SmokeAlgoSpec['kind'], trigger: number): SmokeAlgoSpec => ({
+          kind, trigger, closeSide, clientAlgoId: protectiveClientOrderId(clientOrderId,
+            kind === 'STOP_MARKET' ? 'STOP_LOSS' : 'TAKE_PROFIT'),
+        });
+        if (slTrig !== null && direction * (basis - slTrig) > 0
+          && (!requireTakeProfit || (tpTrig !== null && direction * (tpTrig - basis) > 0))) {
+          const result = await attachBtcSmokeAlgo(smokeAlgo, spec('STOP_MARKET', slTrig),
+            tpTrig === null ? null : spec('TAKE_PROFIT_MARKET', tpTrig), smokeScope.persist);
+          smokeRecord = result.record;
+          const evidence = (v: 'VERIFIED' | 'MISSING' | 'UNKNOWN', ref: SmokeAlgoRecord['stop']): ProtectiveEvidence => ({
+            readOk: v !== 'UNKNOWN', found: v === 'VERIFIED',
+            orderId: null, // deliberately not an ordinary orderId
+            triggerPrice: v === 'VERIFIED' ? ref?.trigger ?? null : null,
+            closes: v === 'VERIFIED' ? plan.side : null, reason: v,
+          });
+          smokeVerified = result.stop === 'VERIFIED' && (!requireTakeProfit || result.takeProfit === 'VERIFIED');
+          smokeProtection = { readOk: result.stop !== 'UNKNOWN' && (!requireTakeProfit || result.takeProfit !== 'UNKNOWN'),
+            stop: evidence(result.stop, smokeRecord.stop), takeProfit: evidence(result.takeProfit, smokeRecord.takeProfit),
+            reason: `Algo 손절 ${result.stop} · 익절 ${result.takeProfit}` };
+          slError = smokeProtection.reason;
+        } else {
+          slError = '실제 체결가에서 손절·익절 가격을 확인하지 못했습니다';
+        }
+      } else if (!args.reduceOnly && args.stopLoss && policy !== 'NONE') {
         const slTrig = roundTrigger(args.stopLoss, plan.side, 'STOP', tick);
         const sl = slTrig.price == null
           ? { success: false, message: `손절가를 호가 단위에 맞추지 못했습니다: ${slTrig.note}` } as any
@@ -1190,7 +1267,7 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
       }
       // 익절 — exitPlan이 있으면 분할 사다리를, 없으면 기존 단일 익절을 건다.
       const tpIds: string[] = [];
-      if (args.reduceOnly) {
+      if (smokeAlgo || args.reduceOnly) {
         // 위와 같은 이유 — 나가는 주문에 익절 사다리를 걸지 않는다
       } else if (noFixedTp) {
         // 고정 익절을 쓰지 않는 계약이다. **여기가 예전에 Gate와 갈렸다** —
@@ -1222,7 +1299,7 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
         }, testnet);
         if ((tp as any)?.success) tpId = String((tp as any).orderId);
       }
-      await update({ sl_order_id: slId || null, tp_order_id: tpId || null });
+      if (!smokeAlgo) await update({ sl_order_id: slId || null, tp_order_id: tpId || null });
 
       // ── 7-b) 손절이 **정말** 걸려 있는지 되읽는다 ──
       //
@@ -1277,7 +1354,7 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
       // 수동(OPTIONAL)은 **유지한다.** 사람이 화면 앞에 있고, 손절 없이
       // 들고 가겠다는 것도 그 사람의 선택이다. 다만 요청한 손절이 안
       // 걸렸다는 사실은 크게 알린다 — 모르고 넘어가면 안 된다.
-      if (args.stopLoss && !slId && policy !== 'REQUIRED') {
+      if (!smokeAlgo && args.stopLoss && !slId && policy !== 'REQUIRED') {
         const warn = `⚠ 진입은 체결됐지만 요청한 손절이 등록되지 않았습니다`
           + (slError ? ` (${slError})` : '')
           + '. **지금 보호되지 않은 포지션입니다** — 거래소에서 직접 손절을 걸거나 포지션을 닫으세요.';
@@ -1290,7 +1367,7 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
         };
       }
 
-      if (args.stopLoss && !slId) {
+      if (args.stopLoss && (smokeAlgo ? !smokeVerified : !slId)) {
         let closed = false, closeErr = '';
         // reduceOnly 수량은 origQty(res.qty)가 아니라 체결 사실을 우선한다.
         // 필터를 알고 있으면 LOT_SIZE+MARKET_LOT_SIZE 격자에 내리고,
@@ -1417,6 +1494,9 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
           return {
             ok: false, status: 'FAILED', clientOrderId,
             exchangeOrderId: String(res.orderId), filledQty: res.qty, avgPrice: res.price,
+            ...(btcSmokeEntryEvidence ?? {}),
+            ...(smokeAlgo ? { protection: smokeProtection, btcSmokeAlgo: smokeRecord,
+              positionModeConfirmed: true, leverageConfirmed: true } : {}),
             tpOrderId: tpId,
             message: posAmt === 0
               // 되돌릴 것이 없었다. '청산했다'고 적으면 하지도 않은 일을
@@ -1440,6 +1520,9 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
         return {
           ok: false, status: 'UNKNOWN', clientOrderId,
           exchangeOrderId: String(res.orderId), filledQty: res.qty, avgPrice: res.price,
+            ...(btcSmokeEntryEvidence ?? {}),
+            ...(smokeAlgo ? { protection: smokeProtection, btcSmokeAlgo: smokeRecord,
+              positionModeConfirmed: true, leverageConfirmed: true } : {}),
           tpOrderId: tpId,
           message: `⚠️ 긴급: ${detail}이고 자동 청산도 실패했습니다(${closeErr}). ${posLine}${tpCleanupNote}`,
         };
@@ -1462,6 +1545,9 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
       return {
         ok: true, status: 'ACKED', clientOrderId,
         exchangeOrderId: String(res.orderId), filledQty: res.qty, avgPrice: res.price,
+        ...(btcSmokeEntryEvidence ?? {}),
+        ...(smokeAlgo ? { protection: smokeProtection, btcSmokeAlgo: smokeRecord,
+          positionModeConfirmed: true, leverageConfirmed: true } : {}),
         slOrderId: slId, tpOrderId: tpId,
         remainingQty: closeCheck.remaining,
         // 손절이 걸렸는지 **확인하지 못했으면** 그 사실을 메시지에 남긴다.

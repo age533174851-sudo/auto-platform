@@ -2247,3 +2247,17 @@ export const FUTURES_HOSTS = {
   /** 바이낸스가 데모로 옮기기 전의 선물 테스트넷. 아직 사는지 확인용 */
   oldTestnet: 'https://testnet.binancefuture.com',
 } as const;
+
+// Explicit opt-in boundary for the BTCUSDT smoke candidate. No live fallback,
+// no generic placement override, no regular/Algo ID crossover.
+export async function createBinanceBtcSmokeAlgo(
+  key: string, secret: string, isTestnetRaw: unknown, symbol: string,
+) {
+  if (isTestnetRaw !== true || symbol !== 'BTCUSDT') return null;
+  const { binanceBtcSmokeAlgo } = await import('./binanceBtcSmokeAlgo');
+  return binanceBtcSmokeAlgo({
+    send: args => fapiSigned('POST', '/fapi/v1/algoOrder', key, secret, true, args),
+    list: () => getFuturesOpenAlgoOrders(key, secret, true, 'BTCUSDT'),
+    cancel: algoId => fapiSigned('DELETE', '/fapi/v1/algoOrder', key, secret, true, { algoId }),
+  });
+}

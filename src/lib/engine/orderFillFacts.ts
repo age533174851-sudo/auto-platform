@@ -93,3 +93,13 @@ export function fillFactsOf(raw: unknown): FillFacts {
 
   return { status, filledQty, avgPrice, exchangeStatus, partial };
 }
+
+/** Keep the entry fill separate from protection/rollback success for BTC smoke. */
+export function binanceBtcSmokeFillFacts(fill: FillFacts) {
+  return {
+    settled: fill.status === 'FILLED' && (fill.filledQty ?? 0) > 0
+      && (fill.avgPrice ?? 0) > 0,
+    filledQty: fill.filledQty ?? undefined,
+    avgPrice: fill.avgPrice ?? undefined,
+  };
+}
