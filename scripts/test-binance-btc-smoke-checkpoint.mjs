@@ -13,7 +13,7 @@ const iso=n=>new Date(n).toISOString();
 const scope=()=>({mode:'TESTNET',isTestnetRaw:true,symbol:'BTCUSDT',userId:'fixture-user',connectionId:'fixture-testnet',runId:'abcdef5678-0000-0000-0000-000000000001',entryClientOrderId:client,entrySide:'BUY',expectedQuantity:'0.002',startedAtMs:100000,observedAtMs:500000});
 function row(state='ENTERING'){
  const s=scope(),spec={clientAlgoId:'smo-abcdef5678BTCUSDS0',kind:'STOP_MARKET',closeSide:'SELL',trigger:61000};
- return {id:s.runId,user_id:s.userId,connection_id:s.connectionId,mode:'TESTNET',symbol:'BTCUSDT',side:'LONG',state,client_order_id:client,entry_order_id:entryId,entry_qty:'0.002',created_at:iso(100100),updated_at:iso(200000),settle_claimed_at:state==='CLOSING'?iso(200000):null,closed_at:null,steps:{_binanceBtcAlgo:{stopSpec:spec,stop:{...spec,algoId}}}};
+ return {id:s.runId,user_id:s.userId,connection_id:s.connectionId,mode:'TESTNET',symbol:'BTCUSDT',side:'LONG',state,client_order_id:client,entry_order_id:entryId,entry_qty:'0.002',created_at:iso(100000),updated_at:iso(200000),settle_claimed_at:state==='CLOSING'?iso(200000):null,closed_at:null,steps:{_binanceBtcAlgo:{stopSpec:spec,stop:{...spec,algoId}}}};
 }
 const A={kind:'ALGO_EXIT',algoId,purpose:'STOP_LOSS'},X={kind:'EXIT',orderId:exitId,clientOrderId:'smo-abcdef5678BTCUSDX0'};
 for(const state of ['ENTERING','CLOSING'])test('persisted '+state+' is inspected only and never converted to HOLDING/PASS',()=>{const r=row(state),before=structuredClone(r),p=plan(scope(),r);assert.equal(p.code,'INSPECT_ONLY');assert.equal(p.state,state);assert.equal(p.entry.orderId,entryId);assert.equal(p.exit,null);assert.deepEqual(r,before);assert.equal(current(p,JSON.parse(JSON.stringify(r))),true);});
@@ -27,7 +27,7 @@ test('ENTERING with a fresh recovery claim also remains active',()=>{const r=row
 test('malformed ENTERING recovery claim is not assumed absent',()=>{const r=row();r.settle_claimed_at='';assert.equal(plan(scope(),r).code,'CHECKPOINT_UNCONFIRMED');});
 for(const [field,value]of [['userId','  '],['connectionId','  '],['runId',{toString:()=>scope().runId}]])test('noncanonical scope blocked: '+field,()=>{const s={...scope(),[field]:value};assert.equal(plan(s,row()).code,'CHECKPOINT_UNCONFIRMED');});
 test('JSON object run ID with null toString is rejected without coercion or exception',()=>{assert.equal(plan({...scope(),runId:JSON.parse('{"toString":null}')},row()).code,'CHECKPOINT_UNCONFIRMED');});
-test('lost entry ACK uses its persisted exact client intent',()=>{const r=row();r.entry_order_id=null;r.entry_qty=null;assert.deepEqual(plan(scope(),r).entry,{kind:'ENTRY'});});
+test('lost entry ACK uses its persisted exact client and known quantity',()=>{const r=row();r.entry_order_id=null;assert.deepEqual(plan(scope(),r).entry,{kind:'ENTRY'});});
 test('ENTERING cannot be interpreted as a close instruction',()=>assert.equal(plan(scope(),row(),A).code,'EXIT_INTENT_UNCONFIRMED'));
 test('ordinary exit needs a persisted close intent, even with flatness/ACK flags',()=>{const r=row('CLOSING');r.steps.POSITION_ZERO={state:'PASS'};r.steps.CLOSE={state:'PASS'};assert.equal(plan(scope(),r,X).code,'EXIT_INTENT_UNCONFIRMED');});
 test('stored ordinary exit intent authorizes inspection but no resend',()=>{const r=row('CLOSING');r.steps._btcSmokeCloseIntent={clientOrderId:X.clientOrderId,orderId:exitId};assert.deepEqual(plan(scope(),r,X).exit,X);});
@@ -64,3 +64,30 @@ test('missing entry receipts stops exit lookup',async t=>{const x=await signed(t
 test('403 read remains unconfirmed and never replays entry or close',async t=>{const x=await signed(t,row('CLOSING'),A,{failAt:1});assert.equal(x.result.entry.state,'UNVERIFIED');assert.equal(x.calls.length,1);assert.equal(x.result.recoveryComplete,false);});
 test('snapshot after process restart yields identical inspection results',async t=>{const r=row('CLOSING'),a=await signed(t,JSON.parse(JSON.stringify(r))),b=await signed(t,JSON.parse(JSON.stringify(r)));assert.deepEqual(a.result,b.result);assert.equal(a.calls.length+b.calls.length,10);assert.equal(a.calls.every(c=>!c.path.includes('openOrders')),true);});
 test('missing row recheck capability blocks every venue request',async()=>{const old=globalThis.fetch;globalThis.fetch=()=>assert.fail('no transport');try{const api=await createBinanceBtcSmokeReadback('fixture-key','fixture-secret',scope());const r=await api.interrupted(row(),null);assert.deepEqual(r,{code:'CHECKPOINT_RECHECK_UNAVAILABLE',requests:0});}finally{globalThis.fetch=old;}});
+
+// A caller-provided scope must not replace the persisted submission window or
+// turn a smaller fill into a full receipt for a larger/unknown saved quantity.
+for(const state of ['ENTERING','CLOSING']) {
+ for(const quantity of ['0.004','0.001','0.002000001',0.002,'0',null,''])
+  test('persisted '+state+' quantity cannot be replaced by scope: '+quantity,()=>{
+   const r=row(state);r.entry_qty=quantity;assert.equal(plan(scope(),r).code,'CHECKPOINT_UNCONFIRMED');
+  });
+ test('persisted '+state+' equivalent decimal quantity remains inspectable',()=>{
+  const r=row(state);r.entry_qty='0.00200000';assert.equal(plan(scope(),r).code,'INSPECT_ONLY');
+ });
+ test('persisted '+state+' time cannot be widened by scope',()=>{
+  const r=row(state);r.created_at=iso(100100);assert.equal(plan(scope(),r).code,'CHECKPOINT_UNCONFIRMED');
+ });
+}
+test('quantity mismatch stops signed restart reads before transport',async t=>{
+ const r=row('CLOSING');r.entry_qty='0.004';const x=await signed(t,r);
+ assert.deepEqual(x.result,{code:'CHECKPOINT_UNCONFIRMED',requests:0});assert.equal(x.calls.length,0);assert.equal(x.rechecks,0);
+});
+test('unknown quantity after lost ACK does not manufacture a receipt',async t=>{
+ const r=row();r.entry_order_id=null;r.entry_qty=null;const x=await signed(t,r,null);
+ assert.deepEqual(x.result,{code:'CHECKPOINT_UNCONFIRMED',requests:0});assert.equal(x.calls.length,0);
+});
+test('widened time window stops signed restart reads before transport',async t=>{
+ const r=row('CLOSING');r.created_at=iso(100100);const x=await signed(t,r);
+ assert.deepEqual(x.result,{code:'CHECKPOINT_UNCONFIRMED',requests:0});assert.equal(x.calls.length,0);
+});

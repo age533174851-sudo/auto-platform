@@ -41,6 +41,11 @@ function units(v: unknown): bigint | null {
   const [whole, fraction = ''] = v.split('.');
   return BigInt(whole) * BigInt(100000000) + BigInt(fraction.padEnd(8, '0'));
 }
+/** Bind receipt scope to a known persisted quantity without numeric coercion. */
+export function btcSmokeReceiptQuantitiesEqual(a: unknown, b: unknown): boolean {
+  const left = units(a), right = units(b);
+  return left !== null && left > BigInt(0) && right !== null && left === right;
+}
 const decimal = (n: bigint): string => {
   const s = n.toString().padStart(9, '0');
   return (s.slice(0, -8) + '.' + s.slice(-8)).replace(/\.?0+$/, '');

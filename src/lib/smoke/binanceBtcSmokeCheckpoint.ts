@@ -1,6 +1,6 @@
 // Local #914 candidate: read-only interrupted-attempt reconciliation.
 // A stale lease permits inspection, never another entry/close or a PASS write.
-import { btcSmokeReceiptIdOf, isBtcSmokeReceiptScope, type BtcReceiptScope } from './binanceBtcSmokeReceipt';
+import { btcSmokeReceiptIdOf, btcSmokeReceiptQuantitiesEqual, isBtcSmokeReceiptScope, type BtcReceiptScope } from './binanceBtcSmokeReceipt';
 import { protectiveClientOrderId } from '../engine/orderOwnership';
 import type { BtcSmokeReadTarget } from '../exchanges/binanceBtcSmokeReadback';
 
@@ -82,7 +82,11 @@ export function btcSmokeCheckpointPlan(scope: BtcReceiptScope, checkpoint: unkno
   const created = timestamp(row.created_at), updated = timestamp(row.updated_at);
   const claim = row.settle_claimed_at != null || row.state === 'CLOSING'
     ? timestamp(row.settle_claimed_at) : updated;
-  if (!Number.isFinite(created) || created < scope.startedAtMs || !Number.isFinite(updated)
+  // The caller cannot widen the persisted submission window or substitute a
+  // smaller quantity and label its receipts complete. Lost ACKs are inspectable
+  // only when quantity is known; unknown intent stays blocked until reconciled.
+  if (!Number.isFinite(created) || created !== scope.startedAtMs
+    || !btcSmokeReceiptQuantitiesEqual(row.entry_qty, scope.expectedQuantity) || !Number.isFinite(updated)
     || updated < created || updated > scope.observedAtMs || !Number.isFinite(claim)
     || claim < created || claim > scope.observedAtMs) return { code: 'CHECKPOINT_UNCONFIRMED' };
   // A new update can mean the process is still recording protection facts even
