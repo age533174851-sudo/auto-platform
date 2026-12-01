@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { councilOutcome } from "./lib/council-outcome.mjs";
-import { withRetry } from "./lib/ai-retry.mjs";
+import { isTransientError, withRetry } from "./lib/ai-retry.mjs";
 const GITHUB_API = "https://api.github.com";
 
 const EVENT_NAME = (process.env.EVENT_NAME || "workflow_dispatch").trim();
@@ -12,6 +12,39 @@ const GITHUB_TOKEN = process.env.GITHUB_TOKEN || "";
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || "";
+
+// Anthropic 한 번에 줄 토큰 상한.
+//
+// ★ 왜 3000에서 올렸는가 — 생각만 하고 본문을 못 냈다
+// ───────────────────────────────────────────────────
+// 2026-12-01T01:56Z 실행(run 46557302240) 로그:
+//
+//     [warn] ANTHROPIC 빈 응답 (stop_reason=max_tokens, blocks=thinking)
+//     [council] 실패로 끝냅니다 — 남긴 댓글 0건
+//
+// `blocks=thinking`은 모델이 **생각 블록만** 내고 본문(text) 블록을 못
+// 냈다는 뜻이다. `max_tokens: 3000`을 생각에 다 썼다. 그래서 3000 토큰을
+// 매번 쓰고 **결과는 0자**였다 — 올리는 쪽이 오히려 덜 쓴다.
+//
+// 상한을 못 채우면 버리지 않고 **더 주고 다시 묻는다**(아래 callAnthropic).
+const ANTHROPIC_MAX_TOKENS = Math.max(1000, Number(process.env.COUNCIL_ANTHROPIC_MAX_TOKENS || 8000));
+// 재시도로 올릴 수 있는 천장. 무한정 올리지 않는다.
+const ANTHROPIC_MAX_TOKENS_CAP = Math.max(
+  ANTHROPIC_MAX_TOKENS,
+  Number(process.env.COUNCIL_ANTHROPIC_MAX_TOKENS_CAP || 32000),
+);
+
+/** 시도마다 두 배. 1차 8000 → 2차 16000 → 3차 32000(천장). */
+function anthropicBudget(attempt) {
+  const n = Math.max(1, Math.floor(Number(attempt) || 1));
+  const want = ANTHROPIC_MAX_TOKENS * 2 ** (n - 1);
+  return Math.min(Number.isFinite(want) ? want : ANTHROPIC_MAX_TOKENS_CAP, ANTHROPIC_MAX_TOKENS_CAP);
+}
+
+/** 본문 없이 상한에 닿은 것 — 더 주면 될 수 있으므로 일시 장애로 본다. */
+function isAnthropicBudgetShort(err) {
+  return err != null && err.name === "AnthropicBudgetShort";
+}
 
 const rawGeminiModel = (process.env.GEMINI_MODEL || "").trim();
 let geminiModel =
@@ -198,7 +231,7 @@ async function resolveAnthropicModel() {
   return picked;
 }
 
-async function requestAnthropic(model, system, user) {
+async function requestAnthropic(model, system, user, maxTokens = ANTHROPIC_MAX_TOKENS) {
   const data = await fetchJson("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: {
@@ -208,7 +241,7 @@ async function requestAnthropic(model, system, user) {
     },
     body: JSON.stringify({
       model,
-      max_tokens: 3000,
+      max_tokens: maxTokens,
       system,
       messages: [{ role: "user", content: user }],
     }),
@@ -216,22 +249,45 @@ async function requestAnthropic(model, system, user) {
   const text = (data?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
   if (!text) {
     const types = (data?.content || []).map((b) => b.type).join(",") || "none";
-    console.log(`[warn] ANTHROPIC 빈 응답 (stop_reason=${data?.stop_reason || "unknown"}, blocks=${types})`);
+    const stop = data?.stop_reason || "unknown";
+    console.log(`[warn] ANTHROPIC 빈 응답 (stop_reason=${stop}, blocks=${types}, max_tokens=${maxTokens})`);
+    // 상한에 닿아서 비었으면 **더 주면 될 수 있다.** 조용히 빈 문자열을
+    // 돌려주면 위에서 "의견 없음"이 되어 회차가 통째로 날아간다.
+    if (stop === "max_tokens") {
+      const err = new Error(`ANTHROPIC 본문 없이 상한(${maxTokens})에 닿았습니다`);
+      err.name = "AnthropicBudgetShort";
+      throw err;
+    }
   }
   return text;
 }
 
 async function callAnthropic(system, user) {
   if (!anthropicModel) await resolveAnthropicModel();
-  try {
-    return await requestAnthropic(anthropicModel, system, user);
-  } catch (e) {
-    if (String(e.message).includes("HTTP 404")) {
-      await resolveAnthropicModel();
-      return await requestAnthropic(anthropicModel, system, user);
-    }
-    throw e;
-  }
+  return await withRetry(
+    async (attempt) => {
+      const budget = anthropicBudget(attempt);
+      try {
+        return await requestAnthropic(anthropicModel, system, user, budget);
+      } catch (e) {
+        if (String(e.message).includes("HTTP 404")) {
+          await resolveAnthropicModel();
+          return await requestAnthropic(anthropicModel, system, user, budget);
+        }
+        throw e;
+      }
+    },
+    {
+      // 일시 장애(503·타임아웃)와 **상한 부족**을 둘 다 다시 묻는다.
+      isRetryable: (e) => isAnthropicBudgetShort(e) || isTransientError(e),
+      onRetry: ({ attempt, delayMs, error }) => {
+        const why = isAnthropicBudgetShort(error)
+          ? `본문 없이 상한에 닿음 → ${anthropicBudget(attempt + 1)}로 올려 다시 묻습니다`
+          : String(error?.message || error);
+        console.log(`[warn] ANTHROPIC ${attempt}차 — ${delayMs}ms 후 재시도: ${why}`);
+      },
+    },
+  );
 }
 
 const PROVIDERS = [
