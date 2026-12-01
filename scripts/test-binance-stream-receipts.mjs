@@ -53,6 +53,7 @@ for(const [label,frame] of [
  ['wrong symbol',book('ethusdt')],['wrong payload symbol',book('btcusdt',{s:'ETHUSDT',b:'100',a:'102'})],
  ['invalid quote',book('btcusdt',{b:'bad',a:'102'})],['numeric prefix',book('btcusdt',{b:'100oops',a:'102'})],
  ['negative quote',book('btcusdt',{b:'-2',a:'-1'})],['crossed quote',book('btcusdt',{b:'103',a:'102'})],
+ ['overflowing quote midpoint',book('btcusdt',{b:1e308,a:1.1e308})],
  ['missing depth',depth({a:[]})],['malformed depth row',depth({a:[null],b:[]})],
  ['invalid depth price',depth({a:[['102junk','2']],b:[]})],['negative depth quantity',depth({a:[['102','-2']],b:[]})],
 ]) test(`unusable frame cannot keep a dead socket fresh: ${label}`,t=>{

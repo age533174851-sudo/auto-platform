@@ -269,9 +269,9 @@ class SymbolHub {
         // **봉의 시가·고가·저가·종가로 적으면 안 된다**
         // (`lastPriceKind`가 그 사실을 들고 다닌다).
         const bid = number(d.b), ask = number(d.a);
-        if (bid === null || ask === null || bid <= 0 || ask < bid) return;
+        if (bid === null || ask === null || bid <= 0 || ask < bid || !Number.isFinite(bid + ask)) return;
         this.lastMsgAt = Date.now();
-        this.emit({ lastPrice: bid / 2 + ask / 2, priceAt: this.lastMsgAt, lastMessageAt: this.lastMsgAt, stale: false });
+        this.emit({ lastPrice: (bid + ask) / 2, priceAt: this.lastMsgAt, lastMessageAt: this.lastMsgAt, stale: false });
       }
     };
 
