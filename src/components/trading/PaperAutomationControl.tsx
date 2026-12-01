@@ -15,6 +15,7 @@ import { BAR_INTERVALS, BAR_INTERVAL_LABEL, DEFAULT_BAR_INTERVAL, type BarInterv
 import { nextRunText, parseAt } from '@/lib/ui/nextRunText';
 import { perfView, type BotPerf } from '@/lib/engine/paperBotPerf';
 import { BOT_LEVERAGE_CHOICES, readBotUserStrategy } from '@/lib/engine/paperAutomation';
+import { PAPER_BOT_SYMBOLS, paperBotSymbolLabel } from '@/lib/engine/paperSymbols';
 import { listStrategies } from '@/lib/strategies/store';
 import type { UserStrategy } from '@/lib/strategies/types';
 import type { UserStrategySignalSpec } from '@/lib/engine/userStrategySignal';
@@ -233,7 +234,7 @@ export function PaperAutomationControl() {
     <div role="group" aria-label="기본 봇 서버 반복 제어" style={{display:'flex',flexWrap:'wrap',gap:8}}>
       <span style={{...F.body,color:T.sub,flexBasis:'100%'}}>기본 봇 제어 · {DEFAULT_PAPER_BOT}</span>
       <select aria-label="서버 반복 종목" value={symbol} onChange={e=>setSymbol(e.target.value)} disabled={busy || defaultBotEnabled}>
-        <option value="BTCUSDT">BTC / USDT</option><option value="ETHUSDT">ETH / USDT</option>
+        {PAPER_BOT_SYMBOLS.map(s => <option key={s} value={s}>{paperBotSymbolLabel(s)}</option>)}
       </select>
       <select aria-label="서버 반복 간격" value={interval} onChange={e=>setIntervalSeconds(Number(e.target.value))} disabled={busy || defaultBotEnabled}>
         <option value={60}>1분</option><option value={300}>5분</option><option value={900}>15분</option>
@@ -424,9 +425,10 @@ export function PaperAutomationControl() {
       {/* 새 봇 — 종목과 전략을 고르면 이름이 정해진다 */}
       <div data-testid="paper-bot-add" style={{display:'flex',flexWrap:'wrap',gap:6,alignItems:'center'}}>
         <select aria-label="새 봇 종목" value={newSymbol} onChange={e=>setNewSymbol(e.target.value)} disabled={busy}>
-          <option value="BTCUSDT">BTC / USDT</option>
-          <option value="ETHUSDT">ETH / USDT</option>
-          <option value="SOLUSDT">SOL / USDT</option>
+          {/* 목록을 여기 적지 않는다 — `paperSymbols.ts` 가 정본이다.
+              예전에는 이 드롭다운과 윗쪽 드롭다운과 표의 CHECK 가
+              각각 3개·2개·2개였다. */}
+          {PAPER_BOT_SYMBOLS.map(s => <option key={s} value={s}>{paperBotSymbolLabel(s)}</option>)}
         </select>
         <select aria-label="새 봇 전략" value={newSignal} disabled={busy}
           onChange={e=>{
