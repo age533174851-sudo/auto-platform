@@ -23,6 +23,7 @@ import {
   entrySignal, DEFAULT_ENTRY_SIGNAL, ENTRY_SIGNAL_LABEL,
   type EntrySignalId,
 } from './entrySignals';
+import type { UserStrategySignalSpec } from './userStrategySignal';
 import type { RegimeView } from '../risk/regime';
 import type { Bar } from '../risk/bars';
 
@@ -150,6 +151,14 @@ export interface EntryInput {
    * 되므로, 기본값은 고정이고 바꾸려면 **명시해야** 한다.
    */
   signal?: EntrySignalId;
+  /**
+   * 사용자가 만든 전략. `signal === 'user-strategy'` 일 때만 쓰인다.
+   *
+   * **여기서 조건을 평가하지 않는다** — 그 판정은 `entrySignals` 가
+   * 하고, 이 파일은 수량·증거금·손절 집행만 한다. 전략마다 수량 식이
+   * 달라지면 성적표를 비교할 수 없다.
+   */
+  userStrategy?: UserStrategySignalSpec | null;
   markPrice: number | null;
   /** 진입에 쓸 수 있는 가상 잔고 */
   availableUsd: number | null;
@@ -184,7 +193,8 @@ export function planEntry(i: EntryInput): RunnerAction {
   // 방향은 **전략이** 정한다. 수량·손절·익절은 아래에서 전략과 무관하게
   // 같은 식으로 정한다 — 그래야 전략들의 성적표를 비교할 수 있다.
   const signalId = i.signal ?? DEFAULT_ENTRY_SIGNAL;
-  const sig = entrySignal(signalId, { trend: i.trend, view: i.view, markPrice: i.markPrice, bars: i.bars, nowMs: i.nowMs });
+  const sig = entrySignal(signalId, { trend: i.trend, view: i.view, markPrice: i.markPrice,
+    bars: i.bars, nowMs: i.nowMs, userStrategy: i.userStrategy ?? null });
   if (!sig.side) {
     return { kind: 'NONE',
       reason: signalId === DEFAULT_ENTRY_SIGNAL
