@@ -1138,22 +1138,23 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
       // reconcile은 ACKED를 보지 않으므로 스스로 고쳐지지도 않는다.
       //
       // 거래소가 증명한 것만 적는다. 증명하지 못한 것은 null이고 0이 아니다.
-      let fill = fillFactsOf(res.raw);
+      let smokeFillRaw = res.raw;
       if (smokeAlgo) {
         const entryId = venueIdOf(res.orderId);
         const exact = (r: any) => entryId !== null && venueIdOf(r?.orderId) === entryId
           && r?.clientOrderId === clientOrderId && r?.symbol === plan.symbol && r?.side === side;
         // MARKET ACK is not a fill. Use a single signed order read for the same
         // exchange and client IDs. Unknown never triggers a second market send.
-        if (!exact(res.raw) || !binanceBtcSmokeFillFacts(fill).settled) {
+        if (!exact(res.raw) || !binanceBtcSmokeFillFacts(fillFactsOf(smokeFillRaw)).settled) {
           try {
             const observed = await bf.findOrderByClientId(apiKey, apiSecret, plan.symbol, clientOrderId, true);
-            fill = observed.found && exact(observed.order) ? fillFactsOf(observed.order) : fillFactsOf(null);
-          } catch { fill = fillFactsOf(null); }
+            smokeFillRaw = observed.found && exact(observed.order) ? observed.order : null;
+          } catch { smokeFillRaw = null; }
         }
       }
       // Preserve exchange entry evidence even if protection fails and unwind follows.
       // This does not change whether the attempt requires cleanup or may be repeated.
+      const fill = smokeAlgo ? fillFactsOf(smokeFillRaw) : fillFactsOf(res.raw);
       const btcSmokeEntryEvidence = smokeAlgo ? binanceBtcSmokeFillFacts(fill) : null;
       await update({
         status: fill.status, exchange_order_id: String(res.orderId),
