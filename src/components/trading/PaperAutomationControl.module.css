@@ -1,0 +1,31 @@
+/* Keep the native dropdown and its popup in the same theme. */
+.select {
+  color-scheme: dark;
+  background-color: var(--t-surf);
+  color: var(--t-txt);
+  border: 1px solid var(--t-border2);
+  border-radius: 6px;
+  min-height: 36px;
+  max-width: 100%;
+  padding: 4px 8px;
+}
+
+:global(:root[data-theme='light']) .select {
+  color-scheme: light;
+}
+
+.select option {
+  background-color: var(--t-surf);
+  color: var(--t-txt);
+}
+
+.select:disabled,
+.select option:disabled {
+  color: var(--t-sub);
+  opacity: 1;
+}
+
+.select:focus-visible {
+  outline: 2px solid var(--t-acl);
+  outline-offset: 2px;
+}

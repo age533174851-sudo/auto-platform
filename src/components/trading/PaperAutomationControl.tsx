@@ -1,6 +1,7 @@
 'use client';
 import React,{ useCallback,useEffect,useState } from 'react';
 import PaperResearchSlots from './PaperResearchSlots';
+import styles from './PaperAutomationControl.module.css';
 import { watchAuthToken } from '@/lib/auth/authToken';
 import {
   refreshStart, refreshOk, refreshFailed, refreshCleared, type RefreshState,
@@ -199,10 +200,10 @@ export function PaperAutomationControl() {
     </p>}
     <div role="group" aria-label="기본 봇 서버 반복 제어" style={{display:'flex',flexWrap:'wrap',gap:8}}>
       <span style={{...F.body,color:T.sub,flexBasis:'100%'}}>기본 봇 제어 · {DEFAULT_PAPER_BOT}</span>
-      <select aria-label="서버 반복 종목" value={symbol} onChange={e=>setSymbol(e.target.value)} disabled={busy || defaultBotEnabled}>
+      <select className={styles.select} aria-label="서버 반복 종목" value={symbol} onChange={e=>setSymbol(e.target.value)} disabled={busy || defaultBotEnabled}>
         <option value="BTCUSDT">BTC / USDT</option><option value="ETHUSDT">ETH / USDT</option>
       </select>
-      <select aria-label="서버 반복 간격" value={interval} onChange={e=>setIntervalSeconds(Number(e.target.value))} disabled={busy || defaultBotEnabled}>
+      <select className={styles.select} aria-label="서버 반복 간격" value={interval} onChange={e=>setIntervalSeconds(Number(e.target.value))} disabled={busy || defaultBotEnabled}>
         <option value={60}>1분</option><option value={300}>5분</option><option value={900}>15분</option>
       </select>
       <button type="button" disabled={!auth || !status || !status.account?.started_at || busy || defaultBotEnabled} onClick={()=>void control('start')}>서버 반복 시작</button>
@@ -390,12 +391,12 @@ export function PaperAutomationControl() {
       })}
       {/* 새 봇 — 종목과 전략을 고르면 이름이 정해진다 */}
       <div data-testid="paper-bot-add" style={{display:'flex',flexWrap:'wrap',gap:6,alignItems:'center'}}>
-        <select aria-label="새 봇 종목" value={newSymbol} onChange={e=>setNewSymbol(e.target.value)} disabled={busy}>
+        <select className={styles.select} aria-label="새 봇 종목" value={newSymbol} onChange={e=>setNewSymbol(e.target.value)} disabled={busy}>
           <option value="BTCUSDT">BTC / USDT</option>
           <option value="ETHUSDT">ETH / USDT</option>
           <option value="SOLUSDT">SOL / USDT</option>
         </select>
-        <select aria-label="새 봇 전략" value={newSignal} disabled={busy}
+        <select className={styles.select} aria-label="새 봇 전략" value={newSignal} disabled={busy}
           onChange={e=>{
             const signal = e.target.value as EntrySignalId;
             setNewSignal(signal);
@@ -403,16 +404,16 @@ export function PaperAutomationControl() {
           }}>
           {ENTRY_SIGNAL_IDS.map(id=><option key={id} value={id}>{ENTRY_SIGNAL_LABEL[id]}</option>)}
         </select>
-        <select aria-label="새 봇 봉 주기" value={newTimeframe} disabled={busy || newBotIsSwing}
+        <select className={styles.select} aria-label="새 봇 봉 주기" value={newTimeframe} disabled={busy || newBotIsSwing}
           onChange={e=>setNewTimeframe(e.target.value as BarInterval)}>
           {BAR_INTERVALS.map(tf=><option key={tf} value={tf}>{BAR_INTERVAL_LABEL[tf]}</option>)}
         </select>
-        <select aria-label="새 봇 배율" data-testid="paper-bot-new-leverage"
+        <select className={styles.select} aria-label="새 봇 배율" data-testid="paper-bot-new-leverage"
           value={newLeverage} disabled={busy || newBotIsSwing}
           onChange={e=>setNewLeverage(Number(e.target.value))}>
           {BOT_LEVERAGE_CHOICES.map(x=><option key={x} value={x}>{x}배</option>)}
         </select>
-        <select aria-label="새 봇 간격" value={newInterval} disabled={busy}
+        <select className={styles.select} aria-label="새 봇 간격" value={newInterval} disabled={busy}
           onChange={e=>setNewInterval(Number(e.target.value))}>
           <option value={60}>1분</option><option value={300}>5분</option><option value={900}>15분</option>
         </select>
