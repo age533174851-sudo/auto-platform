@@ -50,17 +50,37 @@ function todayUtc(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function rowToState(row: any): LadderState {
+/** PostgreSQL NUMERIC may arrive as either a number or a decimal string. */
+function readLedgerNumber(value: unknown): number | null {
+  if (typeof value === 'string') {
+    const decimal = value.trim();
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(decimal)) return null;
+    value = Number(decimal);
+  }
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function rowToState(row: any): LadderState | null {
+  const strategyCapital = readLedgerNumber(row.strategy_capital);
+  const realizedEquity = readLedgerNumber(row.realized_equity);
+  // The base capital is only for a confirmed new row, never for an unreadable ledger.
+  if (strategyCapital === null || realizedEquity === null) return null;
   return {
     currentTierIndex: Number(row.current_tier_index ?? 0),
-    strategyCapital:  Number(row.strategy_capital ?? CYCLE_BASE),
-    realizedEquity:   Number(row.realized_equity ?? CYCLE_BASE),
+    strategyCapital,
+    realizedEquity,
     cycleNumber:      Number(row.cycle_number ?? 1),
     cycleStartAt:     String(row.cycle_start_at ?? new Date().toISOString()),
     protectedProfit:  Number(row.protected_profit ?? 0),
     cycleLocked:      !!row.cycle_locked,
     lockReason:       row.lock_reason || undefined,
   };
+}
+
+function readCycle(row: any): { id: string; state: LadderState } | null {
+  if (!row || typeof row.id !== 'string' || !row.id) return null;
+  const state = rowToState(row);
+  return state ? { id: row.id, state } : null;
 }
 
 /**
@@ -73,12 +93,14 @@ export async function getOrCreateCycle(
   userId: string,
   strategyId = DEFAULT_STRATEGY_ID,
 ): Promise<{ id: string; state: LadderState } | null> {
-  const { data: existing } = await sb
+  const { data: existing, error: readError } = await sb
     .from('ladder_cycles').select('*')
     .eq('user_id', userId).eq('strategy_id', strategyId)
     .maybeSingle();
 
-  if (existing) return { id: existing.id, state: rowToState(existing) };
+  if (readError) return null;
+  // maybeSingle() reports a confirmed absence as null, with no error.
+  if (existing !== null) return readCycle(existing);
 
   const { data: created, error } = await sb
     .from('ladder_cycles')
@@ -96,13 +118,14 @@ export async function getOrCreateCycle(
 
   // 동시 생성 경쟁에서 졌으면 상대가 만든 행을 읽는다
   if (error) {
-    const { data: retry } = await sb
+    if (String(error.code) !== '23505') return null;
+    const { data: retry, error: retryError } = await sb
       .from('ladder_cycles').select('*')
       .eq('user_id', userId).eq('strategy_id', strategyId)
       .maybeSingle();
-    return retry ? { id: retry.id, state: rowToState(retry) } : null;
+    return retryError ? null : readCycle(retry);
   }
-  return created ? { id: created.id, state: rowToState(created) } : null;
+  return readCycle(created);
 }
 
 /**

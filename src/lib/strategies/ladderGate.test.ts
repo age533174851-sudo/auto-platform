@@ -83,6 +83,117 @@ export function runLadderGateTests() {
     eq(deletes.length, 0, '사용자도 모르면서 무언가를 지웠다');
   });
 
+  const knownCycle = {
+    id: 'c1', current_tier_index: 1, strategy_capital: '1000.00',
+    realized_equity: '1500.25', protected_profit: '125.50', cycle_number: 1,
+  };
+  const reply = (data: any, error: any = null) => ({ data, error });
+  function ledgerSb(reads: ReturnType<typeof reply>[], creation = reply(knownCycle)) {
+    const events: { table: string; op: string; payload?: any }[] = [];
+    const sb = { from(table: string) {
+      const chain = {
+        select: () => chain,
+        eq: () => chain, is: () => chain, lt: () => chain,
+        delete: () => chain,
+        update: (payload: any) => { events.push({ table, op: 'update', payload }); return chain; },
+        insert: (payload: any) => { events.push({ table, op: 'insert', payload }); return chain; },
+        maybeSingle: async () => reads.shift(),
+        single: async () => table === 'ladder_cycles' ? creation : reply({ id: 'r1' }),
+        then: (resolve: (value: any) => void) => resolve(reply(null)),
+      };
+      return chain;
+    } };
+    return { sb, events };
+  }
+
+  test('기존 사이클의 누락되거나 잘못된 잔고는 $1,000으로 대체하거나 예약하지 않는다', async () => {
+    for (const value of [null, undefined, '', ' ', '0x3e8', 'NaN', NaN, Infinity, true]) {
+      const { sb, events } = ledgerSb([reply({ ...knownCycle, realized_equity: value })]);
+      const r = await openLadderGate(sb, { userId: 'u1', realizedEquity: 20_000 });
+      eq(r.allowed, false, `읽지 못한 잔고로 통과: ${String(value)}`);
+      eq(r.rejectCode, 'DB_ERROR');
+      eq(r.margin, undefined);
+      eq(events.length, 0, '확정되지 않은 사이클을 갱신하거나 예약했다');
+    }
+  });
+
+  test('기존 전략 자본의 빈 값을 신규 기본 자본으로 꾸미지 않는다', async () => {
+    const { sb, events } = ledgerSb([reply({ ...knownCycle, strategy_capital: null })]);
+    const r = await openLadderGate(sb, { userId: 'u1' });
+    eq(r.rejectCode, 'DB_ERROR');
+    eq(events.length, 0);
+  });
+
+  test('조회 실패나 누락된 응답 행은 신규 사이클로 취급하지 않는다', async () => {
+    for (const row of [reply(null, { code: '57014' }), reply(knownCycle, { code: 'PGRST116' }), reply(undefined)]) {
+      const { sb, events } = ledgerSb([row]);
+      const r = await openLadderGate(sb, { userId: 'u1' });
+      eq(r.rejectCode, 'DB_ERROR');
+      eq(events.length, 0, '조회 실패 후 생성 또는 예약을 시도했다');
+    }
+  });
+
+  test('확인된 신규 사이클에만 실제 시작 자본 $1,000을 기록한다', async () => {
+    const { sb, events } = ledgerSb([reply(null)], reply({ ...knownCycle, realized_equity: '1000.00' }));
+    const r = await openLadderGate(sb, { userId: 'u1' });
+    eq(r.allowed, true);
+    eq(r.margin, 100);
+    eq(events[0]?.table, 'ladder_cycles');
+    eq(events[0]?.payload.strategy_capital, 1_000);
+    eq(events[0]?.payload.realized_equity, 1_000);
+    eq(events[1]?.table, 'ladder_daily_trades');
+  });
+
+  test('동시 생성 경쟁은 성공적으로 다시 읽은 잔고만 사용한다', async () => {
+    for (const retry of [reply(knownCycle), reply(knownCycle, { code: '57014' }), reply({ ...knownCycle, realized_equity: null })]) {
+      const { sb, events } = ledgerSb([reply(null), retry], reply(null, { code: '23505' }));
+      const r = await openLadderGate(sb, { userId: 'u1' });
+      const valid = retry.error === null && retry.data.realized_equity !== null;
+      eq(r.allowed, valid);
+      eq(r.margin, valid ? 100 : undefined);
+      eq(events.length, valid ? 2 : 1);
+    }
+  });
+
+  test('동시 생성 외의 쓰기 오류는 장부 판정으로 재시도하지 않는다', async () => {
+    const { sb, events } = ledgerSb([reply(null), reply(knownCycle)], reply(null, { code: '42501' }));
+    const r = await openLadderGate(sb, { userId: 'u1' });
+    eq(r.rejectCode, 'DB_ERROR');
+    eq(events.length, 1, '생성 오류 후 진입을 예약했다');
+  });
+
+  test('유효한 NUMERIC 문자열과 기존 최소·강등·승급·누적 정책을 유지한다', async () => {
+    for (const [equity, allowed, margin, code] of [
+      ['1.50025e3', true, 100, undefined],
+      ['0.00', false, 0, 'BELOW_MINIMUM'],
+      ['-2.50', false, 0, 'BELOW_MINIMUM'],
+      ['799.99', true, 10, undefined],
+      ['800.00', true, 100, undefined],
+      ['10000.00', true, 1000, undefined],
+      ['100000.00', false, 0, 'CYCLE_LOCKED'],
+    ] as const) {
+      const { sb, events } = ledgerSb([reply({ ...knownCycle, realized_equity: equity })]);
+      const r = await openLadderGate(sb, { userId: 'u1' });
+      eq(r.allowed, allowed);
+      eq(r.decision?.margin, margin);
+      eq(r.rejectCode, code);
+      eq(r.state?.realizedEquity, Number(equity));
+      eq(r.state?.strategyCapital, 1000);
+      if (r.decision?.cycleComplete) {
+        eq(events[0]?.payload.protected_profit, 99_125.5, '기존 누적 이익 정책을 바꿨다');
+      }
+    }
+  });
+
+  test('장부가 정상이면 확정 거래소 잔고를 덮어쓰는 기존 경로는 유지된다', async () => {
+    const { sb, events } = ledgerSb([reply(knownCycle)]);
+    const r = await openLadderGate(sb, { userId: 'u1', realizedEquity: 12_000 });
+    eq(r.margin, 1_000);
+    eq(events[0]?.payload.realized_equity, 12_000);
+    eq(events[1]?.payload.current_tier_index, 2);
+    eq(events[2]?.table, 'ladder_daily_trades');
+  });
+
   // ── 버려진 예약 치우기 ──
   test('오늘의 버려진 예약을 치우고 나서 예약한다', async () => {
     const { sb, deletes } = makeSb();
