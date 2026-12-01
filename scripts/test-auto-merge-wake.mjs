@@ -134,3 +134,84 @@ test('actual SHA wake plus runner uses 4 reads instead of 182, without writes',(
  assert.equal(calls.filter(c=>c.path.endsWith('/check-runs')).length,1);
  assert.ok([...resolved.calls,...calls].every(c=>c.method==='GET'));
 });
+
+// Isolated HTTP boundary: run the real merge gate and callbacks. The fixture
+// has no authority; all requests outside the enumerated fake API fail.
+function runPostMergeFixture(options={}) {
+ const dir=mkdtempSync(join(tmpdir(),'main-ci-receipt-'));
+ try {
+  const stub=join(dir,'fetch.mjs'),calls=join(dir,'calls.json'),input=join(dir,'input.json');
+  writeFileSync(input,JSON.stringify(options));
+  writeFileSync(stub,`
+   import {readFileSync,writeFileSync} from 'node:fs';
+   const o=JSON.parse(readFileSync(process.env.FIXTURE_INPUT,'utf8')),calls=[];
+   process.on('exit',()=>writeFileSync(process.env.FIXTURE_CALLS,JSON.stringify(calls)));
+   const base='b'.repeat(40),head=n=>n.toString(16).padStart(40,'0');
+   globalThis.fetch=async(raw,init={})=>{
+    const u=new URL(raw),method=init.method??'GET',body=init.body?JSON.parse(init.body):null;
+    if(u.origin!=='https://api.github.com')throw Error('fixture forbids network');
+    calls.push({path:u.pathname,method,body});
+    const path=u.pathname.replace('/repos/fixture/repo','');
+    let data,status=200;
+    if(method==='GET'&&path==='/pulls') data=Array.from({length:o.count??1},(_,i)=>({
+      number:70+i,head:{sha:head(70+i)},labels:o.noLabel?[]:[{name:'auto-merge'}]}));
+    else if(method==='GET'&&/^\\/pulls\\/\\d+$/.test(path)){
+      const number=Number(path.split('/').at(-1));
+      data={number,head:{sha:head(number),ref:'untrusted/pr-branch'},base:{sha:base,ref:'main'},
+        draft:false,mergeable:true,mergeable_state:'clean',labels:[{name:'auto-merge'}]};
+    }else if(method==='GET'&&path.startsWith('/git/ref/heads/'))data={object:{sha:base}};
+    else if(method==='GET'&&path.startsWith('/compare/'))data={status:'ahead'};
+    else if(method==='GET'&&path.endsWith('/check-runs'))data={total_count:2,check_runs:[
+      {name:'auto-merge-gate',status:'completed',conclusion:'success'},
+      {name:'verify',status:'completed',conclusion:o.failedCheck?'failure':'success'}]};
+    else if(method==='GET'&&path.endsWith('/status'))data={statuses:[]};
+    else if(method==='POST'&&u.pathname==='/graphql')data={data:{repository:{pullRequest:{
+      reviewThreads:{nodes:[]},reviews:{totalCount:0}}}}};
+    else if(method==='GET'&&/^\\/issues\\/\\d+\\/comments$/.test(path))data=[];
+    else if(method==='POST'&&/^\\/issues\\/\\d+\\/comments$/.test(path))data={id:1};
+    else if(method==='PUT'&&/^\\/pulls\\/\\d+\\/merge$/.test(path)){
+      status=o.mergeStatus??200;data={merged:o.confirmed??true,sha:'c'.repeat(40)};
+    }else if(method==='POST'&&/^\\/actions\\/workflows\\/(auto-rebase|migrate|fly-deploy|ci)\\.yml\\/dispatches$/.test(path)){
+      if(o.callbackTransport&&path.includes('/'+o.callbackTransport+'.yml/'))throw Error('fixture callback transport unavailable');
+      if(path.includes('/ci.yml/')&&o.ciStatus===0)throw Error('fixture transport unavailable');
+      status=path.includes('/ci.yml/')?(o.ciStatus??204):204;data=null;
+    }else throw Error('unexpected fixture request '+method+' '+u.pathname);
+    return new Response(status===204?null:JSON.stringify(data),{status});
+   };`);
+  let status=0,stdout='',stderr='';
+  try {stdout=execFileSync(process.execPath,['--import',pathToFileURL(stub).href,'scripts/auto-merge.mjs'],{
+   cwd:root,encoding:'utf8',timeout:60000,stdio:['ignore','pipe','pipe'],
+   env:{PATH:process.env.PATH,GITHUB_TOKEN:'fixture-no-authority',GITHUB_REPOSITORY:'fixture/repo',
+    FIXTURE_INPUT:input,FIXTURE_CALLS:calls}});
+  }catch(e){status=e.status??1;stdout=String(e.stdout??'');stderr=String(e.stderr??'');}
+  return {status,stdout,stderr,calls:JSON.parse(readFileSync(calls,'utf8'))};
+ } finally {rmSync(dir,{recursive:true,force:true});}
+}
+const ciCalls=r=>r.calls.filter(c=>c.path.endsWith('/workflows/ci.yml/dispatches'));
+test('confirmed multi-PR merge requests existing main CI once, after merge receipts',()=>{
+ const r=runPostMergeFixture({count:2});assert.equal(r.status,0,r.stderr);
+ const ci=ciCalls(r);assert.equal(ci.length,1);assert.deepEqual(ci[0].body,{ref:'main'});
+ assert.ok(r.calls.indexOf(ci[0])>r.calls.findLastIndex(c=>c.method==='PUT'));
+ assert.match(r.stdout,/main CI 실행을 요청했습니다/);
+});
+test('deployment callback failure stays visible while main CI is requested',()=>{
+ const r=runPostMergeFixture({callbackTransport:'fly-deploy'});
+ assert.equal(ciCalls(r).length,1);
+ assert.match(r.stdout,/⚠ fly-deploy를 부르지 못했습니다/);
+ assert.match(r.stdout,/main CI 실행을 요청했습니다/);
+});
+test('HTTP 200 with merged:false does not dispatch post-merge work',()=>{
+ const r=runPostMergeFixture({confirmed:false});assert.equal(r.status,0,r.stderr);
+ assert.equal(r.calls.filter(c=>c.path.includes('/dispatches')).length,0);
+});
+test('rejected merge and failed required check never request main CI',()=>{
+ for(const o of [{mergeStatus:409},{failedCheck:true},{noLabel:true}]){
+  const r=runPostMergeFixture(o);assert.equal(r.status,0,r.stderr);assert.equal(ciCalls(r).length,0);
+ }
+});
+for(const ciStatus of [403,200,0])test('unconfirmed CI request fails the job and preserves existing callbacks: '+ciStatus,()=>{
+ const r=runPostMergeFixture({ciStatus});assert.notEqual(r.status,0);
+ assert.equal(ciCalls(r).length,1);
+ for(const name of ['auto-rebase','migrate','fly-deploy'])
+  assert.equal(r.calls.filter(c=>c.path.endsWith('/workflows/'+name+'.yml/dispatches')).length,1);
+});
