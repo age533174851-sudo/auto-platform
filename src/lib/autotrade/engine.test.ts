@@ -16,7 +16,7 @@
 import { test, eq, assert } from '../../test/harness';
 import {
   buildSnapshot, snapshotFromCandles, evaluateCondition, evaluateAll, checkComparison,
-  calcMACD, calcBollinger, calcStochastic, calcATR, emaSeries, COMPARISON_OPS,
+  calcMACD, calcBollinger, calcStochastic, emaSeries, COMPARISON_OPS,
 } from './engine';
 import type { StrategyCondition } from '@/lib/strategies/types';
 import { INDICATOR_LABEL, OPERATOR_LABEL } from '@/lib/strategies/types';
@@ -179,16 +179,27 @@ export function runAutotradeEngineTests() {
     eq(calcStochastic(flat, flat, flat), null);   // 고=저 면 %K 가 정의되지 않는다
   });
 
+  // `calcATR` 은 이 파일 밖으로 내보내지 않는다 — 저장소에 ATR 이 이미
+  // 둘 더 있고(autobot · market) `check-wiring` 이 쌍둥이를 막는다.
+  // 그래서 **실제로 쓰이는 길**인 스냅샷으로 확인한다.
   test('★ ATR — 고가·저가가 있으면 진짜 True Range, 없으면 근사라고 적는다', () => {
     const closes = rising();
-    const approx = calcATR(closes)!;
-    const real = calcATR(closes, hiOf(closes), loOf(closes))!;
-    eq(approx.basis, 'close_only');
-    eq(real.basis, 'true_range');
+    const approx = buildSnapshot(closes, vols());
+    const real = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    eq(approx.atrBasis, 'close_only');
+    eq(real.atrBasis, 'true_range');
     // 근사는 갭·봉 내부 폭을 못 보므로 변동성을 낮게 센다.
-    assert(real.value > approx.value, `진짜 TR 이 근사보다 작다: ${real.value} vs ${approx.value}`);
-    eq(buildSnapshot(closes, vols()).atrBasis, 'close_only');
-    eq(buildSnapshot(closes, vols(), hiOf(closes), loOf(closes)).atrBasis, 'true_range');
+    assert(real.atr! > approx.atr!, `진짜 TR 이 근사보다 작다: ${real.atr} vs ${approx.atr}`);
+  });
+
+  test('ATR 은 봉이 모자라면 0 이 아니라 아예 없다', () => {
+    // 저장소의 다른 ATR 둘은 이 상황에서 0 을 돌려준다. 0 은 "변동성
+    // 없음"으로 읽히고, 손절 폭 계산에 들어가면 폭이 0 이 된다.
+    const snap = buildSnapshot([1, 2, 3], [1, 1, 1]);
+    eq(snap.atr, undefined);
+    eq(snap.atrBasis, undefined);
+    eq(evaluateCondition(cond({ indicator: 'ATR', operator: '>=', value: 0 }), snap).verdict,
+      'DATA_MISSING');
   });
 
   test('★ ATR — 계산해 놓고 버리던 것을 이제 조건이 읽는다', () => {

@@ -166,8 +166,24 @@ export function calcStochastic(
  *
  * 어느 쪽으로 쟀는지 `basis` 로 같이 돌려준다. 근사는 갭을 못 보므로
  * 변동성을 **낮게** 센다 — 그걸 모르고 손절 폭을 잡으면 좁게 잡힌다.
+ *
+ * ★ 왜 `export` 가 아닌가 — 저장소에 ATR 이 이미 둘 더 있다
+ * ──────────────────────────────────────────────────────────
+ * 처음에 이것을 export 했더니 `check-wiring` 이 막았다. 옳은 지적이다:
+ *
+ *   src/lib/autobot/index.ts  calcATR({highs,lows,closes,period=20})  모자라면 **0**
+ *   src/lib/market/index.ts   calcATR(OHLCV[], period=14)             모자라면 **0**
+ *   여기                      closes + 선택 고저, period=14            모자라면 **null**
+ *
+ * 셋은 입력도 기본 주기도 다르고, 무엇보다 **모르는 상황의 답이 다르다.**
+ * 앞의 둘은 `0` 을 돌려주는데 그건 "변동성 없음"으로 읽힌다 —
+ * `CLAUDE.md` 의 "UNKNOWN 을 0 으로 적지 않는다" 에 걸리는 자리다.
+ * 고치려면 그 둘을 쓰는 곳의 동작이 바뀌므로 이 변경에 섞지 않았다.
+ *
+ * 그래서 넷째 **공용** 판정을 만들지 않고 이 파일 안에만 둔다. 시험은
+ * 실제로 쓰이는 길(`buildSnapshot` 의 `atr`·`atrBasis`)로 확인한다.
  */
-export function calcATR(
+function calcATR(
   closes: number[], highs?: number[], lows?: number[], period = 14,
 ): { value: number; basis: 'true_range' | 'close_only' } | null {
   const hasHL = Array.isArray(highs) && Array.isArray(lows)
