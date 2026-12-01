@@ -408,6 +408,11 @@ export async function applyVetoToSignal(sb: any, input: SignalVetoInput): Promis
     blockedBy: veto.vetoed ? veto.hits.map(h => h.code).join(',') : undefined,
     reason: veto.vetoed
       ? `외부 신호(${input.side})가 위험 규칙에 의해 차단됨 — ${veto.hits.map(h => h.label).join(', ')}`
-      : `Veto ${veto.checkedCount}개 조건 통과`,
+      // **같은 판단이 두 곳에 있으면 갈라진다.** `veto.summary`가 이미
+      // 확인 못 한 규칙을 적으므로 여기서도 같은 사실을 적는다 — 판정
+      // 못 한 것을 "통과"라고 적지 않는다.
+      : veto.unverified.length
+        ? `Veto ${veto.checkedCount}개만 판정 · 확인 못 한 ${veto.unverified.length}개는 통과가 아닙니다`
+        : `Veto ${veto.checkedCount}개 조건 통과`,
   };
 }
