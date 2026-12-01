@@ -31,13 +31,10 @@ import { useBinanceStream } from '@/lib/hooks/useBinanceStream';
 import { usePaperTarget } from '@/lib/trading/usePaperTarget';
 import { targetRequestFields } from '@/lib/trading/paperTarget';
 import { capability, checkIntent } from '@/lib/markets/marketType';
+import type {SpotCostBasis} from '@/lib/markets/costBasis';
+import {SpotCostBasisNotice} from './SpotCostBasisNotice';
 
-interface SpotHolding {
-  qty: number;
-  avgPrice: number | null;
-  realizedPnl: number;
-  feePaid: number;
-}
+type SpotHolding=SpotCostBasis;
 
 export const SpotOrderPanel = memo(function SpotOrderPanel({
   presetPrice, presetSeq, dense,
@@ -325,6 +322,7 @@ export const SpotOrderPanel = memo(function SpotOrderPanel({
             warn={held == null}/>
         <KV k="평균 매수가"
             v={held?.avgPrice == null ? '—' : fmtPrice(held.avgPrice)}/>
+        {held&&<SpotCostBasisNotice basis={held}/>}
         <KV k="평가 손익"
             v={unrealized == null ? '—'
               : `${unrealized >= 0 ? '+' : ''}$${fmtPrice(unrealized)}` +

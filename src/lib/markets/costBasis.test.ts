@@ -7,11 +7,11 @@ import { test, assert, eq } from '../../test/harness';
 import { computeCostBasis, unrealizedPnl, type SpotTrade } from './costBasis';
 
 const buy = (qty: number, price: number, fee = 0, feeAsset = 'USDT'): SpotTrade =>
-  ({ isBuyer: true, qty, price, commission: fee, commissionAsset: feeAsset, baseAsset: 'BTC' });
+  ({ isBuyer: true, qty, price, commission: fee, commissionAsset: feeAsset, baseAsset: 'BTC', quoteAsset:'USDT' });
 const sell = (qty: number, price: number, fee = 0, feeAsset = 'USDT'): SpotTrade =>
-  ({ isBuyer: false, qty, price, commission: fee, commissionAsset: feeAsset, baseAsset: 'BTC' });
+  ({ isBuyer: false, qty, price, commission: fee, commissionAsset: feeAsset, baseAsset: 'BTC', quoteAsset:'USDT' });
 
-const near = (a: number, b: number, eps = 1e-9) => Math.abs(a - b) < eps;
+const near = (a: number|null, b: number, eps = 1e-9) => a!==null&&Math.abs(a - b) < eps;
 
 export function runCostBasisTests() {
   console.log('[현물 원가 — 평균 매수가]');
@@ -56,7 +56,7 @@ export function runCostBasisTests() {
   test('매수 수수료를 USDT로 내면 수량은 그대로다', () => {
     const r = computeCostBasis([buy(1, 100, 0.1, 'USDT')]);
     eq(r.qty, 1);
-    assert(near(r.avgPrice!, 100), String(r.avgPrice));
+    assert(near(r.avgPrice!, 100.1), String(r.avgPrice));
   });
 
   test('매도 수수료는 실현손익에서 뺀다', () => {
@@ -95,7 +95,7 @@ export function runCostBasisTests() {
     const r = computeCostBasis([buy(1, 100), sell(3, 120, 0.1, 'BTC')]);
     eq(r.qty, 0);
     eq(r.avgPrice, null);
-    assert(near(r.realizedPnl, 20), '기록에 없는 입고의 원가를 만들어내면 안 된다');
+    eq(r.realizedPnl,null,'기록에 없는 입고 원가로 순손익을 확정하면 안 된다');
   });
 
   test('수수료 합계를 따로 센다', () => {
@@ -110,6 +110,7 @@ export function runCostBasisTests() {
     const r = computeCostBasis([buy(1, 100), sell(3, 120)]);
     eq(r.qty, 0, '음수 보유가 생겼다 — 현물에는 공매도가 없다');
     assert(r.avgPrice === null);
+    eq(r.realizedPnl,null);
   });
 
   test('수량이 0이거나 값이 이상한 체결은 건너뛴다', () => {
