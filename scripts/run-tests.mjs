@@ -261,6 +261,7 @@ import { runWakeAuthTests } from './src/lib/system/cronAuth.test';
 import { runPaperRunnerStatusTests } from './src/lib/engine/paperRunnerStatus.test';
 import { runWedomScaleInTests } from './src/lib/strategies/wedomScaleIn.test';
 import { runAttestScheduleTests } from './src/lib/smoke/attestSchedule.test';
+import { runAttestContinueTests } from './src/lib/smoke/attestContinue.test';
 import { runDeployDispatchTests } from './src/lib/ci/deployDispatch.test';
 import { runExecutorHealthTests } from './src/lib/jobs/executorHealth.test';
 import { runManualPlanTests } from './src/lib/engine/manualPlan.test';
@@ -492,7 +493,7 @@ runLedgerTests(); runSpotStrategyTests(); runSpotOrderPlanTests(); runCombinedTe
 runOverlayStackTests(); runThemeTests(); runPositionViewTests(); runDisplayTests(); runStatusTests(); runPaperRunnerModeTests(); runDueDiagViewTests(); runInventoryTests();
 runPracticeEnvTests(); runOrderViewTests(); runNewsSchemaTests(); runAnalyzeOneTests(); runCollectTests(); runEnrichPlanTests(); runConsensusTests(); runPricingTests();
 runCalendarTests(); runEconManualEventTests(); runRetentionTests(); runAdminGateTests(); runCommandTests(); runKeymapTests(); runPreTradeChecklistTests(); runReconcileEvidenceTests();
-runAutoMergeGateTests(); runGateBackfillTests(); runAutoRebaseTests(); runEntryBarSignalsTests(); runPaperRunnerStatusTests(); runWedomScaleInTests(); runWakeAuthTests(); runAttestScheduleTests(); runDeployDispatchTests();
+runAutoMergeGateTests(); runGateBackfillTests(); runAutoRebaseTests(); runEntryBarSignalsTests(); runPaperRunnerStatusTests(); runWedomScaleInTests(); runWakeAuthTests(); runAttestScheduleTests(); runAttestContinueTests(); runDeployDispatchTests();
 runExecutorHealthTests(); runManualPlanTests(); runCloseQtyTests(); runSpotConnReadTests(); runWatchCloseTests(); runSessionLogVerdictTests(); runLosslessJsonTests(); runGatePlanTests(); runBinanceTpSlFallbackTests(); runFuturesExecTests(); runPromotionMapTests();
 runTradeModeTests(); runPaperPlanTests(); runDailyLossTests(); runRegimeGateTests(); runRefreshStateTests(); runTrailPlanTests(); runPaperRunnerTests(); runAllocationTests();
 runStoredHoldingsTests(); runStatsTests(); runRoutingTests(); runGateSpotPlanTests(); runLossStreakTests(); runTradeVetoTests(); runCalibrationTests(); runRecordPredictionTests();
