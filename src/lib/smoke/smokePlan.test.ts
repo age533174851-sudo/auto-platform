@@ -41,7 +41,7 @@ export function runSmokePlanTests() {
       { success: true, orders: [{ algoId: '9000000000000000001', symbol: 'ETHUSDT' }] },
     );
     assert(orders !== null);
-    const v = residualVerdict({ position: { ok: true, found: false },
+    const v = residualVerdict({ position: { ok: true, found: false, qty: 0 },
       orders, myStrategyId: SMOKE_STRATEGY_ID, ownedIds: [] });
     eq(v.ok, false); eq(v.code, 'UNKNOWN_PRESENT');
   });
@@ -52,7 +52,7 @@ export function runSmokePlanTests() {
       { success: true, orders: [] },
     );
     assert(orders !== null);
-    const v = residualVerdict({ position: { ok: true, found: false },
+    const v = residualVerdict({ position: { ok: true, found: false, qty: 0 },
       orders, myStrategyId: SMOKE_STRATEGY_ID, ownedIds: [] });
     eq(v.ok, false); eq(v.code, 'UNKNOWN_PRESENT');
   });
@@ -75,7 +75,7 @@ export function runSmokePlanTests() {
         { success: true, orders: [] }, algo,
       );
       eq(orders, null);
-      const v = residualVerdict({ position: { ok: true, found: false },
+      const v = residualVerdict({ position: { ok: true, found: false, qty: 0 },
         orders, myStrategyId: SMOKE_STRATEGY_ID, ownedIds: [] });
       eq(v.ok, false); eq(v.code, 'ORDERS_UNKNOWN');
     }
@@ -86,7 +86,7 @@ export function runSmokePlanTests() {
       { success: true, orders: [] }, { success: true, orders: [] },
     );
     assert(Array.isArray(orders));
-    const v = residualVerdict({ position: { ok: true, found: false },
+    const v = residualVerdict({ position: { ok: true, found: false, qty: 0 },
       orders, myStrategyId: SMOKE_STRATEGY_ID, ownedIds: [] });
     eq(v.ok, true); eq(v.code, 'CLEAR');
   });
