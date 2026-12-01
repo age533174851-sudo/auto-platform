@@ -36,7 +36,7 @@ export async function createHalfLedgerFixture({userId=HALF_LEDGER_USER}={}){
   function open(user=uid,n=0){const a=q(`INSERT INTO paper_accounts(user_id,is_default,balance,initial_balance,started_at) VALUES('${user}',false,20000,20000,clock_timestamp()) RETURNING id`)[0];
    const o=JSON.parse(q(`SELECT paper_half_spot_open('${user}','${a}','entry-${n}','BTCUSDT',10,100,90,clock_timestamp()-interval '1 second')`)[0]);assert.equal(o.code,'OPENED');return {account:a,id:o.positionId,user};}
   const step=(f,action,quantity='NULL',receipt='NULL')=>q(`SELECT paper_half_spot_step('${f.user}','${f.account}','${f.id}','${action}',110,clock_timestamp(),${quantity},${receipt==='NULL'?receipt:"'"+receipt+"'"})`);
-  const read=async(user=uid)=>{reads.length=0;const r=await readHalfSpotLedger(readClient,user);assert.ok(reads.every(r=>r.method==='GET'),'ledger must never issue POST/PATCH/RPC');return r;};
+  const read=async(user=uid,page)=>{reads.length=0;const r=await readHalfSpotLedger(readClient,user,page);assert.ok(reads.every(r=>r.method==='GET'),'ledger must never issue POST/PATCH/RPC');return r;};
   return{db,q,sb,readClient,read,reads,open,step,cleanup,restPort:port,serviceToken:jwt};
  }catch(e){await cleanup();throw e;}
 }

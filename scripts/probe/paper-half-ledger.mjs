@@ -67,10 +67,21 @@ try{
   }else{
    const {closePaperPosition}=createRequire(import.meta.url)('../../src/lib/engine/paperStore.ts');assert.equal((await closePaperPosition(fixture.sb,target.id,110,'MANUAL')).ok,true);await refresh('CLOSED');assert.ok((await item.innerText()).includes('98.95'));
    await item.scrollIntoViewIfNeeded();await page.screenshot({path:join(out,'closed-430.png')});
+   for(let i=10;i<54;i++)fixture.open(session.user.id,i);
+   const count=async n=>page.waitForFunction(n=>document.querySelectorAll('[data-testid="half-spot-ledger-row"]').length===n,n);
+   const older=panel.getByRole('button',{name:'이전 거래 보기'});
+   const first=panel.getByRole('button',{name:'실행 장부 새로고침',exact:true});
+   await first.click();await count(50);await older.click();await count(4);
+   assert.equal(await older.count(),0);
+   const openOnly=panel.getByRole('checkbox',{name:'미청산 포지션만'});
+   await openOnly.check();await count(50);await older.click();await count(3);
+   assert.equal(await panel.locator('[data-state="CLOSED"]').count(),0);
+   assert.equal(await older.count(),0);
+   await openOnly.uncheck();await count(50);
    // A delayed response from the old session must not restore its rows after sign-out.
    let release,started;
    const held=new Promise(r=>{release=r;}),arrived=new Promise(r=>{started=r;});
-   await page.route('**/api/paper/research/half-spot',async route=>{started();await held;try{await route.continue();}catch{}});
+   await page.route(url=>url.pathname==='/api/paper/research/half-spot',async route=>{started();await held;try{await route.continue();}catch{}});
    await panel.getByRole('button',{name:'실행 장부 새로고침',exact:true}).click();await arrived;
    // Supabase's normal auth broadcast must clear prior account data on sign-out.
    await page.evaluate(key=>{localStorage.removeItem(key);const c=new BroadcastChannel(key);c.postMessage({event:'SIGNED_OUT',session:null});setTimeout(()=>c.close(),100);},PROBE_STORAGE_KEY);
@@ -78,7 +89,7 @@ try{
    await page.waitForTimeout(500);assert.ok(!(await panel.innerText()).includes(target.account));assert.equal(await panel.getByTestId('half-spot-ledger-row').count(),0);
   }
   const bounds=await panel.evaluate(el=>({width:innerWidth,scroll:el.scrollWidth,client:el.clientWidth}));assert.ok(bounds.scroll<=bounds.client+1,JSON.stringify(bounds));
-  records.push({width,ownedAccounts:10,foreignFiltered:true,noHorizontalOverflow:true,logoutCleared:width===430});await context.close();
+  records.push({width,ownedAccounts:10,foreignFiltered:true,noHorizontalOverflow:true,logoutCleared:width===430,historyPagingAndOpenFilter:width===430});await context.close();
  }
  assert.ok(requests.every(r=>r.method==='GET'));assert.ok(gatewayRequests.every(r=>['GET','HEAD'].includes(r.method)));
  const evidence={actualBrowserNextPostgrest:true,syntheticAuthAndPaperReceipts:true,productionWrites:0,records,requests,gatewayRequests};writeFileSync(join(out,'evidence.json'),JSON.stringify(evidence,null,2));console.log('PASS',JSON.stringify({mobile:[360,390,430],partial:1,half:5,partialPnl:49.475,closedPnl:98.95,readOnly:true,serverRestart:true,logoutCleared:true}));
