@@ -3,7 +3,7 @@ import { A } from '@/lib/theme/colors';
 import React, { useState, useEffect, useCallback } from 'react';
 import { T } from '@/lib/constants';
 import { Card } from './SharedUI';
-import { SettingField, DefaultHint, settingInput, ResetAll, countChanged } from '@/components/ui/SettingField';
+import { SettingField, SliderField, DefaultHint, settingInput, ResetAll, countChanged } from '@/components/ui/SettingField';
 import { TrendingDown, Info } from 'lucide-react';
 import { DEFAULT_FEAR_DCA, evaluateFearDca, getDcaState, type FearDcaConfig } from '@/lib/strategies/fearDca';
 
@@ -145,17 +145,24 @@ export default function FearDcaPage() {
             style={settingInput(8)} placeholder="BTC" />
         </SettingField>
 
+        {/* 1회 매수금액·전체 시드 — 돈이 얼마나 들어가는지를 정하는 두 숫자다.
+            슬라이더로 대략 잡고, 숫자칸으로 정확히 넣는다. 자릿수 하나
+            어긋난 입력(20000 → 200000)은 SliderField가 min/max로 clamp해서
+            잡는다. 폰에서 0을 하나 더 친 것이 10배 매수로 가지 않는다. */}
         {([
-          { k: 'buyPerTime', l: '1회 매수금액', unit: '원', step: 5000, ch: 12 },
-          { k: 'totalSeed', l: '전체 시드', unit: '원', step: 100000, ch: 14 },
+          { k: 'buyPerTime', l: '1회 매수금액', unit: '원', min: 10_000,  max: 10_000_000,  step: 10_000,
+            hint: '1만원 ~ 1,000만원. 쿨타임·최대 투입비율과 함께 전체 노출을 결정한다.' },
+          { k: 'totalSeed',  l: '전체 시드',   unit: '원', min: 100_000, max: 100_000_000, step: 100_000,
+            hint: '10만원 ~ 1억원. 봇이 공포 DCA에 쓸 수 있는 총 자금.' },
         ] as const).map(f => (
-          <SettingField key={f.k} label={f.l} value={(cfg as any)[f.k]}
-            base={(DEFAULT_FEAR_DCA as any)[f.k]} unit={f.unit}
-            onReset={() => update({ [f.k]: (DEFAULT_FEAR_DCA as any)[f.k] } as any)}>
-            <input type="number" value={(cfg as any)[f.k]} step={f.step} inputMode="numeric"
-              onChange={e => update({ [f.k]: parseFloat(e.target.value) || 0 } as any)}
-              style={settingInput(f.ch)} />
-          </SettingField>
+          <SliderField key={f.k}
+            label={f.l}
+            value={(cfg as any)[f.k]}
+            base={(DEFAULT_FEAR_DCA as any)[f.k]}
+            unit={f.unit}
+            min={f.min} max={f.max} step={f.step}
+            onChange={v => update({ [f.k]: v } as any)}
+            hint={f.hint} />
         ))}
 
         {([
