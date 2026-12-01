@@ -23,7 +23,7 @@
 // 되고, UNKNOWN은 안전을 이유로 안 지우므로 거래소에 계속 쌓인다.
 
 import { flatCleanupPlan, flatCleanupVerdict, type FlatCleanupVerdict } from './flatCleanup';
-import { cancelLedger } from './protectionLedger';
+import { cancelLedger, confirmedFlatPosition } from './protectionLedger';
 import { parseOwnedClientOrderId } from './orderOwnership';
 import { venueIdOf } from '../exchanges/losslessJson';
 
@@ -62,14 +62,13 @@ export async function cleanupOwnedProtectionWhenFlat(
     attempts?: number;
   },
 ): Promise<FlatCleanupResult> {
-  const ops = await import('./venuePositionOps');
-
   // 포지션이 0으로 확인되지 않았으면 **거래소를 더 부르지 않는다.**
-  if (!i.position || i.position.ok !== true || i.position.found) {
+  if (!confirmedFlatPosition(i.position)) {
     const plan = flatCleanupPlan({ position: i.position, orders: null, myStrategyId: i.myStrategyId });
     return { ...flatCleanupVerdict({ plan, ledger: null }), attempts: [], rounds: 0, leftoverReadable: false };
   }
 
+  const ops = await import('./venuePositionOps');
   const orders = await ops.readProtectiveOrders(venue, symbol);
   const plan = flatCleanupPlan({
     position: i.position, orders, myStrategyId: i.myStrategyId,
