@@ -22,7 +22,7 @@ Module._load=function(request,parent,isMain){
   }};},
  };
  if(request==='@/lib/exchanges/crypto')return{decryptSecret:raw=>{assert.equal(raw,'fixture-cipher');return'fixture-no-authority';}};
- if(request==='@/lib/exchanges/binance')return{getSpotTrades:async(key,secret,symbol,limit,testnet)=>{
+ if(request==='@/lib/exchanges/binance')return{binanceBase:({testnet})=>{assert.equal(testnet,true);return'https://testnet.binance.vision';},getSpotTrades:async(key,secret,symbol,limit,testnet)=>{
   fixture.venueReads++;assert.equal(key,'fixture-public');assert.equal(secret,'fixture-no-authority');
   assert.equal(symbol,'BTCUSDT');assert.equal(limit,500);assert.equal(testnet,true);
   if(fixture.error)throw Error('fixture venue read unavailable');return fixture.trades;
@@ -30,6 +30,7 @@ Module._load=function(request,parent,isMain){
  if(typeof request==='string'&&request.startsWith('@/'))request=resolve(root,'src',request.slice(2));
  return original.call(this,request,parent,isMain);
 };
+globalThis.fetch=async url=>{const u=new URL(url);assert.equal(u.origin,'https://testnet.binance.vision');assert.equal(u.pathname,'/api/v3/exchangeInfo');assert.equal(u.searchParams.get('symbol'),'BTCUSDT');return Response.json({symbols:[{symbol:'BTCUSDT',baseAsset:'BTC',quoteAsset:'USDT'}]});};
 const {GET}=require('../src/app/api/binance/spot/trades/route.ts');
 function reset(trades=[]){fixture={trades,filters:[],venueReads:0,adminReads:0,error:false};return fixture;}
 function row(isBuyer,qty,price,commission=0,commissionAsset='USDT',time=1){return{isBuyer,qty:String(qty),price:String(price),commission:String(commission),commissionAsset,time,id:time,orderId:time};}

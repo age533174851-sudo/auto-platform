@@ -14,9 +14,15 @@ import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/server';
 // 평균 매수가 계산은 순수 함수라 lib에 둔다. 라우트 파일은 정해진 이름만
 // export할 수 있고, 무엇보다 이 계산에는 테스트가 필요하다.
 import { computeCostBasis } from '@/lib/markets/costBasis';
+import { readSpotPairMetadata } from '@/lib/exchanges/binanceSpotPair';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
+
+const decimal=(v:unknown):number=>{
+  if(typeof v!=='number'&&!(typeof v==='string'&&/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(v.trim())))return NaN;
+  const n=Number(v);return Number.isFinite(n)?n:NaN;
+};
 
 export async function GET(req: NextRequest) {
   const uid = await resolveUserId(
@@ -54,23 +60,27 @@ export async function GET(req: NextRequest) {
     const { getSpotTrades } = await import('@/lib/exchanges/binance');
     const secret = decryptSecret(conn.api_secret_enc || conn.encrypted_secret || '');
     const sym = symbol.toUpperCase().replace('/', '');
-    const baseAsset = sym.replace(/USDT$|BUSD$|USDC$/, '');
+    const pair=await readSpotPairMetadata(sym,conn.is_testnet===true);
+    if(!pair)return NextResponse.json({ok:false,error:'pair_metadata_unavailable',message:'거래소 페어 통화를 확인하지 못했습니다'}, {status:502});
+    const {baseAsset,quoteAsset}=pair;
 
     const raw = await getSpotTrades(conn.api_key || '', secret, sym, 500, conn.is_testnet === true);
     const trades = raw
       .map((t: any) => ({
         id: t.id, orderId: t.orderId, time: Number(t.time),
         isBuyer: !!t.isBuyer,
-        qty: Number(t.qty), price: Number(t.price),
+        qty: typeof t.isBuyer==='boolean'?decimal(t.qty):NaN, price: decimal(t.price),
         quoteQty: Number(t.quoteQty),
-        commission: Number(t.commission), commissionAsset: String(t.commissionAsset || ''),
-        baseAsset,
+        commission: decimal(t.commission), commissionAsset: typeof t.commissionAsset==='string'?t.commissionAsset.trim().toUpperCase():'',
+        baseAsset,quoteAsset,
       }))
       .sort((a, b) => a.time - b.time);
 
     return NextResponse.json({
       ok: true, marketType: 'SPOT', symbol: sym,
       costBasis: computeCostBasis(trades),
+      pair,
+      history:{complete:false,limit:500,returned:trades.length},
       // 화면에는 최신이 위에 오는 게 자연스럽다
       trades: [...trades].reverse().slice(0, 200),
     }, { headers: { 'Cache-Control': 'no-store' } });
