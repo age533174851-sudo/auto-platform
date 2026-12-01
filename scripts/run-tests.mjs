@@ -85,6 +85,7 @@ import { runPaperCapacityTests } from './src/lib/engine/paperCapacity.test';
 import { runPaperSpotHoldingsTests } from './src/lib/engine/paperSpotHoldings.test';
 import { runInventoryTests } from './src/lib/ui/inventory.test';
 import { runPracticeEnvTests } from './src/lib/autotrade/practiceEnv.test';
+import { runUserStrategySignalTests } from './src/lib/engine/userStrategySignal.test';
 import { runDisplayTests } from './src/lib/ui/display.test';
 import { runDemoDisclosureTests } from './src/lib/ui/demoDisclosure.test';
 import { runReportSourceTests } from './src/lib/ui/reportSource.test';
@@ -512,6 +513,7 @@ runWorkerCoverageTests(); runPositionParseTests(); runTraderScoreTests(); runCon
 runCreatorLedgerTests();
 runCreatorIntakeTests();
 runSignalPathTests(); runVenueBarsTests(); runLoginDiagnosticTests(); runPairTests();
+runUserStrategySignalTests();
 runAutotradeEngineTests(); runTpslPlanTests(); runPreferencesTests(); runPanelPrefsTests(); runGlobalStopTests(); runNewsFeedTests(); runRichTextTests(); runTokensTests(); runTradingLayoutTests(); runAutoCockpitTests(); runExecutionProfileTests(); runDedicated100xTests(); runScalpSignalTests(); runRiskContextTests(); runConnectionTests(); runScalpRunTests(); runScheduleExitTests(); runOAuthProvidersTests(); runSignupOutcomeTests(); runProfileSimTests();
 runMonteCarloTests(); runRoundLedgerTests(); runIdempotencyTests(); runPendingReconcileTests(); runAutotradeTimingTests(); runEvaluationLoopTests(); runSchedulePollTests(); runScheduleToggleTests();
 runPickConnectionTests(); runOrderCycleTests(); runLeverageSyncTests(); runMismatchRecoveryTests(); runTabGroupsTests(); runOrderSizingTests(); runOwnerBootstrapTests(); runConvictionTests();

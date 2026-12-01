@@ -5,6 +5,7 @@ import { NO_TIME_EXIT_HOURS } from './paperExitSweep';
 import { planEntry, planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 import { buildPaperPlan } from './paperPlan';
 import { dispatchPaperEntry } from './paperDispatch';
+import { userStrategySignal, type UserStrategySignalSpec } from './userStrategySignal';
 import { closePaperPosition } from './paperStore';
 import { availableView } from './paperAvailable';
 import { parseBarInterval, DEFAULT_BAR_INTERVAL, BAR_INTERVALS, type BarInterval } from '../risk/bars';
@@ -67,6 +68,53 @@ export const DEFAULT_PAPER_BOT = 'paper-auto-v1';
 function fieldOmitted(raw: unknown): boolean {
   if (raw == null) return true;
   return typeof raw === 'string' && raw.trim() === '';
+}
+
+/**
+ * 봇 설정에 저장된 **사용자 전략**을 읽는다.
+ *
+ * `'user-strategy'` 신호는 규칙이 데이터다. 그 데이터가 없거나 모양이
+ * 틀리면 **조용히 다른 전략으로 돌리지 않는다** — 사용자는 자기 전략을
+ * 켰다고 생각하는데 추세 추종이 돌면 그 봇의 기록이 쓸모없어진다.
+ */
+export function readBotUserStrategy(config: unknown):
+  { spec: UserStrategySignalSpec | null; bad: string | null } {
+  const raw = config && typeof config === 'object' && !Array.isArray(config)
+    ? (config as Record<string, unknown>).userStrategy : undefined;
+  if (fieldOmitted(raw)) return { spec: null, bad: null };
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { spec: null, bad: '사용자 전략의 모양이 올바르지 않습니다' };
+  }
+  const o = raw as Record<string, unknown>;
+  if (!Array.isArray(o.conditions) || o.conditions.length === 0) {
+    return { spec: null, bad: '사용자 전략에 조건이 없습니다' };
+  }
+  // 조건 하나하나가 최소한 지표 이름을 들고 있어야 한다.
+  for (const c of o.conditions) {
+    if (c == null || typeof c !== 'object' || Array.isArray(c)) {
+      return { spec: null, bad: '조건 하나의 모양이 올바르지 않습니다' };
+    }
+    const ind = (c as Record<string, unknown>).indicator;
+    if (typeof ind !== 'string' || ind.trim() === '') {
+      return { spec: null, bad: '지표 이름이 없는 조건이 있습니다' };
+    }
+  }
+  const action = String(o.action ?? '').toLowerCase();
+  if (action !== 'buy' && action !== 'sell') {
+    return { spec: null, bad: `매매 방향이 'buy'·'sell' 이 아닙니다: ${String(o.action).slice(0, 20)}` };
+  }
+  // **손절은 필수다.** 없으면 대신 정해 주지 않고 거절한다.
+  const stop = Number(o.stopLossPct);
+  if (!Number.isFinite(stop) || stop <= 0) {
+    return { spec: null, bad: '손절(%)이 없거나 0 이하입니다 — 모의 주문도 손절이 필수입니다' };
+  }
+  if (o.takeProfitPct != null && o.takeProfitPct !== '') {
+    const tp = Number(o.takeProfitPct);
+    if (!Number.isFinite(tp) || tp <= 0) {
+      return { spec: null, bad: '익절(%)이 숫자가 아닙니다' };
+    }
+  }
+  return { spec: o as UserStrategySignalSpec, bad: null };
 }
 
 export function readBotSignal(config: unknown): { signal: EntrySignalId; bad: string | null } {
@@ -164,7 +212,14 @@ export function parsePaperAutomationControl(body: unknown):
     /** 봉 주기. **`null`은 "안 적었다"** — 저장된 값을 지키게 한다 */
     timeframe: BarInterval | null;
     /** 배율. **`null`은 "안 적었다"** — 저장된 값을 지키게 한다 */
-    leverage: number | null } | null {
+    leverage: number | null;
+    /**
+     * 사용자가 만든 전략. **`null`은 "안 적었다"** — 저장된 것을 지킨다.
+     *
+     * `signal === 'user-strategy'` 인데 지금도 안 보내고 저장된 것도
+     * 없으면 거절한다(아래). 조용히 다른 전략으로 돌리지 않는다.
+     */
+    userStrategy: UserStrategySignalSpec | null } | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   const b = body as Record<string, unknown>;
   // **안 적으면 옛 봇이다.** 이 줄이 없으면 예전 화면이 보내던 요청이
@@ -172,7 +227,8 @@ export function parsePaperAutomationControl(body: unknown):
   const botId = b.botId == null || b.botId === '' ? DEFAULT_PAPER_BOT : String(b.botId);
   if (!PAPER_BOT_ID.test(botId)) return null;
   // 끄는 데는 전략이 필요하지 않다. null은 "안 적었다"다.
-  if (b.action === 'stop') return { enabled: false, symbol: 'BTCUSDT', interval: 60, botId, signal: null, timeframe: null, leverage: null };
+  if (b.action === 'stop') return { enabled: false, symbol: 'BTCUSDT', interval: 60, botId,
+    signal: null, timeframe: null, leverage: null, userStrategy: null };
   // **화면이 고를 수 있는 종목과 같아야 한다.** #658에서 화면 드롭다운에
   // SOLUSDT를 넣었는데 이 목록에 없어서 400으로 거절됐다 — 고를 수 있는데
   // 눌리지 않는 자리였다.
@@ -191,7 +247,16 @@ export function parsePaperAutomationControl(body: unknown):
   const levOmitted = fieldOmitted(b.leverage);
   const leverage = levOmitted ? null : parseBotLeverage(b.leverage);
   if (!levOmitted && leverage == null) return null;
-  return { enabled: true, symbol: b.symbol as string, interval: b.interval as number, botId, signal, timeframe, leverage };
+  // 사용자 전략도 같다 — 모양이 틀리면 조용히 버리지 않고 400으로 거절한다.
+  const usOmitted = fieldOmitted(b.userStrategy);
+  const us = usOmitted ? { spec: null, bad: null } : readBotUserStrategy({ userStrategy: b.userStrategy });
+  if (us.bad) return null;
+  // `'user-strategy'`를 골랐는데 전략이 **지금도 없고** 저장된 것도 모르면
+  // 돌릴 것이 없다. 저장된 것이 있는지는 라우트가 안다 — 여기서는 "이번에
+  // 안 보냈다"만 알 수 있으므로, 신호와 전략을 **함께 보낸 경우**만
+  // 새로 켜는 것으로 본다. 신호만 바꾸는 요청은 저장된 전략을 쓴다.
+  return { enabled: true, symbol: b.symbol as string, interval: b.interval as number, botId,
+    signal, timeframe, leverage, userStrategy: us.spec };
 }
 
 const n = (v: unknown): number | null => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
@@ -338,6 +403,9 @@ export async function evaluatePaperAutomation(sb: any, run: any,
     // 고가·저가·거래량이 있어야 표현된다 — 없으면 그 전략들은 쉰다.
     bars:verdict.regime?.dataOk ? (regime.bars ?? null) : null,
     signal:bot.signal, nowMs:Date.now(),
+    // 사용자 전략은 **설정에서** 온다. 여기서 조건을 평가하지 않는다 —
+    // 그 판정은 `entrySignals`('user-strategy')가 한다.
+    userStrategy:readBotUserStrategy(run.config).spec,
     markPrice:quotes.get(run.symbol) ?? null,
     // **이 봇이 들고 있는 것만 센다.** 계좌 전체 한도는 `paper_auto_open`
     // (104번)이 "켜 둔 봇 수"로 지킨다. 여기서 계좌 전체를 세면 BTC 봇이
