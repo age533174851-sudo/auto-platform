@@ -5,6 +5,7 @@ import { NO_TIME_EXIT_HOURS } from './paperExitSweep';
 import { planEntry, planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 import { buildPaperPlan } from './paperPlan';
 import { dispatchPaperEntry } from './paperDispatch';
+import { isPaperBotSymbol } from './paperSymbols';
 import { closePaperPosition } from './paperStore';
 import { availableView } from './paperAvailable';
 import { parseBarInterval, DEFAULT_BAR_INTERVAL, BAR_INTERVALS, type BarInterval } from '../risk/bars';
@@ -176,7 +177,14 @@ export function parsePaperAutomationControl(body: unknown):
   // **화면이 고를 수 있는 종목과 같아야 한다.** #658에서 화면 드롭다운에
   // SOLUSDT를 넣었는데 이 목록에 없어서 400으로 거절됐다 — 고를 수 있는데
   // 눌리지 않는 자리였다.
-  if (b.action !== 'start' || !['BTCUSDT','ETHUSDT','SOLUSDT'].includes(String(b.symbol))
+  //
+  // 그 뒤에도 같은 일이 한 층 아래에서 계속됐다: 여기와 화면은 고쳤는데
+  // **표의 CHECK 는 BTC·ETH 그대로**여서, SOL 을 고르면 이 검증을 통과한
+  // 뒤 RPC 가 CHECK 위반으로 실패하고 409 "기본 모의 계좌를 먼저
+  // 시작하세요"가 떴다. 계좌 문제가 아닌데 계좌를 고치라고 말한 것이다.
+  //
+  // 이제 목록은 `paperSymbols.ts` 한 곳이고, 표에는 모양 검사만 남는다.
+  if (b.action !== 'start' || !isPaperBotSymbol(b.symbol)
       || ![60,300,900].includes(b.interval as number)) return null;
   // 모르는 전략 이름은 **400으로 거절한다.** 조용히 기본값으로 켜 주면
   // 사용자는 역추세 봇을 켰다고 생각하는데 추세 추종이 돈다.
