@@ -192,7 +192,9 @@ test('actual startAttempt still says FILL PASS when required Algo intent failed 
 test('actual start and settle use the same persisted Algo identity through readback, close and cleanup',async t=>{
   const x=await scenario(t,{viaStart:true,viaSettle:true,fillAck:false});
   assert.equal(x.r.ok,true,JSON.stringify(x.r));
-  assert.equal(x.close.verdict,'PASS',JSON.stringify(x.close));
+  assert.equal(x.close.verdict,'UNKNOWN',JSON.stringify(x.close));
+  assert.equal(x.row.steps.CLOSE.state,'UNKNOWN');
+  assert.equal(x.row.steps._closeFill.state,'UNVERIFIED');
   assert.equal(x.row.steps.RECONCILE.state,'PASS');
   assert.equal(x.row.steps.POSITION_ZERO.state,'PASS');
   assert.equal(x.row.steps.ORDERS_ZERO.state,'PASS');

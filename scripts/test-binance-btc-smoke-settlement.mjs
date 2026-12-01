@@ -9,7 +9,7 @@ registerHooks({resolve(s,c,next){
     if(s==='../exchanges/loadCreds')return next(mock('export async function loadFuturesCreds(){return globalThis.__bst.creds}'),c);
     if(s==='../engine/venuePositionOps')return next(mock(
       "const f=(k)=>(...args)=>globalThis.__bst[k](...args); export const readOpenPosition=f('readOpenPosition'), closeSymbolPosition=f('closeSymbolPosition'), readProtectiveOrders=f('readProtectiveOrders'), readAllOpenOrdersForSmoke=f('readAllOpenOrdersForSmoke'), cancelExact=f('cancelExact');"),c);
-    if(s==='../ledger/writeLedger')return next(mock("export async function recordLedgerEvent(){}"),c);
+    if(s==='../ledger/writeLedger')return next(mock("export async function recordLedgerEvent(...args){globalThis.__bst.ledgerWrites.push(args)}"),c);
   }
   if(s.startsWith('.')&&c.parentURL){
     const u=new URL(s+'.ts',c.parentURL);if(u.protocol==='file:'&&existsSync(u))return next(u.href,c);
@@ -25,10 +25,10 @@ function asVenue(r){
   return {algoId:r.algoId,clientAlgoId:r.clientAlgoId,orderType:r.kind,symbol:'BTCUSDT',side:r.closeSide,
     closePosition:true,algoType:'CONDITIONAL',positionSide:'BOTH',algoStatus:'NEW',workingType:'MARK_PRICE',triggerPrice:String(r.trigger)};
 }
-async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,bookFailure=false,sticky=false,tamper=false,missingAck=false,foreign=false}={}){
+async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,alreadyFlat=false,bookFailure=false,sticky=false,tamper=false,missingAck=false,foreign=false}={}){
   const oldFetch=globalThis.fetch;
   t.after(()=>{globalThis.fetch=oldFetch;delete globalThis.__bst});
-  const calls=[],writes=[];
+  const calls=[],writes=[],ledgerWrites=[];
   const book=new Map([stop,takeProfit].map(ref=>[ref.algoId,asVenue(ref)]));
   const f={...stop,algoId:'555',clientAlgoId:'smo-aaaaaaaaaaBTCUSDS0'};
   if(foreign)book.set(f.algoId,asVenue(f));
@@ -48,11 +48,16 @@ async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,bookFailure=fa
     }
     assert.fail('Unexpected venue call '+init.method+' '+u.pathname);
   };
-  let qty=0.002;
+  let qty=alreadyFlat?0:0.002;
   globalThis.__bst={
+    ledgerWrites,
     creds:{ok:true,exchange:'binance',testnet:flag,isTestnetRaw:raw,key:'settle-fixture',secret:'fixture-secret'},
     async readOpenPosition(){calls.push('POSITION_GET');return {ok:true,found:qty!==0,qty,side:qty===0?null:'LONG'}},
-    async closeSymbolPosition(){calls.push('REDUCE_ONLY_CLOSE');if(!open)qty=0;return {attempted:true,ok:true,exchangeOrderId:'99'}},
+    async closeSymbolPosition(){
+      if(alreadyFlat){calls.push('ALREADY_FLAT');return {attempted:false,ok:true};}
+      calls.push('REDUCE_ONLY_CLOSE');if(!open)qty=0;
+      return {attempted:true,ok:true,exchangeOrderId:'99'}; // ACK, not a receipt
+    },
     async readProtectiveOrders(){calls.push('REGULAR_GET');return []},
     async cancelExact(){assert.fail('Algo IDs cannot enter ordinary cancel')},
     async readAllOpenOrdersForSmoke(){
@@ -63,11 +68,12 @@ async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,bookFailure=fa
   };
   const sb={from(table){assert.equal(table,'smoke_tests');return {update(p){writes.push(p);return this},eq(){return {error:null}}}}};
   const row={id:'abcdef56-78aa-4fab-9000-000000000000',user_id:'fixture',connection_id:'fixture',mode,
+    exit_order_id:'stale-venue-id',exit_avg_price:'60001',entry_qty:'0.002',
     client_order_id:'smo-abcdef5678BTCUSDE0',symbol:'BTCUSDT',side:'LONG',hold_min:1,
     steps:{PREFLIGHT:{state:'PASS'},ENTRY:{state:'PASS'},FILL:{state:'PASS'},STOP:{state:'PASS'},TAKE_PROFIT:{state:'PASS'},
       _binanceBtcAlgo:{stop:missingAck?null:stop,takeProfit,stopSpec:spec(tamper?f:stop),takeProfitSpec:spec(takeProfit)}}};
   const result=await settleAttempt(sb,row,{cancel:true});
-  return {result,writes,calls,book};
+  return {result,writes,calls,book,ledgerWrites};
 }
 test('settleAttempt confirms exact Algo cancellations after close and final both-books read',async t=>{
   const {result,writes,calls,book}=await run(t);
@@ -104,4 +110,22 @@ test('book read failure or acknowledged but still open Algo cancel never proves 
 test('sticky protection remains a failed cancellation despite a positive DELETE response',async t=>{
   const {result,writes,book}=await run(t,{sticky:true});
   assert.equal(result.verdict,'FAIL'); assert.notEqual(writes.at(-1).steps.ORDERS_ZERO.state,'PASS');assert.equal(book.size,2);
+});
+
+test('already flat plus stale row fields proves exposure only, not an exchange fill',async t=>{
+  const {result,writes,calls,ledgerWrites}=await run(t,{alreadyFlat:true});
+  assert.equal(result.evidence.positionZero,true);
+  assert.ok(calls.includes('ALREADY_FLAT'));
+  assert.equal(calls.includes('REDUCE_ONLY_CLOSE'),false);
+  assert.deepEqual(ledgerWrites,[]);
+  assert.equal(writes.at(-1).steps._closeFill.state,'UNVERIFIED');
+  assert.equal(writes.at(-1).steps.CLOSE.state,'UNKNOWN');
+});
+test('reduce-only close ACK with an order ID plus flat does not fabricate an exchange fill',async t=>{
+  const {result,writes,calls,ledgerWrites}=await run(t);
+  assert.equal(result.evidence.positionZero,true);
+  assert.ok(calls.includes('REDUCE_ONLY_CLOSE'));
+  assert.deepEqual(ledgerWrites,[]);
+  assert.equal(writes.at(-1).steps._closeFill.state,'UNVERIFIED');
+  assert.equal(writes.at(-1).steps.CLOSE.state,'UNKNOWN');
 });

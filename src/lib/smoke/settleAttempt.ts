@@ -324,11 +324,17 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
     residualMine: evidence.residualMine, residualUnknown: evidence.residualUnknown,
   }) : null;
 
-  // ── 장부: 청산을 적는다 ──
-  //
-  // **포지션이 0으로 증명됐을 때만** 적는다. 청산 주문을 보낸 것과
-  // 닫힌 것은 다른 사실이고, 장부는 사실만 담는다.
-  if (evidence.positionZero === true) {
+  // For the scoped Binance BTC smoke, flatness and order ACK do not prove
+  // a venue fill (identity, quantity, price and transaction time).
+  if (taggedAlgo) {
+    const note = evidence.positionZero === true
+      ? '포지션 0은 확인했으나, 거래소 청산 체결 영수증은 확인하지 못했습니다'
+      : '거래소 청산 체결 영수증을 확인하지 못했습니다';
+    steps._closeFill = { state: 'UNVERIFIED', reason: note };
+    if (steps.CLOSE?.state === 'PASS' || (evidence.positionZero === true && steps.CLOSE?.state !== 'FAIL')) {
+      steps.CLOSE = step('UNKNOWN', note);
+    }
+  } else if (evidence.positionZero === true) {
     try {
       const { recordLedgerEvent } = await import('../ledger/writeLedger');
       await recordLedgerEvent(sb, {
