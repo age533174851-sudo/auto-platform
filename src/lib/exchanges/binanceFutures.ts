@@ -2263,7 +2263,7 @@ export async function createBinanceBtcSmokeAlgo(
   });
 }
 
-/** Read-only BTC smoke evidence candidate; no route enables this factory yet. */
+/** Read-only BTC smoke evidence; called by the owner-authenticated receipts GET. */
 export async function createBinanceBtcSmokeReadback(
   key: string, secret: string, scope: BtcReceiptScope,
 ) {
