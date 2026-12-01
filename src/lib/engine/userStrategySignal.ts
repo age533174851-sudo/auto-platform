@@ -1,0 +1,175 @@
+// src/lib/engine/userStrategySignal.ts
+//
+// **전략 빌더로 만든 전략을 서버 모의 봇이 실제로 돌리는 신호.**
+//
+// 왜 이것이 없었는가 — 전수 추적한 결과
+// ─────────────────────────────────────
+// 사용자가 전략 빌더에서 전략을 만들면 `user_strategies` 표에 저장되고,
+// 관리자 화면이 `.eq('enabled', true)` 로 **개수까지 센다.** 그런데 그
+// 표를 읽어 주문을 만드는 코드는 저장소 전체에 없었다 (기준 SHA
+// `308365d3` 에서 `user_strategies` 를 읽는 곳은 4군데이고 전부 동기화·
+// 집계였다).
+//
+// 조건을 평가하는 코드는 있었다 — `/api/autotrade/tick` 이다. 그런데 그
+// 라우트의 5번째 줄이 이렇게 적어 뒀다:
+//
+//     실제 체결은 클라이언트에서 (paper 모드만), 이 API는 평가만.
+//
+// 그래서 사용자 전략은 **브라우저 탭이 열려 있는 동안만** 평가됐고,
+// 체결은 아무도 하지 않았다(`AutoTradeEngine.tsx` 는 모의 체결도 하지
+// 않는다 — 탭을 닫으면 청산할 사람이 없기 때문이다).
+//
+// 한편 서버 모의 봇은 **잘 돌고 있었다**: Worker → `/api/paper/exit-monitor`
+// → `runDuePaperAutomation` → `dispatchPaperEntry` → `openPaperPosition`.
+// 다만 진입 신호를 `ENTRY_SIGNAL_IDS` 아홉 개 중에서만 골랐다.
+//
+// 그래서 새 주문 경로를 만들지 않는다. **이미 도는 길의 열 번째 신호**로
+// 붙인다. 수량·증거금·손절 집행·청산 감시·수수료는 전부 그대로다.
+//
+// 이 파일이 지키는 것
+// ───────────────────
+//  · **조건 판정을 복제하지 않는다.** 화면이 쓰는 `evaluateAll` 과
+//    같은 파일을 부른다 — 두 벌이면 화면과 봇이 다른 답을 낸다
+//  · **엔진이 모르는 조건은 "안 맞았다"가 아니라 "영원히 안 걸린다"**
+//  · **봉이 없으면 종가로 지어내지 않는다** — 쉰다
+//  · **사용자가 적은 손절·익절을 낮추지 않는다.** 없으면 대신 정해 주지
+//    않고 들어가지 않는다
+import type { StrategyCondition } from '@/lib/strategies/types';
+import type { Bar } from '../risk/bars';
+import { snapshotFromCandles, evaluateAll } from '../autotrade/engine';
+
+/** 봇 설정에 저장된 사용자 전략. jsonb 에서 오므로 전부 unknown 으로 받는다 */
+export interface UserStrategySignalSpec {
+  /** 어느 전략인지 — 로그에 남는다 */
+  id?: unknown;
+  name?: unknown;
+  /** 'buy' | 'sell' */
+  action?: unknown;
+  conditions?: unknown;
+  /** 사용자가 적은 손절(%) — **필수**. 없으면 들어가지 않는다 */
+  stopLossPct?: unknown;
+  /** 사용자가 적은 익절(%) — 선택 */
+  takeProfitPct?: unknown;
+}
+
+export interface UserStrategySignalVerdict {
+  side: 'LONG' | 'SHORT' | null;
+  reason: string;
+  stopPrice?: number;
+  takeProfit?: number;
+}
+
+/** 유한한 양수만. `null`·`''`·`NaN`·음수는 "모름"이다 */
+function pos(v: unknown): number | null {
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** 봉 하나가 쓸 수 있는 모양인가 */
+function usableBar(b: unknown): b is Bar {
+  if (b == null || typeof b !== 'object') return false;
+  const r = b as Record<string, unknown>;
+  for (const k of ['open', 'high', 'low', 'close']) {
+    const n = Number(r[k]);
+    if (!Number.isFinite(n) || n <= 0) return false;
+  }
+  // 거래량은 0 일 수 있다 — 0 은 "없음"이 아니라 "안 거래됨"이다.
+  return Number.isFinite(Number(r.volume));
+}
+
+/** 조건을 평가할 만한 봉 수. MACD(12·26·9) 가 가장 길어서 그 기준이다 */
+export const USER_STRATEGY_MIN_BARS = 40;
+
+/**
+ * 사용자 전략 하나를 지금 봉에 걸어 본다.
+ *
+ * `side` 가 `null` 이면 들어가지 않는다. **이유를 반드시 적는다** —
+ * "아무 일도 안 일어난 화면"과 "조건이 안 맞아서 쉬는 중"은 완전히 다른
+ * 상태인데, 이유가 없으면 똑같이 보인다.
+ */
+export function userStrategySignal(i: {
+  spec: UserStrategySignalSpec | null | undefined;
+  bars: Bar[] | null | undefined;
+  markPrice: number | null | undefined;
+}): UserStrategySignalVerdict {
+  const spec = i.spec;
+  if (!spec) {
+    return { side: null, reason: '봇에 사용자 전략이 저장돼 있지 않습니다' };
+  }
+  const name = String(spec.name ?? spec.id ?? '이름 없는 전략');
+
+  const conditions = Array.isArray(spec.conditions) ? (spec.conditions as StrategyCondition[]) : null;
+  if (!conditions || conditions.length === 0) {
+    // 조건 없는 전략은 통과가 아니다. **빈 조건을 "전부 충족"으로 읽지 않는다.**
+    return { side: null, reason: `'${name}' 에 조건이 하나도 없습니다 — 영원히 걸리지 않습니다` };
+  }
+
+  const action = String(spec.action ?? '').toLowerCase();
+  const side: 'LONG' | 'SHORT' | null =
+    action === 'buy' ? 'LONG' : action === 'sell' ? 'SHORT' : null;
+  if (!side) {
+    return { side: null, reason: `'${name}' 의 매매 방향이 '${action || '(비어 있음)'}' 입니다` };
+  }
+
+  // **손절은 필수다.** 사용자가 안 적었으면 대신 정해 주지 않는다 —
+  // 그건 그 사람의 전략을 바꾸는 것이다(`CLAUDE.md`).
+  const stopPct = pos(spec.stopLossPct);
+  if (stopPct == null) {
+    return { side: null,
+      reason: `'${name}' 에 손절(%)이 없습니다 — 모의 주문도 손절이 필수입니다. 대신 정해 주지 않습니다` };
+  }
+  const tpPct = pos(spec.takeProfitPct);
+
+  // 봉이 없으면 **종가로 지어내지 않는다.** 이 신호는 쉰다.
+  const bars = Array.isArray(i.bars) ? i.bars.filter(usableBar) : [];
+  if (bars.length < USER_STRATEGY_MIN_BARS) {
+    return { side: null,
+      reason: `'${name}' 을 평가할 봉이 모자랍니다 (${bars.length}/${USER_STRATEGY_MIN_BARS})` };
+  }
+
+  const price = pos(i.markPrice);
+  if (price == null) {
+    return { side: null, reason: '시세를 확인하지 못했습니다 — 지어낸 가격으로 들어가지 않습니다' };
+  }
+
+  // **조건 판정을 복제하지 않는다.** 화면(`/api/autotrade/tick`)이 쓰는
+  // 것과 같은 함수다.
+  const snap = snapshotFromCandles({
+    closes: bars.map(b => Number(b.close)),
+    volumes: bars.map(b => Number(b.volume)),
+    highs: bars.map(b => Number(b.high)),
+    lows: bars.map(b => Number(b.low)),
+  });
+  const ev = evaluateAll(conditions, snap);
+
+  // 엔진이 모르는 조건이 섞여 있으면 **기다려도 안 걸린다.** 사람이
+  // 고쳐야 한다는 것을 그대로 적는다 — "조건 불충족"으로 뭉개면
+  // 사용자는 영원히 안 걸릴 봇을 켜 두고 기다린다.
+  if (ev.neverPasses && ev.unsupported.length > 0) {
+    return { side: null,
+      reason: `'${name}' 은 지금 설정으로는 걸리지 않습니다 — 평가기가 모르는 조건: ${ev.unsupported.join(', ')}` };
+  }
+  if (!ev.allPass) {
+    const miss = ev.dataMissing;
+    return { side: null,
+      reason: `'${name}' 조건 ${ev.passCount}/${ev.details.length} 통과`
+            + (miss.length ? ` · 봉 부족으로 못 본 지표: ${miss.join(', ')}` : '') };
+  }
+
+  // 손절·익절은 **사용자가 적은 퍼센트 그대로** 가격으로 바꾼다.
+  // `planEntry` 가 `stopPrice`·`takeProfit` 을 받아 그대로 쓴다.
+  const stopPrice = side === 'LONG'
+    ? price * (1 - stopPct / 100)
+    : price * (1 + stopPct / 100);
+  const takeProfit = tpPct == null ? undefined
+    : (side === 'LONG' ? price * (1 + tpPct / 100) : price * (1 - tpPct / 100));
+
+  return {
+    side,
+    reason: `'${name}' 조건 ${ev.passCount}/${ev.details.length} 충족 — ${side}`
+          + ` (손절 ${stopPct}%${tpPct == null ? '' : ` · 익절 ${tpPct}%`})`,
+    stopPrice: Number(stopPrice.toFixed(8)),
+    ...(takeProfit == null ? {} : { takeProfit: Number(takeProfit.toFixed(8)) }),
+  };
+}
