@@ -13,7 +13,10 @@ export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 const HEADERS = { 'Cache-Control': 'private, no-store', Vary: 'Authorization' };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const fail = (code: string, status: number) => NextResponse.json({ ok: false, code }, { status, headers: HEADERS });
+const fail = (code: string, status: number) => NextResponse.json({
+  ok: false, code, roundTripComplete: false, positionAndBooksConfirmed: false,
+  protectionConfirmed: false, recoveryComplete: false, mayStartSmoke: false,
+}, { status, headers: HEADERS });
 const object = (v: unknown): Record<string, any> | null => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : null;
 
 export async function GET(req: NextRequest) {
