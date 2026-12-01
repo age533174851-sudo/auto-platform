@@ -266,6 +266,7 @@ import { runDeployDispatchTests } from './src/lib/ci/deployDispatch.test';
 import { runExecutorHealthTests } from './src/lib/jobs/executorHealth.test';
 import { runManualPlanTests } from './src/lib/engine/manualPlan.test';
 import { runPairTests } from './src/lib/markets/pair.test';
+import { runLadderSizingTests } from './src/lib/strategies/ladderSizing.test';
 import { runVolatilityBaselineTests } from './src/lib/strategies/volatilityBaseline.test';
 import { runRiskVetoTests } from './src/lib/strategies/riskVeto.test';
 import { runTpslPlanTests } from './src/lib/exchanges/tpslPlan.test';
@@ -514,7 +515,7 @@ runContractSpecTests(); runQuantizeTests(); runDisplayScaleTests(); runStatusRep
 runWorkerCoverageTests(); runPositionParseTests(); runTraderScoreTests(); runConsensusSignalTests(); runWedomDisciplineTests(); runNineKstMonitorPolicyTests(); runYoutubeLiveTests(); runCreatorEdgeTests(); runClockAnchorTests();
 runCreatorLedgerTests();
 runCreatorIntakeTests();
-runSignalPathTests(); runVenueBarsTests(); runLoginDiagnosticTests(); runPairTests(); runVolatilityBaselineTests(); runTpslPlanTests(); runPreferencesTests(); runPanelPrefsTests(); runGlobalStopTests(); runNewsFeedTests(); runRichTextTests(); runTokensTests(); runTradingLayoutTests(); runAutoCockpitTests(); runExecutionProfileTests(); runDedicated100xTests(); runScalpSignalTests(); runRiskContextTests(); runConnectionTests(); runScalpRunTests(); runScheduleExitTests(); runOAuthProvidersTests(); runSignupOutcomeTests(); runProfileSimTests(); runRiskVetoTests(); runAutotradeEngineTests();
+runSignalPathTests(); runVenueBarsTests(); runLoginDiagnosticTests(); runPairTests(); runLadderSizingTests(); runTpslPlanTests(); runPreferencesTests(); runPanelPrefsTests(); runGlobalStopTests(); runNewsFeedTests(); runRichTextTests(); runTokensTests(); runTradingLayoutTests(); runAutoCockpitTests(); runExecutionProfileTests(); runDedicated100xTests(); runScalpSignalTests(); runRiskContextTests(); runConnectionTests(); runScalpRunTests(); runScheduleExitTests(); runOAuthProvidersTests(); runSignupOutcomeTests(); runProfileSimTests(); runVolatilityBaselineTests(); runRiskVetoTests(); runAutotradeEngineTests();
 runMonteCarloTests(); runRoundLedgerTests(); runIdempotencyTests(); runPendingReconcileTests(); runAutotradeTimingTests(); runEvaluationLoopTests(); runSchedulePollTests(); runScheduleToggleTests();
 runPickConnectionTests(); runOrderCycleTests(); runLeverageSyncTests(); runMismatchRecoveryTests(); runTabGroupsTests(); runOrderSizingTests(); runOwnerBootstrapTests(); runConvictionTests();
 runPaperStreakTests(); runRegimeCollectTests(); runBarMarketTests(); runPaperDailyLossTests(); runSleeveLedgerTests(); runOrderIntentTests(); runProtectionRepairTests(); runPriceBasisTests(); runContextSwitchTests();
