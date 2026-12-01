@@ -12,8 +12,8 @@ const db={from(table){assert.ok(['smoke_tests','exchange_connections'].includes(
 const stub=(p,exports)=>{const f=require.resolve(p);require.cache[f]={id:f,filename:f,loaded:true,exports};};
 stub(root+'/src/lib/supabase/admin.ts',{async resolveUserId(...args){calls.auth.push(args);if(config.authThrow)throw Error('fixture-secret');return args[0]==='Bearer fixture-owner'?uid:null},getSupabaseAdmin(){return config.noDb?null:db}});
 stub(root+'/src/lib/exchanges/loadCreds.ts',{async loadBinanceCreds(...args){calls.creds.push(args);return{ok:true,exchange:'binance',isTestnetRaw:true,testnet:true,key:'fixture-key',secret:'fixture-secret',...config.creds}}});
-stub(root+'/src/lib/exchanges/binanceFutures.ts',{async createBinanceBtcSmokeReadback(key,secret,scope){assert.equal(key,'fixture-key');assert.equal(secret,'fixture-secret');if(config.noReader)return null;return{async inspect(t){calls.reads.push({kind:'entry',target:t,scope});if(config.readThrow)throw Error('fixture-secret');return{evidence:{state:config.receiptState??'VERIFIED',quantity:config.receiptState==='PARTIAL'?'0.001':undefined},requests:2}},async roundTrip(e,x){calls.reads.push({kind:'roundTrip',entry:e,exit:x,scope});return{evidence:{state:config.receiptState??'VERIFIED'},requests:x.kind==='ALGO_EXIT'?5:4}}}}});
-const{GET}=require(root+'/src/app/api/autotrade/smoke-test/receipts/route.ts');const{NextRequest}=require('next/server');
+stub(root+'/src/lib/exchanges/binanceFutures.ts',{async createBinanceBtcSmokeReadback(key,secret,scope){assert.equal(key,'fixture-key');assert.equal(secret,'fixture-secret');if(config.noReader)return null;return{async interrupted(checkpoint,readCurrent,exit){calls.reads.push({kind:'interrupted',checkpoint,exit,scope});assert.equal(typeof readCurrent,'function');await readCurrent();if(config.checkpointThrow)throw Error('fixture-secret');if(config.checkpointCode)return{code:config.checkpointCode,requests:2};const evidence={state:config.receiptState??'VERIFIED'};return{code:'RECONCILE_ONLY',state:checkpoint.state,entry:evidence,...(exit?{exit:evidence,roundTrip:evidence}:{}),requests:exit?4:2,missingExitIntent:checkpoint.state==='CLOSING'&&!exit,positionAndBooksConfirmed:false,recoveryComplete:false}},async inspect(t){calls.reads.push({kind:'entry',target:t,scope});if(config.readThrow)throw Error('fixture-secret');return{evidence:{state:config.receiptState??'VERIFIED',quantity:config.receiptState==='PARTIAL'?'0.001':undefined},requests:2}},async roundTrip(e,x){calls.reads.push({kind:'roundTrip',entry:e,exit:x,scope});return{evidence:{state:config.receiptState??'VERIFIED'},requests:x.kind==='ALGO_EXIT'?5:4}}}}});
+const{GET}=require(process.env.SMOKE_RECEIPTS_ROUTE_MODULE_PATH||root+'/src/app/api/autotrade/smoke-test/receipts/route.ts');const{NextRequest}=require('next/server');
 async function request(search='?testId='+id,auth='Bearer fixture-owner',headers={}){const r=await GET(new NextRequest('http://local/api/autotrade/smoke-test/receipts'+search,{headers:{...(auth?{authorization:auth}:{}),...headers}}));return{status:r.status,body:await r.json(),headers:r.headers};}
 test('signed owner only; private no-store response; exact NUMERIC string scope and no DB writes',async()=>{reset();const r=await request();assert.equal(r.status,200);assert.equal(r.body.code,'ENTRY_RECEIPT_VERIFIED');assert.equal(r.body.roundTripComplete,false);assert.equal(r.body.mayStartSmoke,false);assert.equal(r.body.positionAndBooksConfirmed,false);assert.equal(r.headers.get('cache-control'),'private, no-store');assert.equal(r.headers.get('vary'),'Authorization');assert.deepEqual(calls.auth,[['Bearer fixture-owner',null,null]]);assert.deepEqual(calls.queries[0].filters,[['id',id],['user_id',uid],['mode','TESTNET']]);assert.match(calls.queries[0].select,/entry_qty::text/);assert.equal(calls.creds[0][3].testnetOnly,true);assert.equal(calls.reads[0].scope.expectedQuantity,'0.002');});
 test('admin/user/dev headers cannot replace bearer authentication',async()=>{reset();const r=await request('?testId='+id,null,{'x-admin-secret':'fixture-admin','x-user-id':uid,'x-dev-token':'fixture-dev'});assert.equal(r.status,401);assert.equal(calls.queries.length,0);assert.equal(calls.reads.length,0);});
@@ -32,3 +32,42 @@ test('changed owned attempt after awaited receipts discards complete proof',asyn
 test('connection no longer matching raw TESTNET owner discards complete proof',async()=>{reset();config.connectionMissing=true;const r=await request();assert.equal(r.status,409);assert.equal(r.body.code,'CONNECTION_SCOPE_CHANGED');assert.equal(r.body.evidence,undefined);});
 
 for (const [field,value] of [['updated_at','2026-12-01T12:00:00Z'],['settle_claimed_at','2026-12-01T12:00:00Z'],['closed_at','2026-12-01T12:00:00Z'],['sl_order_id','51'],['verdict','PASS']]) test('changed persisted '+field+' invalidates readback',async()=>{reset();config.changedRow={[field]:value};const r=await request();assert.equal(r.status,409);assert.equal(r.body.code,'READ_SCOPE_CHANGED');assert.equal(r.body.evidence,undefined);assert.ok(calls.queries[0].select.split(',').includes(field));});
+
+function checkpointRow(state, patch={}) {
+  config.createdAt=Date.now()-300000;
+  config.row={state,updated_at:new Date(config.createdAt+10000).toISOString(),
+    settle_claimed_at:state==='CLOSING'?new Date(config.createdAt+10000).toISOString():null,...patch};
+}
+for (const state of ['ENTERING','CLOSING']) test('checkpoint API: active '+state+' blocks before credential or signer reads',async()=>{
+  reset();checkpointRow(state,{updated_at:new Date(Date.now()-1000).toISOString()});
+  const r=await request();assert.equal(r.status,409);assert.equal(r.body.code,'LEASE_ACTIVE');
+  assert.equal(calls.creds.length,0);assert.equal(calls.reads.length,0);
+});
+for (const patch of [{updated_at:null},{closed_at:'2026-12-01T00:00:00Z'},{settle_claimed_at:'bad'}]) test('checkpoint API: invalid persisted checkpoint is blocked '+JSON.stringify(patch),async()=>{
+  reset();checkpointRow('CLOSING',patch);const r=await request();assert.equal(r.status,409);
+  assert.equal(r.body.code,'CHECKPOINT_UNCONFIRMED');assert.equal(calls.creds.length,0);assert.equal(calls.reads.length,0);
+});
+test('checkpoint API: stale entry uses interrupted reader and never claims recovery',async()=>{
+  reset();checkpointRow('ENTERING');const r=await request();assert.equal(r.status,200);
+  assert.equal(r.body.code,'RECONCILE_ONLY');assert.equal(calls.reads[0].kind,'interrupted');
+  assert.equal(r.body.checkpoint.state,'ENTERING');assert.equal(r.body.checkpoint.recoveryComplete,false);
+  assert.equal(r.body.recoveryComplete,false);assert.equal(r.body.mayStartSmoke,false);assert.equal(r.body.roundTripComplete,false);
+});
+test('checkpoint API: stale close without exit selection is inspect-only',async()=>{
+  reset();checkpointRow('CLOSING');const r=await request();assert.equal(r.body.code,'RECONCILE_ONLY');
+  assert.equal(r.body.checkpoint.exitInspectionRequested,false);assert.equal(r.body.checkpoint.missingExitIntent,undefined);assert.equal(r.body.recoveryComplete,false);
+});
+test('checkpoint API: two receipts for a stale close do not become state recovery',async()=>{
+  reset();checkpointRow('CLOSING');config.row.steps={...row().steps,_btcSmokeCloseIntent:{clientOrderId:'smo-abcdef5678BTCUSDX0'}};
+  const r=await request('?testId='+id+'&exit=CLOSE');assert.equal(r.status,200);assert.equal(r.body.code,'RECONCILE_ONLY');
+  assert.equal(calls.reads[0].kind,'interrupted');assert.equal(r.body.roundTripComplete,true);
+  assert.equal(r.body.checkpoint.recoveryComplete,false);assert.equal(r.body.recoveryComplete,false);assert.equal(r.body.positionAndBooksConfirmed,false);
+});
+for (const [code,status] of [['CHECKPOINT_CHANGED',409],['CHECKPOINT_RECHECK_UNAVAILABLE',503]]) test('checkpoint API: '+code+' never leaks stale receipt proof',async()=>{
+  reset();checkpointRow('ENTERING');config.checkpointCode=code;const r=await request();
+  assert.equal(r.status,status);assert.equal(r.body.code,code);assert.equal(r.body.evidence,undefined);assert.equal(r.body.mayStartSmoke,undefined);
+});
+test('checkpoint API: unverified interrupted receipt remains unavailable',async()=>{
+  reset();checkpointRow('ENTERING');config.receiptState='UNVERIFIED';const r=await request();assert.equal(r.status,503);
+  assert.equal(r.body.code,'RECEIPTS_UNCONFIRMED');assert.equal(r.body.recoveryComplete,false);assert.equal(r.body.roundTripComplete,false);
+});

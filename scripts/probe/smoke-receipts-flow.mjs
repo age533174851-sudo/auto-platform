@@ -12,7 +12,7 @@ const root=resolve(import.meta.dirname,'../..'),target=pgTarget();assert.ok(targ
 const dir=mkdtempSync(join(tmpdir(),'btc-receipts-api-')),db=createScratchDb(target,'btc_receipts_api',[join(root,'supabase/migrations/052_smoke_tests.sql')]);
 const q=sql=>psql(target,db,sql),lit=v=>"'"+String(typeof v==='object'?JSON.stringify(v):v).replaceAll("'","''")+"'";
 const session=probeSession(),uid=session.user.id,other='00000000-0000-4000-8000-000000000002',cid='cc000000-0000-4000-8000-000000000001',foreignCid='cc000000-0000-4000-8000-000000000002',id='abcdef56-7800-4000-8000-000000000001';
-const ids={entry:'90071992547409931',exit:'90071992547409940',algo:'90071992547409930'},client='smo-abcdef5678BTCUSDE0',baseMs=Date.now()-30000;
+const ids={entry:'90071992547409931',exit:'90071992547409940',algo:'90071992547409930'},client='smo-abcdef5678BTCUSDE0',baseMs=Date.now()-300000;
 q(`CREATE TABLE auth.users(id uuid PRIMARY KEY);INSERT INTO auth.users VALUES('${uid}'),('${other}')`);
 for(const f of ['004_exchange_connections.sql','063_exchange_connections_drift.sql'])psqlFile(target,db,join(root,'supabase/migrations',f));
 const encryption=randomBytes(32).toString('hex'),key=createHmac('sha256','traigo-key-derivation').update(encryption).digest(),iv=randomBytes(16),cipher=createCipheriv('aes-256-gcm',key,iv),encrypted=Buffer.concat([cipher.update('fixture-secret'),cipher.final()]),enc=[iv,cipher.getAuthTag(),encrypted].map(x=>x.toString('hex')).join(':');
@@ -28,7 +28,10 @@ const restPort=await port(),gatewayPort=await port(),webPort=await port(),secret
 const dbUrl=new URL(target.url);dbUrl.pathname='/'+db;writeFileSync(join(dir,'rest.conf'),`db-uri = "${dbUrl}"\ndb-schemas = "public"\ndb-anon-role = "anon"\njwt-secret = "${secret}"\nserver-host = "127.0.0.1"\nserver-port = ${restPort}\n`);
 const control=join(dir,'control.json'),callsFile=join(dir,'venue.jsonl'),barrier=join(dir,'hold');writeFileSync(callsFile,'');writeFileSync(control,JSON.stringify({mode:'full',baseMs,ids}));
 const preload=join(dir,'fixture.cjs');
-writeFileSync(preload,`const fs=require('node:fs'),crypto=require('node:crypto'),assert=require('node:assert/strict'),original=fetch;
+writeFileSync(preload,`// Test-only build cache policy; leaves source/runtime decisions intact.
+const config=require(${JSON.stringify(join(root,'next.config.js'))}),previous=config.webpack;
+config.webpack=(input,context)=>{const output=previous?previous(input,context):input;output.cache=false;return output;};
+const fs=require('node:fs'),crypto=require('node:crypto'),assert=require('node:assert/strict'),original=fetch;
 globalThis.fetch=async(input,init)=>{const u=new URL(typeof input==='string'?input:input.url||String(input));
 if(u.hostname==='demo-fapi.binance.com'){
  const method=init?.method||input.method||'GET',headers=new Headers(init?.headers||input.headers);assert.equal(method,'GET');assert.ok(!init?.body);assert.equal(headers.get('X-MBX-APIKEY'),'fixture-key');
@@ -57,8 +60,8 @@ try{
   trace.push({method:req.method,path:req.url});assert.equal(req.method,'GET','owner receipt API must never mutate DB');
   const upstream=proxyRequest({hostname:'127.0.0.1',port:restPort,path:req.url.slice('/rest/v1'.length),method:req.method,headers:req.headers},up=>{res.writeHead(up.statusCode,up.headers);up.pipe(res)});upstream.on('error',()=>{res.statusCode=503;res.end('{}')});req.pipe(upstream);
  });await new Promise(r=>gateway.listen(gatewayPort,'127.0.0.1',r));
- const env={...process.env,NEXT_PUBLIC_SUPABASE_URL:'http://127.0.0.1:'+gatewayPort,NEXT_PUBLIC_SUPABASE_ANON_KEY:'offline-public-key',SUPABASE_SERVICE_ROLE_KEY:jwt,EXCHANGE_ENCRYPTION_KEY:encryption,DEV_AUTH_BYPASS_TOKEN:'fixture-dev',ADMIN_SECRET:'fixture-admin',NEXT_TELEMETRY_DISABLED:'1',NODE_OPTIONS:'--require=/workspace/traigo-r35-build-no-cache.cjs --require='+preload};
- const buildLog=process.env.RECEIPTS_BUILD_LOG||'/workspace/traigo-r49-api-production-build.log',fd=openSync(buildLog,'w');
+ const env={...process.env,NEXT_PUBLIC_SUPABASE_URL:'http://127.0.0.1:'+gatewayPort,NEXT_PUBLIC_SUPABASE_ANON_KEY:'offline-public-key',SUPABASE_SERVICE_ROLE_KEY:jwt,EXCHANGE_ENCRYPTION_KEY:encryption,DEV_AUTH_BYPASS_TOKEN:'fixture-dev',ADMIN_SECRET:'fixture-admin',NEXT_TELEMETRY_DISABLED:'1',NODE_OPTIONS:'--require='+preload};
+ const buildLog=process.env.RECEIPTS_BUILD_LOG||join(tmpdir(),'btc-smoke-receipts-build.log'),fd=openSync(buildLog,'w');
  const build=spawn('npm',['run','build'],{cwd:root,env,stdio:['ignore',fd,fd]});const buildExit=await new Promise(r=>build.once('close',r));assert.equal(buildExit,0,'production Next build: '+buildLog);
  web=spawn(process.execPath,['node_modules/next/dist/bin/next','start','--hostname','127.0.0.1','--port',String(webPort)],{cwd:root,env:{...env,NODE_ENV:'production'},stdio:['ignore',openSync(join(dir,'next.log'),'w'),openSync(join(dir,'next.err'),'w')]});
  const origin='http://127.0.0.1:'+webPort,path='/api/autotrade/smoke-test/receipts?testId='+id;
@@ -85,7 +88,25 @@ try{
  await race('row changed during signed GET',`UPDATE smoke_tests SET entry_qty=0.001 WHERE id='${id}'`,`UPDATE smoke_tests SET entry_qty=0.002 WHERE id='${id}'`,'READ_SCOPE_CHANGED');
  await race('lease changed during signed GET',`UPDATE smoke_tests SET settle_claimed_at=NOW() WHERE id='${id}'`,`UPDATE smoke_tests SET settle_claimed_at=NULL WHERE id='${id}'`,'READ_SCOPE_CHANGED');
  await race('connection changed during signed GET',`UPDATE exchange_connections SET is_testnet=false WHERE id='${cid}'`,`UPDATE exchange_connections SET is_testnet=true WHERE id='${cid}'`,'CONNECTION_SCOPE_CHANGED');
+ // Exercise the actual checkpoint reader through normal owner-authenticated
+ // production HTTP, retaining SQL snapshots and a GET-only gateway throughout.
+ const oldUpdate=lit(new Date(baseMs+10000).toISOString());
+ q(`UPDATE smoke_tests SET state='ENTERING',updated_at=NOW(),settle_claimed_at=NULL WHERE id='${id}'`);
+ await get('active entry lease blocks before signer',{status:409,code:'LEASE_ACTIVE',gets:0});
+ q(`UPDATE smoke_tests SET state='CLOSING',settle_claimed_at=${oldUpdate},updated_at=NOW() WHERE id='${id}'`);
+ await get('recent update keeps an old close claim active',{status:409,code:'LEASE_ACTIVE',gets:0});
+ q(`UPDATE smoke_tests SET state='ENTERING',settle_claimed_at=NULL,updated_at=${oldUpdate} WHERE id='${id}'`);
+ await get('stale entry is inspected without state recovery',{code:'RECONCILE_ONLY',gets:2,after:b=>{assert.equal(b.checkpoint.state,'ENTERING');assert.equal(b.recoveryComplete,false);assert.equal(b.roundTripComplete,false)}});
+ q(`UPDATE smoke_tests SET state='CLOSING',settle_claimed_at=${oldUpdate} WHERE id='${id}'`);
+ await get('stale close entry-only does not assert exit intent absence',{code:'RECONCILE_ONLY',gets:2,after:b=>{assert.equal(b.checkpoint.exitInspectionRequested,false);assert.equal(b.checkpoint.missingExitIntent,undefined)}});
+ await get('stale close receipts are not state recovery',{suffix:'&exit=CLOSE',code:'RECONCILE_ONLY',gets:4,after:b=>{assert.equal(b.roundTripComplete,true);assert.equal(b.recoveryComplete,false);assert.equal(b.checkpoint.state,'CLOSING');assert.equal(b.positionAndBooksConfirmed,false)}});
+ mode('partialExit');await get('partial interrupted close stays partial',{suffix:'&exit=CLOSE',code:'PARTIAL_RECEIPTS',gets:4,after:b=>{assert.equal(b.roundTripComplete,false);assert.equal(b.recoveryComplete,false)}});
+ mode('emptyTrades');await get('missing interrupted receipts stay unverified',{status:503,code:'RECEIPTS_UNCONFIRMED',gets:2,after:b=>assert.equal(b.recoveryComplete,false)});
+ mode('full');q(`UPDATE smoke_tests SET updated_at=created_at-interval '1 second' WHERE id='${id}'`);
+ await get('invalid checkpoint blocks before signer',{status:409,code:'CHECKPOINT_UNCONFIRMED',gets:0});
+ q(`UPDATE smoke_tests SET updated_at=${oldUpdate} WHERE id='${id}'`);
+ await race('checkpoint claim changed during signed GET',`UPDATE smoke_tests SET settle_claimed_at=NOW() WHERE id='${id}'`,`UPDATE smoke_tests SET state='UNKNOWN',updated_at=${lit(new Date(baseMs).toISOString())},settle_claimed_at=NULL WHERE id='${id}'`,'CHECKPOINT_CHANGED');
  const final=JSON.parse(q(`SELECT jsonb_build_object('state',state,'verdict',verdict,'fill',steps#>>'{FILL,state}') FROM smoke_tests WHERE id='${id}'`)[0]);assert.deepEqual(final,{state:'UNKNOWN',verdict:'UNKNOWN',fill:'FAIL'});assert.ok(trace.every(x=>x.method==='GET'));
  const output={productionNextToOwnerAuthToPostgrestPg:true,authAndVenueSynthetic:true,actualSignerHmac:true,losslessInt64:true,cases:results.length,results,dbHttpMethods:[...new Set(trace.map(x=>x.method))],historicalState:final,venueWrites:0,dbWritesByApi:0,productionCalls:0,buildExit,normalOperationalAuthenticationProven:false};
- writeFileSync(process.env.RECEIPTS_EVIDENCE||'/workspace/traigo-r49-api-flow-evidence.json',JSON.stringify(output,null,2)+'\n');console.log(JSON.stringify({cases:results.length,allPass:true,productionNextToPg:true,venueWrites:0,dbWritesByApi:0,actualUserAuthentication:false}));
+ writeFileSync(process.env.RECEIPTS_EVIDENCE||join(tmpdir(),'btc-smoke-receipts-evidence.json'),JSON.stringify(output,null,2)+'\n');console.log(JSON.stringify({cases:results.length,allPass:true,productionNextToPg:true,venueWrites:0,dbWritesByApi:0,actualUserAuthentication:false}));
 }finally{if(existsSync(barrier))rmSync(barrier);await stop(web);if(gateway)await new Promise(r=>gateway.close(r));await stop(rest);rmSync(dir,{recursive:true,force:true});dropScratchDb(target,db);}

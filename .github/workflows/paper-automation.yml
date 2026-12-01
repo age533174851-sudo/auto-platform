@@ -12,10 +12,12 @@ on:
       - '.github/workflows/paper-automation.yml'
       - 'src/lib/smoke/**'
       - 'src/app/api/autotrade/smoke-test/attest-exposure/**'
+      - 'src/app/api/autotrade/smoke-test/receipts/**'
       - 'src/components/SmokeExposureRecovery.tsx'
       - 'src/components/AutotradeControl.tsx'
       - 'scripts/probe/smoke-exposure-flow.mjs'
       - 'scripts/probe/smoke-close-intent-pg.mjs'
+      - 'scripts/probe/smoke-receipts-flow.mjs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -81,3 +83,6 @@ jobs:
       - name: Owner recovery UI to API to PostgreSQL, resumed in a new browser
         run: |
           NODE_PATH="$RUNNER_TEMP/paper-probe/node_modules" PAPER_AUTO_POSTGREST_BIN="$RUNNER_TEMP/postgrest" node scripts/probe/smoke-exposure-flow.mjs
+      - name: Production owner receipt API and interrupted checkpoints on PostgreSQL
+        run: |
+          PAPER_AUTO_POSTGREST_BIN="$RUNNER_TEMP/postgrest" node scripts/probe/smoke-receipts-flow.mjs

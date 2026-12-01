@@ -5,8 +5,8 @@ import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { loadBinanceCreds } from '@/lib/exchanges/loadCreds';
 import { createBinanceBtcSmokeReadback } from '@/lib/exchanges/binanceFutures';
 import { btcSmokeReceiptIdOf, isBtcSmokeReceiptScope, type BtcReceiptScope } from '@/lib/smoke/binanceBtcSmokeReceipt';
-import { btcSmokeSavedExitTarget, btcSmokeCheckpointVersion } from '@/lib/smoke/binanceBtcSmokeCheckpoint';
-import type { BtcSmokeReadTarget } from '@/lib/exchanges/binanceBtcSmokeReadback';
+import { btcSmokeSavedExitTarget, btcSmokeCheckpointVersion, btcSmokeCheckpointPlan } from '@/lib/smoke/binanceBtcSmokeCheckpoint';
+import type { BtcSmokeReadTarget, BtcSmokeInterruptedRead, BtcSmokeReadEvidence } from '@/lib/exchanges/binanceBtcSmokeReadback';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -64,6 +64,13 @@ export async function GET(req: NextRequest) {
       exit = btcSmokeSavedExitTarget(requiredScope, steps, candidate);
       if (!exit) return fail('EXIT_INTENT_DATA_REQUIRED', 409);
     }
+    const interrupted = row.state === 'ENTERING' || row.state === 'CLOSING';
+    if (interrupted) {
+      // An active/invalid checkpoint cannot enter recovery inspection. Check
+      // before credentials so it cannot trigger authenticated venue requests.
+      const plan = btcSmokeCheckpointPlan(requiredScope, row, exit ?? undefined);
+      if (plan.code !== 'INSPECT_ONLY') return fail(plan.code, 409);
+    }
     // This opt-in filters raw TESTNET + Binance + owner in the credential query
     // itself. There is no LIVE credential decryption followed by a late check.
     const creds = await loadBinanceCreds(sb, userId, row.connection_id, { testnetOnly: true });
@@ -72,7 +79,16 @@ export async function GET(req: NextRequest) {
     const scope: BtcReceiptScope = { ...requiredScope, isTestnetRaw: creds.isTestnetRaw };
     const reader = await createBinanceBtcSmokeReadback(creds.key, creds.secret, scope);
     if (!reader) return fail('RECEIPT_READER_UNAVAILABLE', 503);
-    const read = exit ? await reader.roundTrip(entry, exit) : await reader.inspect(entry);
+    let read: { evidence: BtcSmokeReadEvidence; requests: number };
+    let checkpoint: Extract<BtcSmokeInterruptedRead, { code: 'RECONCILE_ONLY' }> | null = null;
+    if (interrupted) {
+      const inspected = await reader.interrupted(row, readAttempt, exit ?? undefined);
+      if (inspected.code !== 'RECONCILE_ONLY') {
+        return fail(inspected.code, inspected.code === 'CHECKPOINT_RECHECK_UNAVAILABLE' ? 503 : 409);
+      }
+      checkpoint = inspected;
+      read = { evidence: inspected.roundTrip ?? inspected.entry, requests: inspected.requests };
+    } else read = exit ? await reader.roundTrip(entry, exit) : await reader.inspect(entry);
     let latest: any;
     try { latest = await readAttempt(); } catch { return fail('SCOPE_RECHECK_UNAVAILABLE', 503); }
     if (!latest || btcSmokeCheckpointVersion(latest) !== btcSmokeCheckpointVersion(row)) return fail('READ_SCOPE_CHANGED', 409);
@@ -85,11 +101,14 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       ok: state !== 'UNVERIFIED',
       code: state === 'UNVERIFIED' ? 'RECEIPTS_UNCONFIRMED' : state === 'PARTIAL' ? 'PARTIAL_RECEIPTS'
-        : exit ? 'ROUND_TRIP_RECEIPTS_VERIFIED' : 'ENTRY_RECEIPT_VERIFIED',
+        : checkpoint ? 'RECONCILE_ONLY' : exit ? 'ROUND_TRIP_RECEIPTS_VERIFIED' : 'ENTRY_RECEIPT_VERIFIED',
       testId: row.id, symbol: 'BTCUSDT', choice, observedAt: new Date(scope.observedAtMs).toISOString(),
       evidence: read.evidence, requests: read.requests,
       roundTripComplete: exit !== null && state === 'VERIFIED',
       positionAndBooksConfirmed: false, protectionConfirmed: false,
+      ...(checkpoint ? { checkpoint: { code: checkpoint.code, state: checkpoint.state,
+        exitInspectionRequested: exit !== null, recoveryComplete: false } } : {}),
+      recoveryComplete: false,
       historicalVerdictUnchanged: true, mayStartSmoke: false,
     }, { status: state === 'UNVERIFIED' ? 503 : 200, headers: HEADERS });
   } catch { return fail('RECEIPTS_UNAVAILABLE', 503); }

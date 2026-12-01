@@ -15,6 +15,13 @@ export type BtcSmokeReadTarget =
   | { kind: 'EXIT'; orderId?: unknown; clientOrderId: string }
   | { kind: 'ALGO_EXIT'; algoId?: unknown; purpose: 'STOP_LOSS' | 'TAKE_PROFIT' };
 type InternalRead = { input?: BtcReceiptInput; evidence: BtcReceiptEvidence; requests: number };
+export type BtcSmokeReadEvidence = BtcReceiptEvidence | ReturnType<typeof verifyBtcSmokeRoundTrip>;
+export type BtcSmokeInterruptedRead =
+  | { code: 'CHECKPOINT_UNCONFIRMED' | 'LEASE_ACTIVE' | 'EXIT_INTENT_UNCONFIRMED'
+      | 'CHECKPOINT_RECHECK_UNAVAILABLE' | 'CHECKPOINT_CHANGED'; requests: number }
+  | { code: 'RECONCILE_ONLY'; state: 'ENTERING' | 'CLOSING'; requests: number;
+      entry: BtcReceiptEvidence; exit?: BtcReceiptEvidence; roundTrip?: BtcSmokeReadEvidence;
+      missingExitIntent: boolean; positionAndBooksConfirmed: false; recoveryComplete: false };
 const no = (reason: string): BtcReceiptEvidence => ({ state: 'UNVERIFIED', reason });
 const record = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
   ? v as Record<string, unknown> : {};
@@ -87,12 +94,12 @@ export function binanceBtcSmokeReadback(scope: BtcReceiptScope, read: ReadTransp
     }
   }
   return {
-    async interrupted(checkpoint: unknown, readCurrent: () => Promise<unknown>, exit?: BtcSmokeReadTarget) {
+    async interrupted(checkpoint: unknown, readCurrent: () => Promise<unknown>, exit?: BtcSmokeReadTarget): Promise<BtcSmokeInterruptedRead> {
       const plan = btcSmokeCheckpointPlan(s, checkpoint, exit);
       if (plan.code !== 'INSPECT_ONLY') return { code: plan.code, requests: 0 };
       if (typeof readCurrent !== 'function') return { code: 'CHECKPOINT_RECHECK_UNAVAILABLE', requests: 0 };
       const entry = await readOne(plan.entry);
-      let result: object = { entry: entry.evidence };
+      let result: { entry: BtcReceiptEvidence; exit?: BtcReceiptEvidence; roundTrip?: BtcSmokeReadEvidence } = { entry: entry.evidence };
       let requests = entry.requests;
       if (plan.exit && entry.input && entry.evidence.state !== 'UNVERIFIED') {
         const closed = await readOne(plan.exit);
