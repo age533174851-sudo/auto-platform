@@ -21,8 +21,32 @@ export interface AtrBaselineResult {
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
+/**
+ * 중앙값. **숫자가 아닌 값이 섞여 있으면 `NaN`이다.**
+ *
+ * ★ 실제로 났던 고장 — 틀린 값을 자신 있게 돌려줬다
+ * ──────────────────────────────────────────────────
+ * `sort((a, b) => a - b)`에서 비교 결과가 `NaN`이면 자리바꿈이 일어나지
+ * 않는다. 그래서 정렬이 **입력 순서에 따라 멈춘 채로** 끝나고, 가운데
+ * 자리에 엉뚱한 원소가 남는다 (e510e35a에서 실측):
+ *
+ *     median([5, 4, 3, 2, NaN])  → 4      ← {2,3,4,5}의 중앙값은 3.5다
+ *     median([1, NaN, 2, 3, 4])  → 2      ← 우연히 맞아 보인다
+ *
+ * `NaN`이 나오는 것보다 나쁘다. **그럴듯한 틀린 숫자**라서 아무도 모른다.
+ * 어느 쪽이 나오는지는 입력 순서가 정한다.
+ *
+ * 그래서 하나라도 유한수가 아니면 `NaN`을 돌려준다. 받는 쪽의 `> 0`·`>=`
+ * 비교가 모두 false가 되어 **지어낸 기준선으로 움직이지 않는다.**
+ *
+ * 빈 배열은 예전처럼 0이다 — 부르는 쪽이 `baseline > 0`으로 걸러낸다.
+ */
 export function median(values: number[]): number {
   if (!values.length) return 0;
+  // 섞여 있는지 먼저 본다. 정렬에 맡기면 비교가 NaN이 되어 순서가 무너진다.
+  for (const v of values) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return NaN;
+  }
   const s = [...values].sort((a, b) => a - b);
   const mid = Math.floor(s.length / 2);
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
