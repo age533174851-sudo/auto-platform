@@ -319,6 +319,20 @@ export function applyPricedFill(
   if (!sym || d === 0) {
     return { state: s, realized: 0, note: '' };
   }
+  // **바탕 수량을 모르면 평균가도 확정하지 않는다.**
+  //
+  // 여기가 실제 주문 경로다 (`api/binance/futures/order/route.ts:798`).
+  // 이 분기가 없으면 아래에서 `before = n0(undefined) = 0` 이 되어 "없던
+  // 자리에 새로 여는 것" 으로 판단하고, 체결가를 **전체 보유의 새 평균가로
+  // 확정**한다. 수량을 모르는데 평균가를 아는 일은 없다. 그리고 `note` 가
+  // 비면 라우트가 사용자에게 아무 말도 전하지 않는다.
+  if (unreadableHas(s, sym)) {
+    return {
+      state: s, realized: 0,
+      note: `${sym} 보유 수량을 읽지 못해 이 체결을 장부에 반영하지 못했습니다`
+        + ' — 평균가·실현손익도 확정하지 않았습니다',
+    };
+  }
   // **가격을 모르면 수량만 옮긴다.** 지어낸 가격으로 손익을 적으면
   // 그 숫자가 낙폭이 되고, 낙폭은 계좌를 멈추는 근거가 된다.
   if (px == null || px <= 0) {

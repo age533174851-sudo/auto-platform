@@ -243,4 +243,55 @@ export function runSleeveStoreTests() {
     eq(v.allowed, true);
     eq(v.ownedQty, 0.6);
   });
+
+  // ── 검수 [P1]: 수량을 `Number()` 로 강제 변환하던 것 ──────────
+  //
+  // 첫 수정(9345ecb7)에서도 남아 있었다. 기준 a5f8233d · 9345ecb7 둘 다:
+  //
+  //   ' \t' · []   Number() → 0  → "안 들고 있음"으로 삭제 · unread=[]
+  //   [0.6]        → 0.6 확정    → 청산 **allowed: true · owned 0.6**
+  //   '0x1'        → 1 확정      → 같은 일
+  //
+  // 지어낸 수량 위에서 남의 포지션을 닫는 것이 가장 비싼 실패다.
+
+  test('공백·배열·16진수 수량은 읽은 값이 아니다', () => {
+    for (const q of [' \t', [], [0.6], '0x1', '1,000', {}] as any[]) {
+      const r = recordOf(row({ positions: { BTCUSDT: q, ETHUSDT: 2 } }))!;
+      const tag = JSON.stringify(q) ?? 'undefined';
+      eq(r.state.positions.BTCUSDT, undefined, `${tag} 를 수량으로 확정했다`);
+      eq((r.state.unreadablePositions ?? []).join(','), 'BTCUSDT', `${tag} 가 모름으로 안 남았다`);
+      // 저장에서 지워지지 않고 원래 값이 그대로 남는다
+      assert('BTCUSDT' in (rowOf(r).positions as any), `${tag} 가 저장에서 사라졌다`);
+      const v = checkOwnership(loadOf({ records: [r] }), r.spec.id, 'BTCUSDT', 0.5);
+      eq(v.allowed, false, `${tag} 에서 청산이 허용됐다`);
+      eq(v.ownedQty, null, `${tag} 에서 수량을 확정했다`);
+      // 다른 심볼은 멀쩡하다
+      eq(r.state.positions.ETHUSDT, 2);
+    }
+  });
+
+  test('대조군: 부호 있는 소수와 문자열 숫자는 그대로 읽는다', () => {
+    for (const [q, want] of [[-0.6, -0.6], ['-0.6', -0.6], [0.6, 0.6], ['0.6', 0.6],
+                             ['1e-8', 1e-8], [' 0.6 ', 0.6]] as any[]) {
+      const r = recordOf(row({ positions: { BTCUSDT: q } }))!;
+      eq(r.state.positions.BTCUSDT, want, `${JSON.stringify(q)} 를 못 읽었다`);
+      eq((r.state.unreadablePositions ?? []).length, 0, `${JSON.stringify(q)} 를 모름으로 셌다`);
+    }
+    // 0 은 "안 들고 있음"이고 값이다 — 모름이 아니다
+    const z = recordOf(row({ positions: { BTCUSDT: 0 } }))!;
+    eq((z.state.unreadablePositions ?? []).length, 0);
+    eq(z.state.positions.BTCUSDT, undefined);
+    const v = checkOwnership(loadOf({ records: [z] }), z.spec.id, 'BTCUSDT', 0.5);
+    eq(v.ownedQty, 0, '읽은 0 을 모름으로 적었다');
+  });
+
+  test('평균가도 같은 판정이다 — 배열·16진수는 가격이 아니다', () => {
+    // [100] 이 100 이 되면 그 평균가로 낸 청산 손익이 낙폭이 되고,
+    // 낙폭은 계좌를 멈추는 근거다.
+    for (const p of [[100], '0x10', ' \t', {}] as any[]) {
+      eq(Object.keys(avgPricesOf({ BTCUSDT: p })).length, 0, `${JSON.stringify(p)} 를 가격으로 읽었다`);
+    }
+    eq(avgPricesOf({ BTCUSDT: 62000 }).BTCUSDT, 62000);
+    eq(avgPricesOf({ BTCUSDT: '62000' }).BTCUSDT, 62000);
+  });
 }

@@ -300,6 +300,34 @@ export function runSleeveLedgerTests() {
     eq(applyFill(a, 'ETHUSDT', 2).positions.ETHUSDT, 2);
   });
 
+  // ── 검수 [P2]: 실제 주문 경로는 `applyPricedFill` 이다 ─────────
+  //
+  // `api/binance/futures/order/route.ts:798` 이 부르는 쪽이다. 수정 전에는
+  // `before = n0(undefined) = 0` 이라 "새로 여는 것"으로 판단해서
+  // **평균가를 체결가로 확정**하고 `note` 가 비었다 — 라우트는 note 가
+  // 있을 때만 사용자에게 전하므로 경고가 한 줄도 안 갔다.
+
+  test('수량을 모르면 평균가를 체결가로 확정하지 않는다', () => {
+    const base = { ...freshSleeve({ id: 'A', label: 'A', allocated: 1000 }),
+      avgPrices: { BTCUSDT: 100 }, unreadablePositions: ['BTCUSDT'] };
+    for (const d of [1, -1]) {
+      const r = applyPricedFill(base, 'BTCUSDT', d, 120);
+      eq(r.state.avgPrices!.BTCUSDT, 100, `delta=${d} 에서 평균가를 ${r.state.avgPrices!.BTCUSDT} 로 바꿨다`);
+      eq(r.state.positions.BTCUSDT, undefined);
+      eq(r.realized, 0);
+      assert(/읽지 못/.test(r.note), `경고가 비었다: "${r.note}"`);
+    }
+  });
+
+  test('대조군: 수량을 아는 심볼은 전과 같이 평균가를 갱신한다', () => {
+    let a = freshSleeve({ id: 'A', label: 'A', allocated: 1000 });
+    a = applyPricedFill(a, 'BTCUSDT', 1, 100).state;
+    eq(a.avgPrices!.BTCUSDT, 100);
+    const r = applyPricedFill(a, 'BTCUSDT', 1, 120);
+    close(r.state.avgPrices!.BTCUSDT, 110, 1e-9);
+    eq(r.state.positions.BTCUSDT, 2);
+  });
+
   test('빈 입력에도 터지지 않는다', () => {
     eq(reconcileSleeves(null, null).length, 0);
     eq(availableOf(null), 0);

@@ -70,6 +70,35 @@ const num = (v: any): number | null => {
 const n0 = (v: any): number => num(v) ?? 0;
 const str = (v: any): string => (v == null ? '' : String(v));
 
+/**
+ * **수량·가격은 `num`으로 읽지 않는다.**
+ *
+ * `num`은 `Number()` 기반이라 너무 많은 것을 숫자로 만든다. 검수에서
+ * 실제로 걸린 것들(기준 a5f8233d · 첫 수정 9345ecb7 모두):
+ *
+ *   `' \t'` · `[]`   → `Number()` 가 **0** → "안 들고 있음"으로 지워졌다
+ *   `[0.6]`          → **0.6 으로 확정** → 청산이 `allowed: true` 가 됐다
+ *   `'0x1'`          → **1 로 확정** → 같은 일
+ *
+ * 지어낸 수량 위에서 남의 포지션을 닫는 것이 가장 비싼 실패다. 그래서
+ * 숫자형과 **10진 문자열만** 받는다. 부호 있는 소수(`'-0.6'`)는 기존
+ * 계약이라 그대로 읽는다.
+ *
+ * `num`·`n0`은 **그대로 둔다** — 배정액·손익·수수료·최고점 같은 위험
+ * 설정 값은 계약이 다르고, 이 변경의 범위가 아니다.
+ */
+const DECIMAL = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+function decimalOf(v: any): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!DECIMAL.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
 /** 알 수 없는 단계는 **가장 앞으로** 본다 — 오타가 실전이 되면 안 된다 */
 export function stageOf(v: any): SleeveStage {
   const s = str(v).trim().toUpperCase();
@@ -90,7 +119,9 @@ export function positionsOf(v: any): Record<string, number> {
   const out: Record<string, number> = {};
   if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
   for (const k of Object.keys(v)) {
-    const q = num((v as any)[k]);
+    // `unreadableRawOf` 와 **같은 판정**을 쓴다. 둘이 갈리면 한쪽은 버리고
+    // 다른 쪽도 안 남겨서 보유가 통째로 사라진다 (검수 [P1] 이 그 자리다).
+    const q = decimalOf((v as any)[k]);
     if (q == null || q === 0) continue;
     const sym = str(k).trim().toUpperCase();
     if (!sym) continue;
@@ -114,7 +145,7 @@ export function unreadableRawOf(v: any): Record<string, unknown> {
   for (const k of Object.keys(v)) {
     const sym = str(k).trim().toUpperCase();
     if (!sym) continue;
-    if (num((v as any)[k]) == null) out[sym] = (v as any)[k];
+    if (decimalOf((v as any)[k]) == null) out[sym] = (v as any)[k];
   }
   return out;
 }
@@ -135,7 +166,9 @@ export function avgPricesOf(v: any): Record<string, number> {
   const out: Record<string, number> = {};
   if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
   for (const k of Object.keys(v)) {
-    const p = num((v as any)[k]);
+    // 가격도 같은 판정이다 — `[100]` 이 100 원이 되면 그 평균가로 낸
+    // 청산 손익이 낙폭이 되고, 낙폭은 계좌를 멈추는 근거다.
+    const p = decimalOf((v as any)[k]);
     if (p == null || p <= 0) continue;
     const sym = str(k).trim().toUpperCase();
     if (!sym) continue;
