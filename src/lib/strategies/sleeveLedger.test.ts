@@ -300,34 +300,6 @@ export function runSleeveLedgerTests() {
     eq(applyFill(a, 'ETHUSDT', 2).positions.ETHUSDT, 2);
   });
 
-  // ── 검수 [P2]: 실제 주문 경로는 `applyPricedFill` 이다 ─────────
-  //
-  // `api/binance/futures/order/route.ts:798` 이 부르는 쪽이다. 수정 전에는
-  // `before = n0(undefined) = 0` 이라 "새로 여는 것"으로 판단해서
-  // **평균가를 체결가로 확정**하고 `note` 가 비었다 — 라우트는 note 가
-  // 있을 때만 사용자에게 전하므로 경고가 한 줄도 안 갔다.
-
-  test('수량을 모르면 평균가를 체결가로 확정하지 않는다', () => {
-    const base = { ...freshSleeve({ id: 'A', label: 'A', allocated: 1000 }),
-      avgPrices: { BTCUSDT: 100 }, unreadablePositions: ['BTCUSDT'] };
-    for (const d of [1, -1]) {
-      const r = applyPricedFill(base, 'BTCUSDT', d, 120);
-      eq(r.state.avgPrices!.BTCUSDT, 100, `delta=${d} 에서 평균가를 ${r.state.avgPrices!.BTCUSDT} 로 바꿨다`);
-      eq(r.state.positions.BTCUSDT, undefined);
-      eq(r.realized, 0);
-      assert(/읽지 못/.test(r.note), `경고가 비었다: "${r.note}"`);
-    }
-  });
-
-  test('대조군: 수량을 아는 심볼은 전과 같이 평균가를 갱신한다', () => {
-    let a = freshSleeve({ id: 'A', label: 'A', allocated: 1000 });
-    a = applyPricedFill(a, 'BTCUSDT', 1, 100).state;
-    eq(a.avgPrices!.BTCUSDT, 100);
-    const r = applyPricedFill(a, 'BTCUSDT', 1, 120);
-    close(r.state.avgPrices!.BTCUSDT, 110, 1e-9);
-    eq(r.state.positions.BTCUSDT, 2);
-  });
-
   test('빈 입력에도 터지지 않는다', () => {
     eq(reconcileSleeves(null, null).length, 0);
     eq(availableOf(null), 0);
@@ -435,5 +407,43 @@ export function runSleeveLedgerTests() {
   test('그 옆 계좌는 멀쩡하다 — 나눈 이유의 절반이 이것이다', () => {
     const spec = { id: 'S2', label: 'S2', allocated: 10000, maxDrawdownPct: 10 };
     eq(sleeveGate(freshSleeve(spec), spec).allowed, true);
+  });
+
+  test('보유 수량을 모르면 가격 있는 체결도 평균가·실현손익을 확정하지 않는다', () => {
+    for (const delta of [1, -1]) {
+      const before = { ...sleeve(), positions: { ETHUSDT: 2 }, unreadablePositions: ['BTCUSDT'],
+        avgPrices: { BTCUSDT: 100, ETHUSDT: 200 } };
+      const r = applyPricedFill(before, 'BTCUSDT', delta, 120, 2.5);
+      eq(r.state.positions.BTCUSDT, undefined);
+      eq(r.state.positions.ETHUSDT, 2);
+      eq(r.state.avgPrices!.BTCUSDT, undefined, '새 체결가를 전체 보유 평균가로 만들지 않는다');
+      eq(r.state.avgPrices!.ETHUSDT, 200);
+      eq(r.state.realizedPnl, 0, '모르는 손익을 만들어 더하지 않는다');
+      eq(r.state.fees, 2.5, '확정된 개별 체결 비용은 보존한다');
+      eq(before.avgPrices.BTCUSDT, 100, '입력 상태는 바꾸지 않는다');
+      assert(/수량/.test(r.note) && /읽지 못/.test(r.note), r.note);
+      const own = canClose(r.state, 'BTCUSDT', 0.5);
+      eq(own.allowed, false);
+      eq(own.owned, null);
+    }
+  });
+
+  test('체결가도 없으면 미확인 수량을 반영했다고 적지 않는다', () => {
+    const before = { ...sleeve(), unreadablePositions: ['BTCUSDT'], avgPrices: { BTCUSDT: 100 } };
+    const r = applyPricedFill(before, 'BTCUSDT', 1, 0, 2.5);
+    eq(r.state.positions.BTCUSDT, undefined);
+    eq(r.state.avgPrices!.BTCUSDT, undefined);
+    eq(r.state.fees, 2.5);
+    assert(/수량/.test(r.note) && /읽지 못/.test(r.note), r.note);
+    assert(!r.note.includes('수량만 반영했습니다'), r.note);
+  });
+
+  test('미확인 심볼이 있어도 다른 심볼의 가격 있는 체결은 그대로 계산한다', () => {
+    const before = { ...sleeve(), positions: { ETHUSDT: 2 }, unreadablePositions: ['BTCUSDT'],
+      avgPrices: { ETHUSDT: 200 } };
+    const r = applyPricedFill(before, 'ETHUSDT', 1, 220);
+    eq(r.state.positions.ETHUSDT, 3);
+    close(r.state.avgPrices!.ETHUSDT, 620 / 3, 1e-9);
+    eq(canClose(r.state, 'BTCUSDT', 0.5).owned, null);
   });
 }

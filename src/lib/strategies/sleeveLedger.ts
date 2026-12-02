@@ -319,18 +319,17 @@ export function applyPricedFill(
   if (!sym || d === 0) {
     return { state: s, realized: 0, note: '' };
   }
-  // **바탕 수량을 모르면 평균가도 확정하지 않는다.**
-  //
-  // 여기가 실제 주문 경로다 (`api/binance/futures/order/route.ts:798`).
-  // 이 분기가 없으면 아래에서 `before = n0(undefined) = 0` 이 되어 "없던
-  // 자리에 새로 여는 것" 으로 판단하고, 체결가를 **전체 보유의 새 평균가로
-  // 확정**한다. 수량을 모르는데 평균가를 아는 일은 없다. 그리고 `note` 가
-  // 비면 라우트가 사용자에게 아무 말도 전하지 않는다.
+  // 실제 주문 후 기록은 applyPricedFill을 쓴다. applyFill만 멈추면 수량은
+  // 그대로인데 새 체결가가 전체 보유의 평균가로 저장되고 경고도 사라진다.
+  // 바탕 수량을 모르면 새 평균가와 실현손익을 계산할 수 없다. 기존 평균가도
+  // 체결 후 전체 보유의 값으로 쓰지 않는다. 확정된 개별 체결 비용은 남긴다.
   if (unreadableHas(s, sym)) {
+    const avgPrices = { ...(s.avgPrices ?? {}) };
+    delete avgPrices[sym];
     return {
-      state: s, realized: 0,
-      note: `${sym} 보유 수량을 읽지 못해 이 체결을 장부에 반영하지 못했습니다`
-        + ' — 평균가·실현손익도 확정하지 않았습니다',
+      state: applyRealized({ ...s, avgPrices }, 0, fee),
+      realized: 0,
+      note: `${sym} 기존 보유 수량을 읽지 못해 체결 후 수량·평균가·실현손익을 계산하지 못했습니다`,
     };
   }
   // **가격을 모르면 수량만 옮긴다.** 지어낸 가격으로 손익을 적으면

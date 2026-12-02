@@ -71,33 +71,22 @@ const n0 = (v: any): number => num(v) ?? 0;
 const str = (v: any): string => (v == null ? '' : String(v));
 
 /**
- * **수량·가격은 `num`으로 읽지 않는다.**
+ * JSON 10진수만 읽는다. 배열/공백/16진수를 **수량이나 가격으로 강제 변환하지
+ * 않는다.** 기존 signed decimal·짧은 소수·지수 문자열은 유지한다. 설정용
+ * `num`(배정액·손익·수수료·최고점)과는 분리한다.
  *
- * `num`은 `Number()` 기반이라 너무 많은 것을 숫자로 만든다. 검수에서
- * 실제로 걸린 것들(기준 a5f8233d · 첫 수정 9345ecb7 모두):
- *
- *   `' \t'` · `[]`   → `Number()` 가 **0** → "안 들고 있음"으로 지워졌다
- *   `[0.6]`          → **0.6 으로 확정** → 청산이 `allowed: true` 가 됐다
- *   `'0x1'`          → **1 로 확정** → 같은 일
- *
- * 지어낸 수량 위에서 남의 포지션을 닫는 것이 가장 비싼 실패다. 그래서
- * 숫자형과 **10진 문자열만** 받는다. 부호 있는 소수(`'-0.6'`)는 기존
- * 계약이라 그대로 읽는다.
- *
- * `num`·`n0`은 **그대로 둔다** — 배정액·손익·수수료·최고점 같은 위험
- * 설정 값은 계약이 다르고, 이 변경의 범위가 아니다.
+ * `positionsOf` · `unreadableRawOf` · `avgPricesOf` **셋이 같이 쓴다.**
+ * 수량 쪽만 고치면 `[100]` 이 평균가 100 으로 확정되고, 그 평균가로 낸
+ * 청산 손익이 낙폭이 되어 계좌를 멈춘다 — 판정이 갈리면 언젠가 어긋난다.
  */
-const DECIMAL = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
-function decimalOf(v: any): number | null {
+const jsonDecimalOf = (v: unknown): number | null => {
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-  if (typeof v === 'string') {
-    const t = v.trim();
-    if (!DECIMAL.test(t)) return null;
-    const n = Number(t);
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
-}
+  if (typeof v !== 'string') return null;
+  const text = v.trim();
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return null;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : null;
+};
 
 /** 알 수 없는 단계는 **가장 앞으로** 본다 — 오타가 실전이 되면 안 된다 */
 export function stageOf(v: any): SleeveStage {
@@ -119,9 +108,7 @@ export function positionsOf(v: any): Record<string, number> {
   const out: Record<string, number> = {};
   if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
   for (const k of Object.keys(v)) {
-    // `unreadableRawOf` 와 **같은 판정**을 쓴다. 둘이 갈리면 한쪽은 버리고
-    // 다른 쪽도 안 남겨서 보유가 통째로 사라진다 (검수 [P1] 이 그 자리다).
-    const q = decimalOf((v as any)[k]);
+    const q = jsonDecimalOf((v as any)[k]);
     if (q == null || q === 0) continue;
     const sym = str(k).trim().toUpperCase();
     if (!sym) continue;
@@ -145,7 +132,7 @@ export function unreadableRawOf(v: any): Record<string, unknown> {
   for (const k of Object.keys(v)) {
     const sym = str(k).trim().toUpperCase();
     if (!sym) continue;
-    if (decimalOf((v as any)[k]) == null) out[sym] = (v as any)[k];
+    if (jsonDecimalOf((v as any)[k]) == null) out[sym] = (v as any)[k];
   }
   return out;
 }
@@ -166,9 +153,9 @@ export function avgPricesOf(v: any): Record<string, number> {
   const out: Record<string, number> = {};
   if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
   for (const k of Object.keys(v)) {
-    // 가격도 같은 판정이다 — `[100]` 이 100 원이 되면 그 평균가로 낸
+    // 수량과 **같은 판정**이다 — `[100]` 이 100 원이 되면 그 평균가로 낸
     // 청산 손익이 낙폭이 되고, 낙폭은 계좌를 멈추는 근거다.
-    const p = decimalOf((v as any)[k]);
+    const p = jsonDecimalOf((v as any)[k]);
     if (p == null || p <= 0) continue;
     const sym = str(k).trim().toUpperCase();
     if (!sym) continue;
