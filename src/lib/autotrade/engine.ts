@@ -244,6 +244,64 @@ function calcATR(
 }
 
 /**
+ * 끝에서 연속으로 오른/내린 봉 수.
+ *
+ * 전략 빌더는 '연속 상승'·'연속 하락'(`streak_up`·`streak_down`)을 고르게
+ * 해 주는데 평가기에 분기가 없었다 — 기준 SHA `dfaa917e` 에서 지표 12개
+ * 전부에 걸어 본 결과 **쓸 수 있는 지표가 0개**였다(실측).
+ *
+ * **못 읽은 종가에서 멈춘 것을 "끝났다"고 하지 않는다.** `capped` 가
+ * 참이면 돌려준 수는 "적어도 이만큼"이고, 부르는 쪽은 그것을 FAIL 이
+ * 아니라 DATA_MISSING 으로 적어야 한다.
+ */
+export function calcStreak(closes: readonly unknown[] | null | undefined):
+  { up: number; down: number; capped: boolean } | null {
+  if (!Array.isArray(closes) || closes.length < 2) return null;
+  const last = Number(closes[closes.length - 1]);
+  const prev = Number(closes[closes.length - 2]);
+  // 마지막 두 봉을 못 읽으면 방향 자체를 모른다. 0 으로 적지 않는다.
+  if (!Number.isFinite(last) || !Number.isFinite(prev)) return null;
+
+  let up = 0;
+  let down = 0;
+  let capped = false;
+  for (let i = closes.length - 1; i >= 1; i--) {
+    const a = Number(closes[i]);
+    const b = Number(closes[i - 1]);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) { capped = true; break; }
+    if (a > b) { if (down > 0) break; up++; continue; }
+    if (a < b) { if (up > 0) break; down++; continue; }
+    break;   // 같으면 연속이 끊긴다
+  }
+  return { up, down, capped };
+}
+
+/**
+ * 마지막 봉의 True Range ÷ ATR — "변동성이 평소의 몇 배인가".
+ *
+ * 전략 빌더의 '변동성 확대'(`volatility_spike`)가 쓸 데가 없던 이유가
+ * 이 값이 없었기 때문이다. **고가·저가가 없으면 `null`** 이다: 종가 근사
+ * ATR 로 나누면 갭을 못 본 분모가 되어 배수가 부풀어 오른다.
+ */
+export function calcTrRatio(
+  highs: readonly number[] | undefined, lows: readonly number[] | undefined,
+  closes: readonly number[] | undefined, atr: number | undefined,
+): number | null {
+  if (!Array.isArray(highs) || !Array.isArray(lows) || !Array.isArray(closes)) return null;
+  const n = closes.length;
+  if (n < 2 || highs.length !== n || lows.length !== n) return null;
+  if (!Number.isFinite(Number(atr)) || Number(atr) <= 0) return null;
+  const h = Number(highs[n - 1]);
+  const l = Number(lows[n - 1]);
+  const pc = Number(closes[n - 2]);
+  if (!Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(pc)) return null;
+  const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+  if (!Number.isFinite(tr) || tr < 0) return null;
+  const ratio = tr / Number(atr);
+  return Number.isFinite(ratio) ? ratio : null;
+}
+
+/**
  * 스냅샷.
  *
  * `highs`·`lows` 는 **선택**이다 — 안 넘기던 예전 호출이 그대로 돌아야
@@ -261,6 +319,10 @@ export function buildSnapshot(
   const stoch = calcStochastic(highs, lows, closes);
   // 고가·저가가 없으면 `null`이다 — 종가로 지어내지 않는다.
   const ich   = calcIchimoku(highs, lows);
+  const strk  = calcStreak(closes);
+  // ATR 이 고저 기준일 때만 배수를 낸다 (종가 근사는 분모로 쓰지 않는다).
+  const trR   = atr?.basis === 'true_range'
+    ? calcTrRatio(highs, lows, closes, atr?.value) : null;
   return {
     rsi:          calcRSI(closes, 14) ?? undefined,
     ema20:        calcEMA(closes, 20) ?? undefined,
@@ -284,6 +346,10 @@ export function buildSnapshot(
     ichKijun:       ich?.kijun,
     ichCloudTop:    ich?.cloud?.top,
     ichCloudBottom: ich?.cloud?.bottom,
+    upStreak:       strk?.up,
+    downStreak:     strk?.down,
+    streakCapped:   strk?.capped,
+    trRatio:        trR ?? undefined,
   };
 }
 
@@ -563,10 +629,32 @@ export function evaluateCondition(
     if (snap.atr == null) return missing('ATR', 'ATR 14 를 만들 봉이 모자랍니다');
     const basisText = snap.atrBasis === 'true_range' ? '고저 기준' : '종가 근사';
     const current = `${snap.atr.toFixed(4)} (${basisText})`;
+    // 변동성 확대 — "지금 봉의 폭이 평소의 몇 배인가".
+    //
+    // ATR 자체와 비교하게 하지 않는다. ATR 은 종목마다 자릿수가 달라서
+    // 사용자가 값을 정할 수 없다(아래 `noOp` 주석과 같은 이유다). 배수는
+    // 종목이 달라도 뜻이 같다 — `Volume` 의 `volume_surge` 와 같은 꼴이다.
+    if (operator === 'volatility_spike') {
+      if (snap.trRatio == null) {
+        return missing('ATR',
+          '변동성 배수는 고가·저가가 있어야 합니다 — 종가 근사 ATR 을 분모로 쓰면 갭을 못 본 분모가 되어 배수가 부풀어 오릅니다');
+      }
+      const mult = num(2);
+      return ok('ATR', snap.trRatio >= mult,
+        `지금 봉 폭이 ATR 의 ${snap.trRatio.toFixed(2)}배 (${basisText})`,
+        `ATR 대비 ≥ ${mult}배`);
+    }
     if (noOp(operator)) {
       // ATR 은 종목마다 자릿수가 다르다. 기본 비교값을 정할 근거가 없으므로
       // **짐작해서 통과시키지 않는다.**
-      return unsupported('ATR', 'ATR 은 비교 연산자와 값을 지정해야 합니다 (예: ≥ 1.5)');
+      return unsupported('ATR',
+        'ATR 은 비교 연산자와 값을 지정해야 합니다 (예: ≥ 1.5)'
+        + ' — 배수로 보려면 변동성 확대(volatility_spike)를 고르세요');
+    }
+    if (!(COMPARISON_OPS as readonly string[]).includes(String(operator))) {
+      return unsupported('ATR',
+        `연산자 '${operator}' 는 ATR 에 쓸 수 없습니다`
+        + ` — 쓸 수 있는 것: ${COMPARISON_OPS.join(' ')} volatility_spike`);
     }
     return compared('ATR', snap.atr, operator, num(0), current);
   }
@@ -586,9 +674,39 @@ export function evaluateCondition(
     return compared('Volume', ratio, operator, num(2), current, `평균 대비 ${operator}`);
   }
 
-  // PriceChange — 가격 변동률 %
+  // PriceChange — 가격 변동률 % · 연속 상승/하락
   if (indicator === 'PriceChange') {
+    // 연속 상승·하락. 전략 빌더가 고르게 해 주는데 분기가 없어서
+    // 어느 지표에 걸어도 UNSUPPORTED 였다(기준 SHA dfaa917e 실측).
+    const wantUp   = operator === 'streak_up';
+    const wantDown = operator === 'streak_down';
+    if (wantUp || wantDown) {
+      const streak = wantUp ? snap.upStreak : snap.downStreak;
+      if (streak == null) {
+        return missing('PriceChange',
+          '연속 상승·하락을 세려면 종가가 두 개 이상 읽혀야 합니다');
+      }
+      // 기본 3봉. 1 미만·정수 아님은 사용자가 고른 값이 아니라고 본다.
+      const raw = typeof value === 'number' && Number.isFinite(value) ? value : 3;
+      const need = Math.max(1, Math.floor(raw));
+      const label = wantUp ? '연속 상승' : '연속 하락';
+      const current = `${streak}봉 ${label}`;
+      if (streak >= need) return ok('PriceChange', true, current, `${need}봉 이상 ${label}`);
+      // **못 읽은 종가에서 세기를 멈췄으면 "안 맞았다"가 아니다.**
+      // 실제로는 더 길 수 있다 — 모르는 것을 FAIL 로 적지 않는다.
+      if (snap.streakCapped === true) {
+        return missing('PriceChange',
+          `못 읽은 종가에서 세기를 멈췄습니다 — ${label} 이 ${streak}봉까지는 확인됐지만`
+          + ` ${need}봉인지는 모릅니다`);
+      }
+      return ok('PriceChange', false, current, `${need}봉 이상 ${label}`);
+    }
     if (snap.priceChange == null) return missing('PriceChange', '직전 봉이 없어 변동률을 낼 수 없습니다');
+    if (!noOp(operator) && !(COMPARISON_OPS as readonly string[]).includes(String(operator))) {
+      return unsupported('PriceChange',
+        `연산자 '${operator}' 는 PriceChange 에 쓸 수 없습니다`
+        + ` — 쓸 수 있는 것: ${COMPARISON_OPS.join(' ')} streak_up streak_down`);
+    }
     return compared('PriceChange', snap.priceChange, operator, num(5),
       `${snap.priceChange.toFixed(2)}%`, operator ?? '≥');
   }
