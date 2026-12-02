@@ -30,9 +30,9 @@ test('JSON object run ID with null toString is rejected without coercion or exce
 test('lost entry ACK uses its persisted exact client and known quantity',()=>{const r=row();r.entry_order_id=null;assert.deepEqual(plan(scope(),r).entry,{kind:'ENTRY'});});
 test('ENTERING cannot be interpreted as a close instruction',()=>assert.equal(plan(scope(),row(),A).code,'EXIT_INTENT_UNCONFIRMED'));
 test('ordinary exit needs a persisted close intent, even with flatness/ACK flags',()=>{const r=row('CLOSING');r.steps.POSITION_ZERO={state:'PASS'};r.steps.CLOSE={state:'PASS'};assert.equal(plan(scope(),r,X).code,'EXIT_INTENT_UNCONFIRMED');});
-test('stored ordinary exit intent authorizes inspection but no resend',()=>{const r=row('CLOSING');r.steps._btcSmokeCloseIntent={clientOrderId:X.clientOrderId,orderId:exitId};assert.deepEqual(plan(scope(),r,X).exit,X);});
-test('lost ordinary exit ACK uses only persisted client intent',()=>{const r=row('CLOSING');r.steps._btcSmokeCloseIntent={clientOrderId:X.clientOrderId};assert.deepEqual(plan(scope(),r,{kind:'EXIT',clientOrderId:X.clientOrderId}).exit,{kind:'EXIT',clientOrderId:X.clientOrderId});});
-for(const value of ['foreign',Number(exitId),''])test('malformed stored close ID is unconfirmed: '+value,()=>{const r=row('CLOSING');r.steps._btcSmokeCloseIntent={clientOrderId:X.clientOrderId,orderId:value};assert.equal(plan(scope(),r,{...X,orderId:null}).code,'EXIT_INTENT_UNCONFIRMED');});
+test('stored ordinary exit intent authorizes inspection but no resend',()=>{const r=row('CLOSING');r.steps._btcSmokeCloseIntent={...closeIntent(),orderId:exitId};assert.deepEqual(plan(scope(),r,X).exit,X);});
+test('lost ordinary exit ACK uses only persisted client intent',()=>{const r=row('CLOSING');r.steps._btcSmokeCloseIntent=closeIntent();assert.deepEqual(plan(scope(),r,{kind:'EXIT',clientOrderId:X.clientOrderId}).exit,{kind:'EXIT',clientOrderId:X.clientOrderId});});
+for(const value of ['foreign',Number(exitId),''])test('malformed stored close ID is unconfirmed: '+value,()=>{const r=row('CLOSING');r.steps._btcSmokeCloseIntent={...closeIntent(),orderId:value};assert.equal(plan(scope(),r,{...X,orderId:null}).code,'EXIT_INTENT_UNCONFIRMED');});
 for(const [name,change]of [['foreign client',r=>r.steps._binanceBtcAlgo.stopSpec.clientAlgoId='other'],['wrong kind',r=>r.steps._binanceBtcAlgo.stopSpec.kind='LIMIT'],['wrong side',r=>r.steps._binanceBtcAlgo.stopSpec.closeSide='BUY'],['unknown trigger',r=>r.steps._binanceBtcAlgo.stopSpec.trigger=NaN],['foreign ref',r=>r.steps._binanceBtcAlgo.stop.algoId='77'],['ref ownership mismatch',r=>r.steps._binanceBtcAlgo.stop.clientAlgoId='other']])test('Algo checkpoint cannot redirect inspection: '+name,()=>{const r=row('CLOSING');change(r);assert.equal(plan(scope(),r,A).code,'EXIT_INTENT_UNCONFIRMED');});
 test('lost Algo ACK is inspectable only from persisted exact protection spec',()=>{const r=row('CLOSING');r.steps._binanceBtcAlgo.stop=null;assert.deepEqual(plan(scope(),r,{...A,algoId:null}).exit,{kind:'ALGO_EXIT',purpose:'STOP_LOSS'});});
 for(const [name,change]of [['state',r=>r.state='PASS'],['claim',r=>r.settle_claimed_at=iso(490000)],['update',r=>r.updated_at=iso(490000)],['owner',r=>r.user_id='other'],['order',r=>r.entry_order_id='88'],['quantity',r=>r.entry_qty='0.001'],['protection',r=>r.steps._binanceBtcAlgo.stop=null],['close intent',r=>r.steps._btcSmokeCloseIntent={clientOrderId:'new'}]])test('snapshot recheck invalidates changed '+name,()=>{const r=row('CLOSING'),p=plan(scope(),r,A);change(r);assert.equal(current(p,r),false);});
@@ -126,4 +126,17 @@ test('dispatch sent_at is tracked even when updated_at is still the insertion ti
 test('fresh dispatch sent_at keeps an old ledger update active',()=>{
   const r=lostEntering(),i={...submittedIntent(r),sent_at:iso(499000)};
   assert.equal(plan(submittedScope(r,i),r,undefined,i).code,'LEASE_ACTIVE');
+});
+
+// The current journal writer persists a full v1 close intent. A matching
+// client ID alone must not turn contradictory or incomplete JSON into proof.
+function closeIntent(){return{version:1,clientOrderId:X.clientOrderId,quantity:'0.002',side:'SELL',symbol:'BTCUSDT',reduceOnly:true,recordedAt:iso(250000),phase:'SUBMISSION_UNCONFIRMED'};}
+for(const [name,intent] of [
+ ['client ID only',{clientOrderId:X.clientOrderId}],
+ ['different close quantity',{...closeIntent(),quantity:'0.004'}],
+ ['not reduce-only',{...closeIntent(),reduceOnly:false}],
+ ['future recorded intent',{...closeIntent(),recordedAt:iso(600000)}],
+])test('incomplete or contradictory persisted close intent cannot authorize reads: '+name,()=>{
+ const r=row('CLOSING');r.steps._btcSmokeCloseIntent=intent;
+ assert.equal(plan(scope(),r,{kind:'EXIT',clientOrderId:X.clientOrderId}).code,'EXIT_INTENT_UNCONFIRMED');
 });

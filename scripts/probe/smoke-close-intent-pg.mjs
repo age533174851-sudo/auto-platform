@@ -28,6 +28,7 @@ registerHooks({resolve(s,c,next){
 }});
 const {recordBtcSmokeCloseIntent:record,saveBtcSmokeCloseOutcome:finish}=await import('../../src/lib/smoke/binanceBtcSmokeCloseIntent.ts');
 const {settleAttempt}=await import('../../src/lib/smoke/settleAttempt.ts');
+const {btcSmokeSavedExitTarget}=await import('../../src/lib/smoke/binanceBtcSmokeCheckpoint.ts');
 const target=pgTarget();assert.ok(target.ok,target.reason);assert.ok(process.env.PAPER_AUTO_POSTGREST_BIN);
 const root=resolve(import.meta.dirname,'../..'),db=createScratchDb(target,'btc_close_intent',[join(root,'supabase/migrations/052_smoke_tests.sql'),join(root,'supabase/migrations/053_smoke_runs.sql'),join(root,'supabase/migrations/056_ledger_events.sql')]);
 const q=sql=>psql(target,db,sql),dir=mkdtempSync(join(tmpdir(),'btc-close-journal-'));
@@ -51,6 +52,11 @@ try{
  for(let i=0;i<100;i++){try{const ready=await local.from('smoke_tests').select('id').limit(1);assert.equal(ready.error,null);break;}catch{if(i===99)throw Error('local PostgREST unavailable');await new Promise(r=>setTimeout(r,50));}}
  let x=await reset();let pair=await Promise.all([record(local,x.row,x.at,payload(),x.row.steps),record(local,x.row,x.at,payload(),x.row.steps)]);
  assert.equal(pair.filter(r=>r.ok).length,1);assert.equal((await read()).steps._btcSmokeCloseIntent.quantity,'0.002');pass('two concurrent intents commit once');
+ const currentJournal=await read();
+ const receiptScope={mode:'TESTNET',isTestnetRaw:true,symbol:'BTCUSDT',userId:uid,connectionId:cid,runId:id,entryClientOrderId:currentJournal.client_order_id,entrySide:'BUY',expectedQuantity:currentJournal.entry_qty,startedAtMs:Date.parse(currentJournal.created_at),observedAtMs:Date.now()};
+ assert.deepEqual(btcSmokeSavedExitTarget(receiptScope,currentJournal.steps,{kind:'EXIT',clientOrderId:client}),{kind:'EXIT',clientOrderId:client});
+ pass('actual v1 close journal remains eligible for read-only receipt inspection');
+
  let saved=await read();let r=await record(local,saved,x.at,payload(),saved.steps);assert.equal(r.code,'CLOSE_INTENT_ALREADY_RECORDED');pass('restart with saved intent cannot replay');
  x=await reset();q(`UPDATE smoke_tests SET entry_qty=0.003 WHERE id='${id}'`);r=await record(local,x.row,x.at,payload(),x.row.steps);assert.equal(r.ok,false);assert.equal((await read()).steps._btcSmokeCloseIntent,undefined);pass('changed quantity rejects old snapshot');
  x=await reset();r=await record(local,x.row,new Date(Date.now()-120001).toISOString(),payload(),x.row.steps);assert.equal(r.ok,false);pass('expired claim rejected');

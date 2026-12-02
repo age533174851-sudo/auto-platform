@@ -76,11 +76,17 @@ export function btcSmokeSavedExitTarget(scope: BtcReceiptScope, savedSteps: unkn
   if (!isBtcSmokeReceiptScope(scope) || !steps || !exit) return null;
   let exitTarget: Exclude<BtcSmokeReadTarget, { kind: 'ENTRY' }> | null = null;
   if (exit.kind === 'EXIT') {
-    // The current close wrapper has no durable close client intent. Until
-    // one is actually persisted, do not invent one from a naming convention.
+    // Require the complete v1 journal written before close dispatch; a client
+    // ID alone does not bind quantity, reduce-only purpose or recording time.
     const intent = object(steps._btcSmokeCloseIntent);
     const orderId = exit.orderId == null ? null : btcSmokeReceiptIdOf(exit.orderId);
-    if (!intent || intent.clientOrderId !== protectiveClientOrderId(scope.entryClientOrderId, 'EXIT')
+    const recordedAt = timestamp(intent?.recordedAt);
+    if (!intent || intent.version !== 1 || intent.symbol !== 'BTCUSDT'
+      || intent.side !== (scope.entrySide === 'BUY' ? 'SELL' : 'BUY') || intent.reduceOnly !== true
+      || intent.phase !== 'SUBMISSION_UNCONFIRMED'
+      || !btcSmokeReceiptQuantitiesEqual(intent.quantity, scope.expectedQuantity)
+      || !Number.isFinite(recordedAt) || recordedAt < scope.startedAtMs || recordedAt > scope.observedAtMs
+      || intent.clientOrderId !== protectiveClientOrderId(scope.entryClientOrderId, 'EXIT')
       || exit.clientOrderId !== intent.clientOrderId || (exit.orderId != null && !orderId)
       || (intent.orderId != null && (!btcSmokeReceiptIdOf(intent.orderId) || btcSmokeReceiptIdOf(intent.orderId) !== orderId))) {
       return null;

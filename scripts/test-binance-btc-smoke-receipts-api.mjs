@@ -58,7 +58,7 @@ test('checkpoint API: stale close without exit selection is inspect-only',async(
   assert.equal(r.body.checkpoint.exitInspectionRequested,false);assert.equal(r.body.checkpoint.missingExitIntent,undefined);assert.equal(r.body.recoveryComplete,false);
 });
 test('checkpoint API: two receipts for a stale close do not become state recovery',async()=>{
-  reset();checkpointRow('CLOSING');config.row.steps={...row().steps,_btcSmokeCloseIntent:{clientOrderId:'smo-abcdef5678BTCUSDX0'}};
+  reset();checkpointRow('CLOSING');config.row.steps={...row().steps,_btcSmokeCloseIntent:{version:1,clientOrderId:'smo-abcdef5678BTCUSDX0',quantity:'0.002',side:'SELL',symbol:'BTCUSDT',reduceOnly:true,recordedAt:new Date(config.createdAt+5000).toISOString(),phase:'SUBMISSION_UNCONFIRMED'}};
   const r=await request('?testId='+id+'&exit=CLOSE');assert.equal(r.status,200);assert.equal(r.body.code,'RECONCILE_ONLY');
   assert.equal(calls.reads[0].kind,'interrupted');assert.equal(r.body.roundTripComplete,true);
   assert.equal(r.body.checkpoint.recoveryComplete,false);assert.equal(r.body.recoveryComplete,false);assert.equal(r.body.positionAndBooksConfirmed,false);
@@ -99,4 +99,15 @@ test('entry ledger API: a recently updated intent remains active',async()=>{
 });
 test('entry ledger API: changed persisted intent discards signed receipt proof',async()=>{
   reset();const intent=ledgerCheckpoint();config.intentRows=[intent];config.changedIntentRows=[{...intent,quantity:'0.003'}];const r=await request();assert.equal(r.status,409);assert.equal(r.body.code,'ENTRY_INTENT_CHANGED');assert.equal(r.body.evidence,undefined);
+});
+
+for(const state of ['UNKNOWN','CLOSING'])for(const [name,intent]of [
+ ['client-only',{clientOrderId:'smo-abcdef5678BTCUSDX0'}],
+ ['quantity contradiction',{version:1,clientOrderId:'smo-abcdef5678BTCUSDX0',quantity:'0.004',side:'SELL',symbol:'BTCUSDT',reduceOnly:true,recordedAt:null,phase:'SUBMISSION_UNCONFIRMED'}],
+])test('close receipt API rejects '+state+' '+name+' before credentials',async()=>{
+ reset();checkpointRow(state);
+ config.row.steps={...row().steps,_btcSmokeCloseIntent:{...intent,...(name==='quantity contradiction'?{recordedAt:new Date(config.createdAt+5000).toISOString()}:{})}};
+ const r=await request('?testId='+id+'&exit=CLOSE');
+ assert.equal(r.status,409);assert.equal(r.body.code,'EXIT_INTENT_DATA_REQUIRED');
+ assert.equal(calls.creds.length,0);assert.equal(calls.reads.length,0);
 });

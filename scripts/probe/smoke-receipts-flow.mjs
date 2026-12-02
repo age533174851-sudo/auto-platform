@@ -17,7 +17,7 @@ q(`CREATE TABLE auth.users(id uuid PRIMARY KEY);INSERT INTO auth.users VALUES('$
 for(const f of ['004_exchange_connections.sql','063_exchange_connections_drift.sql','012_live_orders.sql'])psqlFile(target,db,join(root,'supabase/migrations',f));
 const encryption=randomBytes(32).toString('hex'),key=createHmac('sha256','traigo-key-derivation').update(encryption).digest(),iv=randomBytes(16),cipher=createCipheriv('aes-256-gcm',key,iv),encrypted=Buffer.concat([cipher.update('fixture-secret'),cipher.final()]),enc=[iv,cipher.getAuthTag(),encrypted].map(x=>x.toString('hex')).join(':');
 const spec={clientAlgoId:'smo-abcdef5678BTCUSDS0',kind:'STOP_MARKET',closeSide:'SELL',trigger:61000};
-const steps={FILL:{state:'FAIL',note:'historical UNKNOWN must remain unchanged'},_binanceBtcAlgo:{stopSpec:spec,stop:{...spec,algoId:ids.algo}},_btcSmokeCloseIntent:{clientOrderId:'smo-abcdef5678BTCUSDX0',orderId:ids.exit}};
+const steps={FILL:{state:'FAIL',note:'historical UNKNOWN must remain unchanged'},_binanceBtcAlgo:{stopSpec:spec,stop:{...spec,algoId:ids.algo}},_btcSmokeCloseIntent:{version:1,clientOrderId:'smo-abcdef5678BTCUSDX0',orderId:ids.exit,quantity:'0.002',side:'SELL',symbol:'BTCUSDT',reduceOnly:true,recordedAt:new Date(baseMs+4500).toISOString(),phase:'SUBMISSION_UNCONFIRMED'}};
 q(`GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
  INSERT INTO exchange_connections(id,user_id,exchange_id,api_key,api_secret_enc,is_testnet) VALUES('${cid}','${uid}','binance','fixture-key',${lit(enc)},true),('${foreignCid}','${other}','binance','foreign-fixture-key',${lit(enc)},true);
  INSERT INTO smoke_tests(id,user_id,connection_id,symbol,side,mode,margin_usd,leverage,hold_min,state,verdict,client_order_id,entry_order_id,entry_qty,created_at,updated_at,steps)
@@ -76,6 +76,12 @@ try{
  await get('environment override rejected',{suffix:'&mode=LIVE',status:400,code:'BAD_SCOPE',gets:0});
  await get('owned entry receipt',{code:'ENTRY_RECEIPT_VERIFIED',gets:2,after:b=>{assert.equal(b.evidence.orderId,ids.entry);assert.equal(b.evidence.quantity,'0.002');assert.equal(b.roundTripComplete,false);assert.equal(b.evidence.fills[0].tradeId,'90071992547409941')}});
  await get('separate ordinary exit receipts',{suffix:'&exit=CLOSE',code:'ROUND_TRIP_RECEIPTS_VERIFIED',gets:4,after:b=>{assert.equal(b.roundTripComplete,true);assert.equal(b.evidence.exit.orderId,ids.exit);assert.equal(b.protectionConfirmed,false)}});
+ for(const [name,intent] of [['client-only close intent',{clientOrderId:steps._btcSmokeCloseIntent.clientOrderId}],['mismatched close quantity',{...steps._btcSmokeCloseIntent,quantity:'0.004'}]]){
+  q(`UPDATE smoke_tests SET steps=${lit({...steps,_btcSmokeCloseIntent:intent})}::jsonb WHERE id='${id}'`);
+  await get(name+' is blocked before signer',{suffix:'&exit=CLOSE',status:409,code:'EXIT_INTENT_DATA_REQUIRED',gets:0});
+ }
+ q(`UPDATE smoke_tests SET steps=${lit(steps)}::jsonb WHERE id='${id}'`);
+
  await get('Algo actualOrderId receipt chain',{suffix:'&exit=STOP_LOSS',code:'ROUND_TRIP_RECEIPTS_VERIFIED',gets:5,after:b=>assert.equal(b.evidence.exit.algoId,ids.algo)});
  q(`UPDATE smoke_tests SET entry_order_id=NULL WHERE id='${id}'`);await get('lost entry ACK uses exact client',{gets:2,after:()=>assert.equal(venue().at(-2).origClientOrderId,client)});q(`UPDATE smoke_tests SET entry_order_id='${ids.entry}' WHERE id='${id}'`);
  mode('partialEntry');await get('partial entry stays partial',{code:'PARTIAL_RECEIPTS',gets:2,after:b=>{assert.equal(b.evidence.quantity,'0.001');assert.equal(b.roundTripComplete,false)}});
@@ -101,6 +107,12 @@ try{
  q(`UPDATE smoke_tests SET state='CLOSING',settle_claimed_at=${oldUpdate} WHERE id='${id}'`);
  await get('stale close entry-only does not assert exit intent absence',{code:'RECONCILE_ONLY',gets:2,after:b=>{assert.equal(b.checkpoint.exitInspectionRequested,false);assert.equal(b.checkpoint.missingExitIntent,undefined)}});
  await get('stale close receipts are not state recovery',{suffix:'&exit=CLOSE',code:'RECONCILE_ONLY',gets:4,after:b=>{assert.equal(b.roundTripComplete,true);assert.equal(b.recoveryComplete,false);assert.equal(b.checkpoint.state,'CLOSING');assert.equal(b.positionAndBooksConfirmed,false)}});
+ for(const [name,intent] of [['client-only close checkpoint',{clientOrderId:steps._btcSmokeCloseIntent.clientOrderId}],['mismatched close checkpoint quantity',{...steps._btcSmokeCloseIntent,quantity:'0.004'}]]){
+  q(`UPDATE smoke_tests SET steps=${lit({...steps,_btcSmokeCloseIntent:intent})}::jsonb WHERE id='${id}'`);
+  await get(name+' is blocked before signer',{suffix:'&exit=CLOSE',status:409,code:'EXIT_INTENT_DATA_REQUIRED',gets:0});
+ }
+ q(`UPDATE smoke_tests SET steps=${lit(steps)}::jsonb WHERE id='${id}'`);
+
  mode('partialExit');await get('partial interrupted close stays partial',{suffix:'&exit=CLOSE',code:'PARTIAL_RECEIPTS',gets:4,after:b=>{assert.equal(b.roundTripComplete,false);assert.equal(b.recoveryComplete,false)}});
  mode('emptyTrades');await get('missing interrupted receipts stay unverified',{status:503,code:'RECEIPTS_UNCONFIRMED',gets:2,after:b=>assert.equal(b.recoveryComplete,false)});
  mode('full');q(`UPDATE smoke_tests SET updated_at=created_at-interval '1 second' WHERE id='${id}'`);
