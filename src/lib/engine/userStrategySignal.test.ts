@@ -247,4 +247,47 @@ export function runUserStrategySignalTests() {
     assert(r != null, '거절됐다');
     eq(r!.userStrategy, null);   // null = "안 적었다"
   });
+
+  // ── 일목구름으로 만든 전략 (코인 단타가 아닌 쪽) ──────────────
+  //
+  // 전략 빌더는 '일목구름'을 고르게 해 준다. 기준 SHA `163c3f33` 에서는
+  // 그 전략이 **영원히 진입하지 않았다** — 평가기에 분기가 없어서
+  // `neverPasses` 가 됐다. 실측 출력:
+  //
+  //   side = null | reason = '…' 은 지금 설정으로는 걸리지 않습니다
+  //                — 평가기가 모르는 조건: Ichimoku
+  //
+  // 아래 두 시험이 그 자리를 잠근다.
+
+  const ICH_BARS = risingBars(120);          // 실제 경로가 가져오는 수(limit=120)
+  const ICH_PRICE = ICH_BARS[ICH_BARS.length - 1].close;
+
+  test('★ 일목 교차 조건만으로 만든 전략이 실제로 방향을 낸다', () => {
+    const spec: UserStrategySignalSpec = {
+      id: 'ich-1', name: '일목 전환선 스윙', action: 'buy',
+      stopLossPct: 2, takeProfitPct: 5,
+      conditions: [{ indicator: 'Ichimoku', operator: 'golden_cross' }] as never,
+    };
+    const v = userStrategySignal({ spec, bars: ICH_BARS, markPrice: ICH_PRICE });
+    eq(v.side, 'LONG');
+    assert(!v.reason.includes('모르는 조건'), `아직 미지원으로 적는다: ${v.reason}`);
+    // 손절·익절은 **사용자가 적은 퍼센트 그대로**다. 낮추지 않는다.
+    assert(Math.abs(v.stopPrice! - ICH_PRICE * 0.98) < 1e-6, `손절 ${v.stopPrice}`);
+    assert(Math.abs(v.takeProfit! - ICH_PRICE * 1.05) < 1e-6, `익절 ${v.takeProfit}`);
+  });
+
+  test('★ 구름 조건은 78봉 미만이면 "영원히 안 걸린다"가 아니라 "봉 부족"이다', () => {
+    const spec: UserStrategySignalSpec = {
+      id: 'ich-2', name: '일목 구름 위 돌파', action: 'buy', stopLossPct: 1.5,
+      conditions: [{ indicator: 'Ichimoku', operator: 'breakout_above' }] as never,
+    };
+    const few = risingBars(60);
+    const v = userStrategySignal({ spec, bars: few, markPrice: few[few.length - 1].close });
+    eq(v.side, null);
+    assert(v.reason.includes('못 본 지표'), `봉 부족으로 안 적었다: ${v.reason}`);
+    assert(!v.reason.includes('모르는 조건'), `기다려도 소용없다고 적었다: ${v.reason}`);
+    // 봉이 쌓이면 걸린다 — 같은 전략을 120봉으로 다시 본다.
+    const full = userStrategySignal({ spec, bars: ICH_BARS, markPrice: ICH_PRICE });
+    eq(full.side, 'LONG');
+  });
 }
