@@ -41,6 +41,16 @@
 /** 한 회차에 훑을 페이지 상한. 라우트의 maxDuration(60초) 안에 들어와야 한다 */
 export const MAX_PAGES_PER_RUN = 8;
 
+/** 원장의 원시 시각. 강제 숫자 변환 전에 종류·십진 표기·유효 날짜를 확인한다. */
+export function incomeTimeMsOf(value: unknown): number | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string'
+    && !/^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim())) return null;
+  const n = Number(value);
+  // incomeToEvents도 양수 시각만 기록한다. 기록할 수 없는 시각으로 완전성을 증명하지 않는다.
+  return Number.isFinite(n) && n > 0 && Number.isFinite(new Date(n).getTime()) ? n : null;
+}
+
 export type PageOrder =
   /** 셀 것이 없다 */
   | 'EMPTY'
@@ -78,7 +88,7 @@ export function pageOrderOf(times: Array<number | null | undefined>): PageOrder 
   //
   // `null` 은 `Number(null) === 0` 이라 걸러지지 않고 **1970년 시각으로
   // 읽혔다.** 그것도 못 읽은 것이다 — 0 으로 읽어 주지 않는다.
-  if (supplied.some(v => v == null || !Number.isFinite(Number(v)))) return 'UNKNOWN';
+  if (supplied.some(v => incomeTimeMsOf(v) == null)) return 'UNKNOWN';
   const t = supplied.map(Number);
   if (t.length === 0) return 'EMPTY';
   if (t.length === 1) return 'SINGLE';
@@ -152,7 +162,7 @@ export function pageVerdictOf(i: {
   // 전진시킨다. 이 파일 머리말이 막으려던 바로 그 구멍이다 —
   // "빠진 수수료는 전부 수익으로 보인다."
   if (order === 'UNKNOWN') {
-    const unread = supplied.filter(v => v == null || !Number.isFinite(Number(v))).length;
+    const unread = supplied.filter(v => incomeTimeMsOf(v) == null).length;
     return { code: 'UNPROVEN', order, nextFromMs: null, provenThroughMs: null, complete: false,
       reason: `${supplied.length}건 중 ${unread}건의 시각을 읽지 못했습니다 — `
         + '이 구간을 다 읽었는지 판정하지 않습니다' };
