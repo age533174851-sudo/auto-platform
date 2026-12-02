@@ -244,6 +244,62 @@ export function runSleeveLedgerTests() {
     eq(r[0].exchange, 0.35);
   });
 
+  // ── 못 읽은 수량을 '주인 없음'으로 고발하지 않는다 ─────────────
+  //
+  // 기준 SHA a5f8233d 에서 `positions: { BTCUSDT: null }` 로 재면:
+  //   reconcileSleeves([a], { BTCUSDT: 0.5 })
+  //     → "거래소에는 있는데 어느 전략도 자기 것이라고 하지 않습니다
+  //        — 손으로 낸 주문일 수 있습니다"     ← 거짓 고발
+  //   reconcileSleeves([a], {})               → []  ← 조용히 '맞음'
+
+  test('장부 수량을 못 읽었으면 "주인 없는 포지션"이라고 하지 않는다', () => {
+    const a = { ...freshSleeve({ id: 'A', label: 'A', allocated: 1000 }),
+      unreadablePositions: ['BTCUSDT'] };
+    const r = reconcileSleeves([a], { BTCUSDT: 0.5 });
+    eq(r.length, 1);
+    eq(r[0].ledger, null, '못 읽은 합을 0으로 적었다');
+    eq(r[0].exchange, 0.5);
+    assert(r[0].reason.includes('읽지 못했습니다'), r[0].reason);
+    assert(!r[0].reason.includes('손으로 낸 주문'), `거짓 고발: ${r[0].reason}`);
+  });
+
+  test('거래소도 못 읽으면 조용히 "맞음"으로 넘기지 않는다', () => {
+    const a = { ...freshSleeve({ id: 'A', label: 'A', allocated: 1000 }),
+      unreadablePositions: ['BTCUSDT'] };
+    eq(reconcileSleeves([a], {}).length, 1, '모름을 없음으로 읽어 조용해졌다');
+    eq(reconcileSleeves([a], { BTCUSDT: null })[0].ledger, null);
+  });
+
+  test('못 읽은 심볼은 다른 전략의 합을 깎지 않는다', () => {
+    let b = freshSleeve({ id: 'B', label: 'B', allocated: 1000 });
+    b = applyFill(b, 'ETHUSDT', 2);
+    const a = { ...freshSleeve({ id: 'A', label: 'A', allocated: 1000 }),
+      unreadablePositions: ['BTCUSDT'] };
+    const r = reconcileSleeves([a, b], { BTCUSDT: 0.5, ETHUSDT: 2 });
+    eq(r.length, 1, 'ETHUSDT 는 맞으니 조용해야 한다');
+    eq(r[0].symbol, 'BTCUSDT');
+  });
+
+  test('청산 소유권: 못 읽은 수량은 "없다"가 아니라 "모른다"다', () => {
+    const a = { ...freshSleeve({ id: 'A', label: 'A', allocated: 1000 }),
+      unreadablePositions: ['BTCUSDT'] };
+    const c = canClose(a, 'BTCUSDT', 0.5);
+    eq(c.allowed, false, '막는 것은 그대로다');
+    eq(c.owned, null, '모르는 수량을 0으로 적었다');
+    assert(c.reason.includes('읽지 못했습니다'), c.reason);
+    assert(!c.reason.includes('갖고 있지 않습니다'), `없다고 단정했다: ${c.reason}`);
+  });
+
+  test('모르는 바탕에 체결을 더해 수량을 지어내지 않는다', () => {
+    const a = { ...freshSleeve({ id: 'A', label: 'A', allocated: 1000 }),
+      unreadablePositions: ['BTCUSDT'] };
+    const after = applyFill(a, 'BTCUSDT', 0.1);
+    eq(after.positions.BTCUSDT, undefined, '0 + 0.1 = 0.1 을 장부에 박았다');
+    eq((after.unreadablePositions ?? []).join(','), 'BTCUSDT');
+    // 다른 심볼은 그대로 쌓인다
+    eq(applyFill(a, 'ETHUSDT', 2).positions.ETHUSDT, 2);
+  });
+
   test('빈 입력에도 터지지 않는다', () => {
     eq(reconcileSleeves(null, null).length, 0);
     eq(availableOf(null), 0);

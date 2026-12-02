@@ -50,6 +50,11 @@ export interface SleeveRow {
 export interface SleeveRecord {
   /** 표의 기본키. 주문에 새기는 값이다 */
   rowId: string | null;
+  /**
+   * 수량을 못 읽은 심볼의 **원래 값**. `rowOf` 가 저장할 때 그대로
+   * 돌려주기 위한 것이다 — 지어내지도, 지우지도 않는다.
+   */
+  unreadableRaw?: Record<string, unknown>;
   spec: SleeveSpec;
   state: SleeveState;
   connectionId: string | null;
@@ -92,6 +97,31 @@ export function positionsOf(v: any): Record<string, number> {
     out[sym] = q;
   }
   return out;
+}
+
+/**
+ * 수량을 **읽지 못한** 심볼들을 원래 값 그대로 돌려준다.
+ *
+ * `positionsOf` 가 버리는 것 중 **읽은 0 은 빼고** 못 읽은 것만 모은다
+ * (0 은 "안 들고 있다"이고, 그건 값이다). 원래 값을 들고 있는 이유는
+ * `rowOf` 가 **저장할 때 지우지 않기** 위해서다 — 적재에서 버리고 저장에서
+ * 비우면, 들고 있던 포지션이 표에서 영구히 사라지고 그 다음부터는
+ * "모름"조차 아니라 진짜 "없음"이 되어 아무도 막지 못한다.
+ */
+export function unreadableRawOf(v: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+  for (const k of Object.keys(v)) {
+    const sym = str(k).trim().toUpperCase();
+    if (!sym) continue;
+    if (num((v as any)[k]) == null) out[sym] = (v as any)[k];
+  }
+  return out;
+}
+
+/** 수량을 못 읽은 심볼 이름만 */
+export function unreadablePositionsOf(v: any): string[] {
+  return Object.keys(unreadableRawOf(v));
 }
 
 /**
@@ -146,11 +176,13 @@ export function recordOf(row: SleeveRow | null | undefined): SleeveRecord | null
     peakEquity: Math.max(n0(row.peak_equity), allocated),
     maxDrawdownPct: Math.max(0, n0(row.max_drawdown_seen_pct)),
     positions: positionsOf(row.positions),
+    unreadablePositions: unreadablePositionsOf(row.positions),
     avgPrices: avgPricesOf(row.cost_basis),
   };
 
   return {
     rowId: row.id == null || row.id === '' ? null : String(row.id),
+    unreadableRaw: unreadableRawOf(row.positions),
     spec, state,
     connectionId: row.connection_id == null || row.connection_id === ''
       ? null : String(row.connection_id),
@@ -176,7 +208,9 @@ export function rowOf(r: SleeveRecord): SleeveRow {
     fees: r.state.fees,
     peak_equity: r.state.peakEquity,
     max_drawdown_seen_pct: r.state.maxDrawdownPct,
-    positions: r.state.positions,
+    // 못 읽은 보유를 **지우지 않는다.** 숫자로 읽힌 것이 뒤에 오므로,
+    // 그 사이에 값이 제대로 읽히게 되었다면 그쪽이 이긴다.
+    positions: { ...(r.unreadableRaw ?? {}), ...r.state.positions },
     cost_basis: r.state.avgPrices ?? {},
     halted: r.halted,
     halt_reason: r.haltReason,
