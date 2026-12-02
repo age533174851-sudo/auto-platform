@@ -425,6 +425,33 @@ export async function executeKillActions(
   };
   let ordersSnapshot: Array<{ id: string | null; symbol: string | null }> = [];
 
+  /**
+   * **이 번호들만** 심볼별로 취소하고, 재조회로 **사라진 것만** 센다.
+   *
+   * 예전에는 `cancelExact`의 `leftover == null`(못 읽음)만 실패로 봤다.
+   * 재조회는 됐는데 **번호가 아직 남아 있는** 경우가 성공으로 세어져
+   * `cancel.success: true` → "미체결 취소 완료"로 보고됐다. 판정은 정본
+   * `cancelLedger`에 맡긴다 — `CANCEL_CONFIRMED`만 완료다.
+   *
+   * C 단계와 D 단계가 **같은 함수**를 쓴다. 같은 판단이 두 곳에 있으면
+   * 언젠가 한쪽만 고쳐진다.
+   */
+  const cancelVerified = async (ids: string[]): Promise<{ ok: boolean; cancelled: number }> => {
+    const { cancelLedger } = await import('@/lib/engine/protectionLedger');
+    let okAll = true;
+    let done = 0;
+    for (const t of targetSymbolsOf(ids, ordersSnapshot)) {
+      const r = await ops.cancelExact(creds as any, t.symbol, t.ids).catch(() => null);
+      if (r == null || r.leftover == null) { okAll = false; continue; }
+      const led = cancelLedger({ ids: t.ids, attempts: r.attempts, leftover: r.leftover });
+      const confirmed = led.entries.filter(e => e.state === 'CANCEL_CONFIRMED').length;
+      // 정밀도를 잃은 번호 등으로 장부가 번호를 덜 셌다면 그것도 확인이 아니다.
+      if (!led.ok || confirmed !== t.ids.length) okAll = false;
+      done += confirmed;
+    }
+    return { ok: okAll, cancelled: done };
+  };
+
   // ── ③ 닫는 단계(`D`) — 모드 관문을 지나는 하나의 순서 ──
   if (doClose) {
     const run = await runKillClose(
@@ -439,15 +466,7 @@ export async function executeKillActions(
         },
         cancelOrders: async (ids) => {
           // **이 번호들만.** 계좌 전체 취소를 쓰지 않는다.
-          let okAll = true;
-          let done = 0;
-          for (const t of targetSymbolsOf(ids, ordersSnapshot)) {
-            const r = await ops.cancelExact(creds as any, t.symbol, t.ids)
-              .catch(() => null);
-            if (r == null || r.leftover == null) { okAll = false; continue; }
-            done += t.ids.length;
-          }
-          return { ok: okAll, cancelled: done };
+          return cancelVerified(ids);
         },
         closeOne: async (t, clientOrderId) => {
           // ★ **정본 경로를 쓴다.** `prepareSymbolClose`가 모드 관문·방향
@@ -520,15 +539,15 @@ export async function executeKillActions(
     const plan = planKillCancelOnly({ positions: pos, openOrders: ord });
     ordersSnapshot = ord.ok === true ? (ord.rows ?? []) : [];
     let ok = plan.cancelIds.length === 0;
+    let confirmed = 0;
     if (plan.cancelIds.length > 0) {
-      ok = true;
-      for (const t of targetSymbolsOf(plan.cancelIds, ordersSnapshot)) {
-        const r = await ops.cancelExact(creds as any, t.symbol, t.ids).catch(() => null);
-        if (r == null || r.leftover == null) ok = false;
-      }
+      const r = await cancelVerified(plan.cancelIds);
+      ok = r.ok;
+      confirmed = r.cancelled;
     }
+    // `count`는 **재조회로 사라진 것이 확인된** 건수다. 요청한 건수가 아니다.
     out.cancel = { ran: plan.cancelIds.length > 0, success: ok,
-      count: plan.cancelIds.length, results: [] };
+      count: confirmed, results: [] };
     out.safety = {
       planCode: plan.code, modeCode: 'NOT_REQUIRED', mode: null,
       mayClose: false, mayCancel: plan.cancelIds.length > 0,
