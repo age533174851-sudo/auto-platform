@@ -26,11 +26,81 @@ export function runPaperRunnerStatusTests() {
     eq(s.enabledBots, 2);
   });
 
-  test('정기 실행의 최근 완료 회차를 Fly 심장박동 없이 표시한다', () => {
+  for (const [label, heartbeat] of [
+    ['행 없음', { workerLastSeen: null }],
+    ['오래된 심장박동', { workerLastSeen: NOW - 86_400_000 }],
+    ['조회 실패', { workerLastSeen: NOW - 5_000, heartbeatReadFailed: true }],
+    ['시각 해석 불가', { workerLastSeen: 'invalid' }],
+  ] as const) {
+    test(`예약 경로·${label}: 과거 완료만으로 현재 가동을 확정하지 않는다`, () => {
+      const s = paperRunnerStatus({ ...base, ...heartbeat, allowScheduledFallback: true });
+      eq(s.code, 'RUNNER_UNKNOWN');
+      eq(s.running, false);
+      eq(s.freshness, 'FRESH');
+      eq(s.ageMs, 20_000);
+      assert(/최근 평가/.test(s.headline), s.headline);
+      assert(/마지막 완료/.test(s.reason) && /현재 가동.*미확인/.test(s.reason), s.reason);
+    });
+  }
+
+  test('예약 선언의 15분 간격으로 1분 봇의 지연을 숨기지 않는다', () => {
+    const s = paperRunnerStatus({ ...base, workerLastSeen: null,
+      allowScheduledFallback: true, lastRunAt: NOW - 15 * 60_000 });
+    eq(s.code, 'OVERDUE');
+    eq(s.running, false);
+    eq(s.freshness, 'STALE');
+    eq(s.ageMs, 15 * 60_000);
+    assert(/마지막 완료/.test(s.reason), s.reason);
+  });
+
+  test('예약 경로의 늦은 완료도 경과 시각을 남기고 현재 가동은 미확인이다', () => {
+    const s = paperRunnerStatus({ ...base, workerLastSeen: null,
+      allowScheduledFallback: true, lastRunAt: NOW - 200_000 });
+    eq(s.code, 'RUNNER_UNKNOWN');
+    eq(s.running, false);
+    eq(s.freshness, 'LAGGING');
+    eq(s.ageMs, 200_000);
+  });
+
+  test('예약 경로에서도 완료 없음과 오래된 완료를 구분한다', () => {
     const scheduled = { ...base, workerLastSeen: null, allowScheduledFallback: true };
-    eq(paperRunnerStatus({ ...scheduled, lastRunAt: NOW - 15 * 60_000 }).running, true);
-    eq(paperRunnerStatus({ ...scheduled, lastRunAt: null }).code, 'NEVER_RAN');
-    eq(paperRunnerStatus({ ...scheduled, lastRunAt: NOW - 4 * 60 * 60_000 }).code, 'OVERDUE');
+    const never = paperRunnerStatus({ ...scheduled, lastRunAt: null });
+    eq(never.code, 'NEVER_RAN');
+    eq(never.running, false);
+    eq(never.ageMs, null);
+    const stale = paperRunnerStatus({ ...scheduled, lastRunAt: NOW - 4 * 60 * 60_000 });
+    eq(stale.code, 'OVERDUE');
+    eq(stale.running, false);
+    eq(stale.ageMs, 4 * 60 * 60_000);
+    assert(/마지막 완료/.test(stale.reason), stale.reason);
+  });
+
+  test('예약 경로가 있어도 켜진 봇이 없으면 OFF다', () => {
+    const s = paperRunnerStatus({ ...base, workerLastSeen: null,
+      allowScheduledFallback: true, enabledBots: 0 });
+    eq(s.code, 'OFF');
+    eq(s.running, false);
+  });
+
+  test('예약 경로가 있어도 살아 있는 주 실행기와 신선한 완료는 가동으로 표시한다', () => {
+    const s = paperRunnerStatus({ ...base, allowScheduledFallback: true });
+    eq(s.code, 'RUNNING');
+    eq(s.running, true);
+    eq(s.ageMs, 20_000);
+  });
+
+  test('주기를 모르는 예약 경로는 기존 보수 간격으로 기록 신선도만 판정한다', () => {
+    const scheduled = { ...base, workerLastSeen: null,
+      allowScheduledFallback: true, shortestIntervalSec: null };
+    const recent = paperRunnerStatus({ ...scheduled, lastRunAt: NOW - 60_000 });
+    eq(recent.code, 'RUNNER_UNKNOWN');
+    eq(recent.running, false);
+    eq(recent.freshness, 'FRESH');
+    const stale = paperRunnerStatus({ ...scheduled,
+      lastRunAt: NOW - (UNKNOWN_INTERVAL_MS * 10 + 1_000) });
+    eq(stale.code, 'OVERDUE');
+    eq(stale.running, false);
+    eq(stale.freshness, 'STALE');
   });
 
   // ★ 이 시험이 이 파일의 이유다.

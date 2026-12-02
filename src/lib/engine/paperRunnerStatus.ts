@@ -72,7 +72,7 @@ export function paperRunnerStatus(i: {
    * 둘을 같은 문장으로 적으면 둘 중 하나는 거짓말이 된다.
    */
   heartbeatReadFailed?: boolean;
-  /** 이 API의 GitHub Actions PAPER 경로는 15분마다 실행된다. */
+  /** 예약 대체 경로가 설정되어 있는가. 선언된 주기는 실제 실행·현재 생존의 증거가 아니다. */
   allowScheduledFallback?: boolean;
   /** 마지막 회차 시각. 기록이 없거나 못 읽었으면 null */
   lastRunAt: number | string | null;
@@ -102,16 +102,18 @@ export function paperRunnerStatus(i: {
 
   const lastSeenMs = ms(i.workerLastSeen);
   if (i.allowScheduledFallback && (i.heartbeatReadFailed || workerAlive(i.nowMs, lastSeenMs) !== true)) {
-    // 스케줄 설정의 존재만으로 정상으로 표시하지 않는다. 영속 완료 기록이 있어야 한다.
-    const scheduled = assess({ ...src, expectedIntervalMs: 15 * 60_000 }, i.nowMs);
-    if (lastRunMs != null && scheduled.freshness !== 'STALE' && scheduled.freshness !== 'NONE') {
-      return { ...base, freshness: scheduled.freshness, code: 'RUNNING', running: true,
-        headline: '최근 평가 확인됨',
-        reason: `마지막 완료 ${formatAge(scheduled.ageMs)} 전 · 실행 경로 미확인` };
+    // 완료 이력은 과거 실행의 증거다. 현재 워커 생존이나 예약 전달을 보장하지 않는다.
+    // 기록 신선도도 예약 선언(15분)이 아닌 이 봇의 설정 주기로 판정한다.
+    if (lastRunMs != null && a.freshness !== 'STALE' && a.freshness !== 'NONE') {
+      return { ...base, code: 'RUNNER_UNKNOWN', running: false,
+        headline: '최근 평가 확인됨 · 현재 가동 미확인',
+        reason: `마지막 완료 ${formatAge(a.ageMs)} 전 · 현재 가동과 예약 실행 간격은 미확인` };
     }
-    return { ...base, freshness: scheduled.freshness, code: lastRunMs == null ? 'NEVER_RAN' : 'OVERDUE',
+    return { ...base, code: lastRunMs == null ? 'NEVER_RAN' : 'OVERDUE',
       running: false, headline: lastRunMs == null ? '완료된 평가 없음' : '평가 지연',
-      reason: 'Fly 상태와 GitHub 예약의 최근 실행을 확인할 완료 기록이 없습니다' };
+      reason: lastRunMs == null
+        ? '완료된 평가 기록이 없습니다 · 현재 가동과 예약 실행 간격은 미확인'
+        : `마지막 완료 ${formatAge(a.ageMs)} 전 · 봇 주기 대비 평가 지연 · 현재 가동과 예약 실행 간격은 미확인` };
   }
 
   if (i.heartbeatReadFailed === true) {
