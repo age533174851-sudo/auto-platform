@@ -25,13 +25,14 @@ function asVenue(r){
   return {algoId:r.algoId,clientAlgoId:r.clientAlgoId,orderType:r.kind,symbol:'BTCUSDT',side:r.closeSide,
     closePosition:true,algoType:'CONDITIONAL',positionSide:'BOTH',algoStatus:'NEW',workingType:'MARK_PRICE',triggerPrice:String(r.trigger)};
 }
-async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,alreadyFlat=false,bookFailure=false,sticky=false,tamper=false,missingAck=false,foreign=false,intentError=false,lostWriteReply=false,existingIntent=false,claimLost=false,finalClaimLost=false,mutatePrepared=false}={}){
+async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,alreadyFlat=false,bookFailure=false,sticky=false,tamper=false,missingAck=false,foreign=false,intentError=false,lostWriteReply=false,existingIntent=false,claimLost=false,finalClaimLost=false,mutatePrepared=false,legacy=false,cancel=true}={}){
   const oldFetch=globalThis.fetch;
   t.after(()=>{globalThis.fetch=oldFetch;delete globalThis.__bst});
   const calls=[],writes=[],ledgerWrites=[];
   const book=new Map([stop,takeProfit].map(ref=>[ref.algoId,asVenue(ref)]));
   const f={...stop,algoId:'555',clientAlgoId:'smo-aaaaaaaaaaBTCUSDS0'};
   if(foreign)book.set(f.algoId,asVenue(f));
+  if(legacy)book.clear();
   globalThis.fetch=async(url,init)=>{
     const u=new URL(url);
     assert.equal(u.origin,'https://demo-fapi.binance.com');
@@ -102,8 +103,9 @@ async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,alreadyFlat=fa
     steps:{PREFLIGHT:{state:'PASS'},ENTRY:{state:'PASS'},FILL:{state:'PASS'},STOP:{state:'PASS'},TAKE_PROFIT:{state:'PASS'},
       _binanceBtcAlgo:{stop:missingAck?null:stop,takeProfit,stopSpec:spec(tamper?f:stop),takeProfitSpec:spec(takeProfit)}}};
   if(existingIntent)row.steps._btcSmokeCloseIntent={clientOrderId:'smo-abcdef5678BTCUSDX0',quantity:'0.002',phase:'SUBMISSION_UNCONFIRMED'};
+  if(legacy)delete row.steps._binanceBtcAlgo;
   stored=structuredClone(row);
-  const result=await settleAttempt(sb,row,{cancel:true,claimedAt});
+  const result=await settleAttempt(sb,row,{cancel,claimedAt});
   return {result,writes,calls,book,ledgerWrites,stored};
 }
 test('settleAttempt confirms exact Algo cancellations after close and final both-books read',async t=>{
@@ -169,3 +171,16 @@ test('close journal after interrupted process forbids replay',async t=>{const x=
 test('close claim change before journal cannot submit or overwrite',async t=>{const x=await run(t,{claimLost:true});assert.equal(x.result.verdict,'UNKNOWN');assert.equal(x.calls.includes('REDUCE_ONLY_CLOSE'),false);assert.equal(x.writes.length,0);});
 test('close payload is frozen across journal write',async t=>{const x=await run(t,{mutatePrepared:true});assert.ok(x.calls.includes('REDUCE_ONLY_CLOSE'));assert.equal(x.stored.steps._btcSmokeCloseIntent.quantity,'0.002');});
 test('close claim change after send cannot use legacy unfenced outcome save',async t=>{const x=await run(t,{finalClaimLost:true});assert.equal(x.result.verdict,'UNKNOWN');assert.equal(x.stored.state,'CLOSING');assert.equal(x.calls.includes('OUTCOME_WRITE'),false);assert.equal(x.result.completion.ok,false);});
+
+for (const cancel of [false,true]) for (const alreadyFlat of [false,true]) test('legacy Binance BTC TESTNET '+(cancel?'cancel':'scheduled')+' cannot fabricate close fill from '+(alreadyFlat?'flat position':'close ACK and flat'),async t=>{
+  const x=await run(t,{legacy:true,alreadyFlat,cancel});
+  assert.equal(x.result.evidence.positionZero,true);
+  assert.deepEqual(x.ledgerWrites,[],'legacy rows also need actual owned close receipts');
+  assert.equal(x.stored.steps._closeFill.state,'UNVERIFIED');
+  assert.equal(x.stored.steps.CLOSE.state,'UNKNOWN');
+  assert.notEqual(x.result.verdict,'PASS');
+  if(cancel){assert.equal(x.result.completion.ok,true);assert.equal(x.result.verdict,'CANCELLED','exposure cleanup is separate from a fill receipt');}
+  assert.equal(x.calls.includes('INTENT_WRITE'),false,'legacy rows do not acquire a new close intent');
+  assert.equal(x.calls.some(c=>c.startsWith('ALGO_DELETE:')),false,'no new cancellation path');
+  assert.equal(x.calls.filter(c=>c==='REDUCE_ONLY_CLOSE').length,alreadyFlat?0:1);
+});

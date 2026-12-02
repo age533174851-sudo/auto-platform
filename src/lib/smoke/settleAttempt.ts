@@ -79,6 +79,7 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
   const patch: Record<string, any> = {};
   let closeFence: Record<string, any> | null = null;
   const taggedAlgo = Object.prototype.hasOwnProperty.call(steps, '_binanceBtcAlgo');
+  let requiresBtcCloseReceipt = taggedAlgo;
   const algo = steps._binanceBtcAlgo;
   const taggedEntryId = taggedAlgo ? ownedClientOrderId({
     owner: { strategyId: SMOKE_STRATEGY_ID, symbol: 'BTCUSDT', connectionId: row.connection_id, mode: 'TESTNET' },
@@ -123,6 +124,12 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
       apiKey: (creds as any).key, apiSecret: (creds as any).secret,
       testnet: (creds as any).testnet as boolean,
     };
+
+    // Historical Binance BTC TESTNET rows have no Algo marker. They still
+    // need an owned venue receipt; flatness or an ACK cannot create a fill.
+    if (venue.exchange === 'binance' && row.mode === 'TESTNET' && row.symbol === 'BTCUSDT') {
+      requiresBtcCloseReceipt = true;
+    }
 
     // The new JSON marker must never reinterpret a legacy row, another symbol
     // or a LIVE connection as eligible for the BTC TESTNET venue path.
@@ -351,9 +358,9 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
     residualMine: evidence.residualMine, residualUnknown: evidence.residualUnknown,
   }) : null;
 
-  // For the scoped Binance BTC smoke, flatness and order ACK do not prove
-  // a venue fill (identity, quantity, price and transaction time).
-  if (taggedAlgo) {
+  // For Binance BTC TESTNET, including legacy rows without an Algo marker,
+  // flatness and order ACK do not prove an owned venue fill.
+  if (requiresBtcCloseReceipt) {
     const note = evidence.positionZero === true
       ? '포지션 0은 확인했으나, 거래소 청산 체결 영수증은 확인하지 못했습니다'
       : '거래소 청산 체결 영수증을 확인하지 못했습니다';
