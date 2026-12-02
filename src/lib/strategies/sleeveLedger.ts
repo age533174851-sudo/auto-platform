@@ -319,6 +319,19 @@ export function applyPricedFill(
   if (!sym || d === 0) {
     return { state: s, realized: 0, note: '' };
   }
+  // 실제 주문 후 기록은 applyPricedFill을 쓴다. applyFill만 멈추면 수량은
+  // 그대로인데 새 체결가가 전체 보유의 평균가로 저장되고 경고도 사라진다.
+  // 바탕 수량을 모르면 새 평균가와 실현손익을 계산할 수 없다. 기존 평균가도
+  // 체결 후 전체 보유의 값으로 쓰지 않는다. 확정된 개별 체결 비용은 남긴다.
+  if (unreadableHas(s, sym)) {
+    const avgPrices = { ...(s.avgPrices ?? {}) };
+    delete avgPrices[sym];
+    return {
+      state: applyRealized({ ...s, avgPrices }, 0, fee),
+      realized: 0,
+      note: `${sym} 기존 보유 수량을 읽지 못해 체결 후 수량·평균가·실현손익을 계산하지 못했습니다`,
+    };
+  }
   // **가격을 모르면 수량만 옮긴다.** 지어낸 가격으로 손익을 적으면
   // 그 숫자가 낙폭이 되고, 낙폭은 계좌를 멈추는 근거가 된다.
   if (px == null || px <= 0) {

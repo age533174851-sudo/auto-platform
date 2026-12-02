@@ -243,4 +243,31 @@ export function runSleeveStoreTests() {
     eq(v.allowed, true);
     eq(v.ownedQty, 0.6);
   });
+
+  test('공백·배열·16진수 수량은 저장·재조회 뒤에도 미확인 소유로 남는다', () => {
+    for (const bad of [' \t', [], [0.6], '0x1', {}]) {
+      const r = recordOf(row({ positions: { BTCUSDT: bad, ETHUSDT: 2 } }))!;
+      const saved = JSON.parse(JSON.stringify(rowOf(r)));
+      assert(Object.prototype.hasOwnProperty.call(saved.positions, 'BTCUSDT'), '미확인 심볼이 저장에서 삭제됐다');
+      eq(JSON.stringify(saved.positions.BTCUSDT), JSON.stringify(bad));
+      const again = recordOf(saved)!;
+      const verdict = checkOwnership(loadOf({ records: [again] }), r.spec.id, 'BTCUSDT', 0.5);
+      eq(verdict.allowed, false, '잘못된 수량을 소유로 확정했다');
+      eq(verdict.ownedQty, null);
+      eq(again.state.positions.ETHUSDT, 2, '다른 심볼은 보존한다');
+    }
+  });
+
+  test('정상 십진 수량·짧은 소수·지수 문자열과 실제 0은 계속 읽는다', () => {
+    for (const value of [0.6, -0.6, '0.6', '-0.6', '.6', '+0.6', '6e-1']) {
+      const r = recordOf(row({ positions: { BTCUSDT: value } }))!;
+      const verdict = checkOwnership(loadOf({ records: [r] }), r.spec.id, 'BTCUSDT', 0.5);
+      eq(verdict.allowed, true);
+      eq(verdict.ownedQty, 0.6);
+      eq((r.state.unreadablePositions ?? []).length, 0);
+    }
+    const zero = recordOf(row({ positions: { BTCUSDT: 0 } }))!;
+    eq((zero.state.unreadablePositions ?? []).length, 0);
+    eq(checkOwnership(loadOf({ records: [zero] }), zero.spec.id, 'BTCUSDT', 0.5).ownedQty, 0);
+  });
 }

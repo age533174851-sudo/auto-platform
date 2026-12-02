@@ -70,6 +70,17 @@ const num = (v: any): number | null => {
 const n0 = (v: any): number => num(v) ?? 0;
 const str = (v: any): string => (v == null ? '' : String(v));
 
+/** JSON 수량만 읽는다. 배열/공백/16진수를 소유 수량으로 강제 변환하지 않는다.
+ * 기존 signed decimal·짧은 소수·지수 문자열은 유지한다. 설정용 num과 분리한다. */
+const positionQtyOf = (v: unknown): number | null => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v !== 'string') return null;
+  const text = v.trim();
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return null;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : null;
+};
+
 /** 알 수 없는 단계는 **가장 앞으로** 본다 — 오타가 실전이 되면 안 된다 */
 export function stageOf(v: any): SleeveStage {
   const s = str(v).trim().toUpperCase();
@@ -90,7 +101,7 @@ export function positionsOf(v: any): Record<string, number> {
   const out: Record<string, number> = {};
   if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
   for (const k of Object.keys(v)) {
-    const q = num((v as any)[k]);
+    const q = positionQtyOf((v as any)[k]);
     if (q == null || q === 0) continue;
     const sym = str(k).trim().toUpperCase();
     if (!sym) continue;
@@ -114,7 +125,7 @@ export function unreadableRawOf(v: any): Record<string, unknown> {
   for (const k of Object.keys(v)) {
     const sym = str(k).trim().toUpperCase();
     if (!sym) continue;
-    if (num((v as any)[k]) == null) out[sym] = (v as any)[k];
+    if (positionQtyOf((v as any)[k]) == null) out[sym] = (v as any)[k];
   }
   return out;
 }
