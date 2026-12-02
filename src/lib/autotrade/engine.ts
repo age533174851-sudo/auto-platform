@@ -12,6 +12,14 @@
 //    ATR 은 특히 — `buildSnapshot` 이 계산해서 스냅샷에 **넣어 놓고**
 //    읽는 분기가 없어 버리고 있었다.
 //
+//    **일목구름도 같은 꼴이었다**(기준 SHA 163c3f33 에서 실측).
+//    `src/lib/market/index.ts` 의 `calcIchimokuScore` 가 전환·기준·
+//    선행스팬을 이미 계산하고 있었는데, 이 평가기는
+//    "계산이 아직 없습니다" 로 UNSUPPORTED 를 돌려줬다. 그래서 일목으로
+//    만든 사용자 전략은 조건이 맞아도 **영원히 진입하지 않았다** —
+//    서버 모의 봇(#919)이 "평가기가 모르는 조건: Ichimoku" 로 거부했다.
+//    없던 것은 계산이 아니라 **배선**이다.
+//
 // ② `checkComparison` 이 모르는 연산자를 **조용히 `<=` 로** 처리했다.
 //
 //    화면은 연산자 15개를 전부 고르게 한다(StrategyBuilderPage 926행).
@@ -29,6 +37,26 @@
 
 import type { StrategyCondition } from '@/lib/strategies/types';
 import type { IndicatorSnapshot, ConditionEvalResult } from './types';
+// 일목균형표 선 계산은 `src/lib/market/index.ts`에 이미 있었다. 한 벌 더
+// 쓰지 않고 그것을 부른다 — `CLAUDE.md`: "로직을 복제하지 말고 같은
+// 파일을 컴파일해서 쓴다."
+//
+// **`index`까지 적는 이유 — 둘 다 실측했다.**
+//
+// 위의 `@/lib/strategies/types`는 `import type`이라 tsc가 지워 버린다.
+// 이것은 값을 가져오므로 런타임에 `require`가 남고, 제 손으로 .ts를
+// 컴파일하는 시험 두 개가 **서로 다른 이유로** 터졌다:
+//
+//   `@/lib/market`    -> test-paper-runtime.mjs:        별칭을 못 푼다
+//                        (Cannot find module '@/lib/market', 52건)
+//   `../market`       -> test-paper-automation-control.mjs:
+//                        이름에 `.ts`만 붙이므로 폴더/index 해석이 없다
+//                        (ENOENT src/lib/market.ts, 51건)
+//
+// `../market/index`는 파일을 그대로 가리켜서 두 로더와 tsc·Next 모두에서
+// 풀린다. `CLAUDE.md` "경로가 둘인데 한쪽만 고침" — 한쪽만 보고 고치면
+// 다른 쪽이 빨개진다.
+import { calcIchimoku, ICHIMOKU_MIN_BARS, ICHIMOKU_CLOUD_MIN_BARS } from '../market/index';
 
 // ─── 지표 계산 함수 ──────────────────────────────────────────
 
@@ -231,6 +259,8 @@ export function buildSnapshot(
   const macd  = calcMACD(closes);
   const bb    = calcBollinger(closes);
   const stoch = calcStochastic(highs, lows, closes);
+  // 고가·저가가 없으면 `null`이다 — 종가로 지어내지 않는다.
+  const ich   = calcIchimoku(highs, lows);
   return {
     rsi:          calcRSI(closes, 14) ?? undefined,
     ema20:        calcEMA(closes, 20) ?? undefined,
@@ -250,6 +280,10 @@ export function buildSnapshot(
     bbLower:      bb?.lower,
     stochK:       stoch?.k,
     stochD:       stoch?.d,
+    ichTenkan:      ich?.tenkan,
+    ichKijun:       ich?.kijun,
+    ichCloudTop:    ich?.cloud?.top,
+    ichCloudBottom: ich?.cloud?.bottom,
   };
 }
 
@@ -471,6 +505,59 @@ export function evaluateCondition(
       `연산자 '${operator}' 는 스토캐스틱에 쓸 수 없습니다 — 쓸 수 있는 것: golden_cross dead_cross ${COMPARISON_OPS.join(' ')}`);
   }
 
+  // 일목균형표 — 계산은 `market/index.ts`에 있었고 읽는 분기만 없었다
+  //
+  // **두 가지 다른 질문을 구분한다.** 전환·기준선 교차는 "흐름이 돌았나"
+  // 이고, 구름 위/아래는 "지금 추세 쪽에 서 있나"다. 둘을 한 연산자로
+  // 뭉개면 사용자가 고른 것과 다른 것을 보고 판정하게 된다.
+  if (indicator === 'Ichimoku') {
+    const tenkan = snap.ichTenkan;
+    const kijun  = snap.ichKijun;
+    if (tenkan == null || kijun == null) {
+      // 고가·저가가 없으면 선을 만들 수 없다. **종가로 지어내지 않는다.**
+      // UNSUPPORTED가 아니라 DATA_MISSING이다 — 봉이 쌓이거나 고가·저가를
+      // 주는 시세 경로로 바뀌면 맞을 수 있다.
+      return missing('Ichimoku',
+        `일목균형표는 고가·저가가 있어야 하고 ${ICHIMOKU_MIN_BARS}봉 이상 필요합니다`
+        + ' — 이 시세 경로가 고가·저가를 주지 않았거나 봉이 모자랍니다');
+    }
+    const crossText = `전환선 ${tenkan.toFixed(2)} vs 기준선 ${kijun.toFixed(2)}`;
+    if (cross === 'golden_cross' || cross === 'cross_above') {
+      return ok('Ichimoku', tenkan > kijun, crossText, '전환선이 기준선 위 (골든크로스)');
+    }
+    if (cross === 'dead_cross' || cross === 'cross_below') {
+      return ok('Ichimoku', tenkan < kijun, crossText, '전환선이 기준선 아래 (데드크로스)');
+    }
+    const ICH_ABOVE = ['breakout_above', '>', '>='];
+    const ICH_BELOW = ['break_below', '<', '<='];
+    const wantAbove = ICH_ABOVE.includes(String(operator));
+    const wantBelow = ICH_BELOW.includes(String(operator));
+    if (wantAbove || wantBelow) {
+      const top    = snap.ichCloudTop;
+      const bottom = snap.ichCloudBottom;
+      if (top == null || bottom == null) {
+        return missing('Ichimoku',
+          `구름 위/아래 판정은 선행스팬을 26봉 앞으로 밀어야 해서 ${ICHIMOKU_CLOUD_MIN_BARS}봉 이상 필요합니다`
+          + ' — 밀지 않은 스팬으로 대신하지 않습니다');
+      }
+      if (snap.currentPrice == null) {
+        return missing('Ichimoku', '시세를 확인하지 못했습니다 — 지어낸 가격으로 판정하지 않습니다');
+      }
+      const current = `가격 ${snap.currentPrice.toFixed(2)}`
+        + ` (구름 ${bottom.toFixed(2)} ~ ${top.toFixed(2)})`;
+      return wantAbove
+        ? ok('Ichimoku', snap.currentPrice > top, current, '구름 위')
+        : ok('Ichimoku', snap.currentPrice < bottom, current, '구름 아래');
+    }
+    // 무엇을 보라고 했는지 안 고른 것이다. **기본값을 짐작해 통과시키지
+    // 않는다** — 교차와 구름은 뜻이 전혀 다르다.
+    return unsupported('Ichimoku',
+      '일목구름은 교차(golden_cross · dead_cross)와 구름 위/아래'
+      + ` (breakout_above · break_below · ${COMPARISON_OPS.filter(o => o !== '==').join(' ')})`
+      + ' 중 무엇을 볼지 골라야 합니다'
+      + (cross ? ` (받은 값: '${cross}')` : ''));
+  }
+
   // ATR — 계산은 예전에도 했고 읽는 분기만 없었다
   if (indicator === 'ATR') {
     if (snap.atr == null) return missing('ATR', 'ATR 14 를 만들 봉이 모자랍니다');
@@ -506,15 +593,15 @@ export function evaluateCondition(
       `${snap.priceChange.toFixed(2)}%`, operator ?? '≥');
   }
 
-  // 아직 데이터 경로가 없는 지표 — **곧 지원이라고 적지 않는다.**
+  // 아직 **데이터 경로가** 없는 지표 — **곧 지원이라고 적지 않는다.**
   // 그 문구 때문에 "기다리면 되는 줄" 알고 전략을 켜 둔다.
+  //
+  // 일목구름은 이 목록에 있었지만 빠졌다 — 계산이 없던 것이 아니라
+  // 배선이 없던 것이어서 위에 분기를 붙였다. 펀딩비는 봉에 없는 값이라
+  // 여전히 여기 남는다. **못 하는 것과 안 배선한 것을 섞지 않는다.**
   if (indicator === 'FundingRate') {
     return unsupported('FundingRate',
       '펀딩비는 선물 시세 경로가 있어야 합니다 — 이 평가기는 봉(종가·거래량)만 받습니다');
-  }
-  if (indicator === 'Ichimoku') {
-    return unsupported('Ichimoku',
-      '일목구름은 전환·기준·선행스팬 계산이 아직 없습니다');
   }
 
   return unsupported(String(indicator), '이 평가기가 모르는 지표입니다');
