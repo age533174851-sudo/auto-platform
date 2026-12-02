@@ -55,10 +55,25 @@ export interface ReturnResult {
   periods?: number;
 }
 
+/**
+ * 숫자로 읽는다 — **변환이 아니라 읽기다.**
+ *
+ * `Number()` 는 너무 많은 것을 숫자로 만든다: `Number([])` 는 `0`,
+ * `Number([100])` 은 `100`, `Number('0x10')` 은 `16` 이다. 그래서 예전에는
+ * `flow: []` 가 "입출금 0" 으로 읽혀 수익률이 −1.00% 대신 +989.00% 가 됐다.
+ *
+ * 그래서 숫자형과 **10진 문자열만** 받는다. 그 밖은 못 읽은 것이다.
+ */
+const DECIMAL = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const num = (v: any): number | null => {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!DECIMAL.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 };
 
 /**
@@ -81,12 +96,27 @@ export function timeWeightedReturn(periods: Period[] | null | undefined): Return
   for (let i = 0; i < list.length; i++) {
     const p = list[i] ?? ({} as Period);
     const start = num(p.startValue);
-    const flow = num(p.flow) ?? 0;
+    const flow = num(p.flow);
     const end = num(p.endValue);
     const label = p.label ? `'${p.label}' 구간` : `${i + 1}번째 구간`;
 
     if (start == null || end == null) {
       return { pct: null, reason: `${label}의 평가액을 읽지 못했습니다`, periods: used };
+    }
+    // **못 읽은 입출금을 0으로 두지 않는다.** 0으로 두면 분모가 `start`만
+    // 남아 이 파일이 막으려고 존재하는 공식(잔고 증가율)으로 되돌아간다.
+    // 머리말의 예시에서 2월 입금 900만을 못 읽으면 −1.00%가 **+989.00%**가
+    // 되고, 경고 한 줄 없이 그 숫자가 화면에 간다.
+    //
+    // `flow`는 **필수** 필드다 — "입출금 없음"은 `0`으로 적어야 하고,
+    // 적히지 않은 것은 없는 것이 아니라 모르는 것이다.
+    if (flow == null) {
+      return {
+        pct: null,
+        reason: `${label}의 입출금을 읽지 못했습니다 — 0으로 두면 입금이 수익으로 잡힙니다`
+          + ' (입출금이 없었다면 0을 적어야 합니다)',
+        periods: used,
+      };
     }
     const base = start + flow;
     if (!(base > 0)) {
@@ -139,9 +169,26 @@ function npv(flows: Array<{ t: number; a: number }>, rate: number): number {
  * 말한다.**
  */
 export function moneyWeightedReturn(flows: CashFlow[] | null | undefined): ReturnResult {
-  const list = (Array.isArray(flows) ? flows : [])
-    .map(f => ({ t: num(f?.atMs), a: num(f?.amount) }))
-    .filter(f => f.t != null && f.a != null) as Array<{ t: number; a: number }>;
+  const raw = Array.isArray(flows) ? flows : [];
+  const read = raw.map(f => ({ t: num(f?.atMs), a: num(f?.amount), label: f?.label }));
+
+  // **못 읽은 현금흐름을 버리지 않는다.** 버리면 남은 것만으로 푼 답이
+  // '완성된 답'처럼 나온다 — 입금 한 건이 빠지면 수익률이 통째로 달라진다.
+  // 예전에는 `.filter(...)` 가 조용히 버렸고, 3건 중 1건의 시점을 못 읽으면
+  // 170.95%가 1099.96%로 나오면서 reason 은 빈 문자열이었다.
+  const dropped = read.filter(f => f.t == null || f.a == null);
+  if (dropped.length > 0) {
+    const which = dropped
+      .map((f, i) => f.label ? `'${f.label}'` : `${read.indexOf(f) + 1}번째`)
+      .slice(0, 3).join(' · ');
+    return {
+      pct: null,
+      reason: `현금흐름 ${raw.length}건 중 ${dropped.length}건을 읽지 못했습니다 (${which}`
+        + `${dropped.length > 3 ? ' 외' : ''}) — 빼고 계산하면 다른 답이 나옵니다`,
+    };
+  }
+
+  const list = read as Array<{ t: number; a: number }>;
 
   if (list.length < 2) {
     return { pct: null, reason: '현금흐름이 2건 미만입니다 — 수익률을 낼 수 없습니다' };
