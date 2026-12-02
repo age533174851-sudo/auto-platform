@@ -51,7 +51,14 @@ export type PageOrder =
   /** 시각이 감소한다 (같은 값 허용) */
   | 'DESCENDING'
   /** 오르내린다 — 순서를 믿을 수 없다 */
-  | 'UNORDERED';
+  | 'UNORDERED'
+  /**
+   * 시각을 **못 읽은 건이 있다.**
+   *
+   * `UNORDERED` 와 다르다 — 그쪽은 "오르내리는 것을 봤다"는 증명이고,
+   * 이쪽은 **아무것도 증명하지 못했다**는 뜻이다.
+   */
+  | 'UNKNOWN';
 
 /**
  * 이 페이지의 시각 정렬. **응답이 증거다.**
@@ -60,8 +67,19 @@ export type PageOrder =
  * `UNORDERED`다 — "대체로 오름차순"은 증명이 아니다.
  */
 export function pageOrderOf(times: Array<number | null | undefined>): PageOrder {
-  const t = (Array.isArray(times) ? times : [])
-    .map(Number).filter(n => Number.isFinite(n));
+  const supplied = Array.isArray(times) ? times : [];
+  // **못 읽은 시각을 빼고 방향을 증명하지 않는다.**
+  //
+  // 예전에는 `.filter(Number.isFinite)` 로 걸러 냈다. 그러면 구멍을
+  // 건너뛴 목록이 "오름차순"으로 증명된다 — 실측(기준 SHA `5c29f5d2`):
+  //
+  //   pageOrderOf([100, NaN, 300])  -> ASCENDING
+  //   pageOrderOf([500, 'x', 300])  -> DESCENDING
+  //
+  // `null` 은 `Number(null) === 0` 이라 걸러지지 않고 **1970년 시각으로
+  // 읽혔다.** 그것도 못 읽은 것이다 — 0 으로 읽어 주지 않는다.
+  if (supplied.some(v => v == null || !Number.isFinite(Number(v)))) return 'UNKNOWN';
+  const t = supplied.map(Number);
   if (t.length === 0) return 'EMPTY';
   if (t.length === 1) return 'SINGLE';
   let up = false, down = false;
@@ -114,10 +132,32 @@ export function pageVerdictOf(i: {
   /** 이번 창의 시작 시각 */
   windowFromMs: number;
 }): PageVerdict {
-  const times = (Array.isArray(i?.times) ? i.times : [])
-    .map(Number).filter(n => Number.isFinite(n));
+  const supplied = Array.isArray(i?.times) ? i.times : [];
+  const order = pageOrderOf(supplied);
   const limit = Number(i?.limit);
-  const order = pageOrderOf(times);
+
+  // **못 읽은 시각이 하나라도 있으면 전진하지 않는다.**
+  //
+  // 예전에는 걸러 낸 뒤 `times.length < limit` 로 포화를 봤다. 그래서
+  // **상한만큼 꽉 찬 페이지에서 한 건의 시각만 못 읽어도** 길이가
+  // limit - 1 이 되어 "포화가 아니다 = 다 읽었다"가 됐다. 실측
+  // (기준 SHA `5c29f5d2` · 상한 5 · 5건 페이지에서 한 건만 바꿔):
+  //
+  //   NaN          -> order ASCENDING · code COMPLETE · complete **true**
+  //   문자열 'x'   -> order ASCENDING · code COMPLETE · complete **true**
+  //   undefined    -> order ASCENDING · code COMPLETE · complete **true**
+  //   null         -> 0 으로 읽혀 UNORDERED · UNPROVEN (우연히 안전했다)
+  //
+  // `complete: true` 는 `api/ledger/sync/route.ts` 에서 `covered_to` 를
+  // 전진시킨다. 이 파일 머리말이 막으려던 바로 그 구멍이다 —
+  // "빠진 수수료는 전부 수익으로 보인다."
+  if (order === 'UNKNOWN') {
+    const unread = supplied.filter(v => v == null || !Number.isFinite(Number(v))).length;
+    return { code: 'UNPROVEN', order, nextFromMs: null, provenThroughMs: null, complete: false,
+      reason: `${supplied.length}건 중 ${unread}건의 시각을 읽지 못했습니다 — `
+        + '이 구간을 다 읽었는지 판정하지 않습니다' };
+  }
+  const times = supplied.map(Number);
 
   // 상한이 이상하면 포화 여부를 판정할 수 없다 — 완전하다고 하지 않는다.
   if (!Number.isFinite(limit) || limit <= 0) {
