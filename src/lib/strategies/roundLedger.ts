@@ -60,8 +60,21 @@ export interface RoundEntry {
   mode: RoundMode;
   /** 어느 설정에서 나온 결과인가. 섞이면 합계가 뜻을 잃는다 */
   preset: RiskPresetId;
-  startEquity: number;
-  endEquity: number;
+  /**
+   * 회차 시작 잔고. **읽지 못했으면 `null`이다.**
+   *
+   * `0`으로 적으면 안 된다 — 0은 "시작할 돈이 없었다"는 사실이고,
+   * 그 값으로 `pnl`을 계산하면 **끝 잔고 전체가 이익으로** 기록된다
+   * (2026-12-02 실측: 시작을 못 읽은 회차가 `pnl +1500` · 승률 100%).
+   */
+  startEquity: number | null;
+  /**
+   * 회차 끝 잔고. **읽지 못했으면 `null`이다.**
+   *
+   * `0`은 "다 날렸다"는 사실이므로 그대로 둔다. 못 읽은 것을 0으로
+   * 적으면 **진행 중인 회차가 전액 손실로** 기록된다 (실측: `pnl −1000`).
+   */
+  endEquity: number | null;
   /**
    * 이 회차에 **새로 넣은 돈.**
    *
@@ -70,7 +83,8 @@ export interface RoundEntry {
    * 전혀 다른 뜻이 된다.
    */
   capitalInjected: number;
-  pnl: number;
+  /** 끝 − 시작. **둘 중 하나라도 못 읽었으면 `null`이다** */
+  pnl: number | null;
   trades: number;
   wins: number;
   reached: boolean;
@@ -156,10 +170,17 @@ export interface LedgerSummary {
   totalRounds: number;
   /** 총 투입 — 지금까지 새로 넣은 돈의 합 */
   totalCapitalInjected: number;
-  /** 총 회수 — 독립 회차는 각 판 끝 잔고의 합, 연속 복리는 마지막 잔고 */
-  totalFinalEquity: number;
-  /** 전체 순손익 = 총 회수 − 총 투입 */
-  totalNetPnl: number;
+  /**
+   * 총 회수 — 독립 회차는 각 판 끝 잔고의 합, 연속 복리는 마지막 잔고.
+   *
+   * **합에 들어갈 회차의 끝 잔고를 하나라도 못 읽었으면 `null`이다.**
+   * 그것을 0으로 더하면 그 합계는 "그만큼 날렸다"는 거짓이 된다 —
+   * 연속 복리는 마지막 잔고 하나가 손에 있는 전부라서, 그 하나를 못
+   * 읽으면 **"지금 가진 돈이 0원"** 이라고 적는 셈이다(실측).
+   */
+  totalFinalEquity: number | null;
+  /** 전체 순손익 = 총 회수 − 총 투입. 총 회수를 모르면 `null` */
+  totalNetPnl: number | null;
   successfulRounds: number;
   failedRounds: number;
   ruinedRounds: number;
@@ -171,9 +192,20 @@ export interface LedgerSummary {
    * 그 둘은 완전히 다른 사실이라 따로 센다.
    */
   profitableRounds: number;
+  /**
+   * **번 것도 잃은 것도 아니라 판정할 수 없는 회차 수.**
+   *
+   * 시작·끝 잔고 중 하나를 못 읽으면 그 회차는 수익도 손실도 아니다.
+   * 손실로 세면 성적표가 부당하게 나빠지고, 수익으로 세면 거짓이 된다.
+   * 그래서 분모에서 빼고 **몇 건을 뺐는지 적는다**(0으로 적지 않는다).
+   */
+  undecidableRounds: number;
   /** 목표 달성률 0~1. 회차가 없으면 null — 0%가 아니다 */
   targetHitRate: number | null;
-  /** 수익 회차율 0~1. 회차가 없으면 null */
+  /**
+   * 수익 회차율 0~1. **분모는 판정 가능한 회차뿐이다.**
+   * 판정 가능한 회차가 없으면 null — 0%가 아니다.
+   */
   profitableRate: number | null;
   /** 파산률 0~1. 회차가 없으면 null */
   ruinRate: number | null;
@@ -184,7 +216,10 @@ export interface LedgerSummary {
    * 멈춘 것과 목표를 못 찍은 것은 각각 다음에 할 일이 다르다.
    */
   byEndReason: Record<RoundEndReason, number>;
-  /** 회차 끝 잔고의 중앙값. 회차가 없으면 null */
+  /**
+   * 회차 끝 잔고의 중앙값. **읽은 잔고만 쓴다** — 못 읽은 것을 0으로
+   * 넣으면 중앙값이 그쪽으로 끌려간다. 읽은 것이 없으면 null.
+   */
   medianRoundEquity: number | null;
   totalTrades: number;
   totalWins: number;
@@ -302,16 +337,34 @@ export interface AppendInput {
   simSeconds: number;
 }
 
+/**
+ * 잔고로 읽을 수 있는 값인가.
+ *
+ * `0`은 **그대로 둔다** — "다 날렸다"는 사실이고, 그것을 `null`로 바꾸면
+ * 실제 파산이 기록에서 사라진다. 막는 것은 `null`·`''`·`NaN`·`undefined`·
+ * 불리언처럼 **읽지 못한 것**이다. `Number(null)`과 `Number('')`이 둘 다
+ * `0`이라서, 기존 `Number(x) || 0`은 이 둘을 파산과 구별하지 못했다.
+ */
+const equityOf = (v: unknown): number | null => {
+  if (v == null || v === '' || typeof v === 'boolean') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+};
+
 export function appendRound(id: StrategyType, mode: RoundMode, r: AppendInput): LedgerBook {
   const b = loadBook(id, mode);
+  const startEquity = equityOf(r.startEquity);
+  const endEquity = equityOf(r.endEquity);
   b.rounds.push({
     n: b.rounds.length + 1,
     mode: b.mode,
     preset: presetOf(r.preset),
-    startEquity: Number(r.startEquity) || 0,
-    endEquity: Number(r.endEquity) || 0,
+    startEquity,
+    endEquity,
     capitalInjected: Number(r.capitalInjected) || 0,
-    pnl: (Number(r.endEquity) || 0) - (Number(r.startEquity) || 0),
+    // 둘 중 하나라도 모르면 손익도 모른다. 모르는 쪽을 0으로 놓고 빼면
+    // 없던 이익이나 없던 전액 손실이 생긴다.
+    pnl: startEquity == null || endEquity == null ? null : endEquity - startEquity,
     trades: Math.max(0, Math.floor(Number(r.trades) || 0)),
     wins: Math.max(0, Math.floor(Number(r.wins) || 0)),
     reached: !!r.reached,
@@ -346,16 +399,27 @@ export function summarize(book: LedgerBook): LedgerSummary {
   const n = rounds.length;
 
   const totalCapitalInjected = rounds.reduce((a, r) => a + (Number(r.capitalInjected) || 0), 0);
-  const totalFinalEquity = mode === 'CONTINUOUS_COMPOUND'
-    ? (n > 0 ? (Number(rounds[n - 1].endEquity) || 0) : 0)
-    : rounds.reduce((a, r) => a + (Number(r.endEquity) || 0), 0);
+  // 합에 들어갈 잔고를 **하나라도** 못 읽었으면 그 합은 모르는 값이다.
+  const contributing = mode === 'CONTINUOUS_COMPOUND'
+    ? (n > 0 ? [equityOf(rounds[n - 1].endEquity)] : [])
+    : rounds.map(r => equityOf(r.endEquity));
+  const totalFinalEquity = contributing.some(v => v == null)
+    ? null
+    : contributing.reduce((a, v) => a + (v as number), 0);
 
   const successfulRounds = rounds.filter(r => r.reached).length;
   const ruinedRounds = rounds.filter(r => r.ruined).length;
   // **원금과 비교한다.** 시작 잔고보다 많이 끝났으면 번 회차다.
   // 목표를 못 찍었어도 번 것은 번 것이다.
-  const profitableRounds = rounds.filter(
-    r => (Number(r.endEquity) || 0) > (Number(r.startEquity) || 0)).length;
+  //
+  // 한쪽을 못 읽은 회차는 **번 것도 잃은 것도 아니다.** 예전에는 둘 다
+  // 0으로 바꿔 비교해서, 시작을 못 읽으면 전부 '번 회차'가 되고 끝을 못
+  // 읽으면 전부 '잃은 회차'가 됐다.
+  const decidable = rounds.filter(
+    r => equityOf(r.startEquity) != null && equityOf(r.endEquity) != null);
+  const undecidableRounds = n - decidable.length;
+  const profitableRounds = decidable.filter(
+    r => (equityOf(r.endEquity) as number) > (equityOf(r.startEquity) as number)).length;
 
   const byEndReason = Object.keys(END_REASON_LABEL).reduce((acc, k) => {
     acc[k as RoundEndReason] = 0; return acc;
@@ -368,18 +432,23 @@ export function summarize(book: LedgerBook): LedgerSummary {
     totalRounds: n,
     totalCapitalInjected,
     totalFinalEquity,
-    totalNetPnl: totalFinalEquity - totalCapitalInjected,
+    totalNetPnl: totalFinalEquity == null ? null : totalFinalEquity - totalCapitalInjected,
     successfulRounds,
     failedRounds: n - successfulRounds,
     ruinedRounds,
     // **회차가 없으면 0%가 아니라 '아직 없음'이다.** 0%로 적으면
     // 한 판도 안 돌린 전략이 '성공률 0%'로 보인다.
     profitableRounds,
+    undecidableRounds,
     targetHitRate: n > 0 ? successfulRounds / n : null,
-    profitableRate: n > 0 ? profitableRounds / n : null,
+    // 분모는 판정 가능한 회차뿐이다 — 판정 못 한 회차를 분모에 넣으면
+    // 읽기 실패가 성적을 깎는다.
+    profitableRate: decidable.length > 0 ? profitableRounds / decidable.length : null,
     ruinRate: n > 0 ? ruinedRounds / n : null,
     byEndReason,
-    medianRoundEquity: median(rounds.map(r => Number(r.endEquity) || 0)),
+    // 읽은 잔고만 중앙값에 넣는다.
+    medianRoundEquity: median(
+      rounds.map(r => equityOf(r.endEquity)).filter((v): v is number => v != null)),
     totalTrades: rounds.reduce((a, r) => a + (Number(r.trades) || 0), 0),
     totalWins: rounds.reduce((a, r) => a + (Number(r.wins) || 0), 0),
     totalSimSeconds: rounds.reduce((a, r) => a + (Number(r.simSeconds) || 0), 0),
