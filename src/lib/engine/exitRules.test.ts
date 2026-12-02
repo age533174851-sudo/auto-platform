@@ -194,4 +194,56 @@ export function runExitRulesTests() {
     eq(r?.gapped, true);       // 시세가 손절 너머면 걸어 둔 가격에 못 받은 것이다
     eq(r?.openUnknown, undefined);
   });
+
+  // ── 봉 값은 변환하지 않는다 ──────────────────────────────
+  //
+  // 2026-12-02 소유자 검수에서 실측된 회귀. 첫 수정이 설정용 `pos()`를
+  // 봉에도 썼고, `pos()`는 `Number()`로 **변환한다**:
+  //
+  //     l: true → 1 · l: [1] → 1 · l: '0x1' → 1 · h: [110] → 110
+  //
+  // 기준 main 의 `Number.isFinite(bar.h)`는 변환하지 않아 이 넷을 거부했다.
+  // 즉 그 수정은 **기준보다 느슨했다.** 봉에는 `barPrice`(숫자 타입만)를 쓴다.
+
+  test('★ 불리언·배열·16진수 문자열을 봉 가격으로 변환하지 않는다', () => {
+    for (const l of [true, false, [1], ['1'], '0x1', '1e1', {}, () => 1]) {
+      eq(exitOnBar(long({ stop: 95, takeProfit: null, liquidation: null }),
+        { t: H, o: 100, h: 101, l, c: 100 } as any, CFG), null, `저가 ${String(l)}`);
+    }
+    for (const h of [true, [110], '0x6E', {}]) {
+      eq(exitOnBar(long({ stop: null, takeProfit: 104, liquidation: null }),
+        { t: H, o: 100, h, l: 99, c: 100 } as any, CFG), null, `고가 ${String(h)}`);
+    }
+    // 숫자는 그대로 — 기준에서 통과하던 것이 계속 통과한다.
+    eq(exitOnBar(long({ stop: 95, takeProfit: null, liquidation: null }),
+      bar(100, 101, 94, 100), CFG)?.reason, 'SL');
+  });
+
+  test('★ 종가가 숫자가 아니면 시간 청산 가격을 만들지 않는다', () => {
+    const past = (c: any) => exitOnBar(
+      long({ stop: null, takeProfit: null, liquidation: null, openedAt: 0 }),
+      { t: 100 * H, o: 100, h: 101, l: 99, c } as any, CFG);
+    // 기준 main 은 `price: true` · `price: [5]` · `price: "0x64"` 를 내보냈고,
+    // 첫 수정은 그것을 `1` · `5` · `100` 이라는 **그럴듯한 숫자**로 바꿨다.
+    for (const c of [true, [5], '0x64', '100', {}]) eq(past(c), null, `종가 ${String(c)}`);
+    eq(past(100)?.price, 100);
+  });
+
+  test('★ 시가가 숫자가 아니면 체결가 1을 만들지 않는다 (기준 main 의 결함)', () => {
+    // 기준 main: `o: true` → Number(true)===1 → 갭으로 읽어 **체결가 1**.
+    // 롱 손절이 1원에 체결되면 그 거래가 −99% 로 장부에 남는다.
+    const r = exitOnBar(long({ stop: 95, takeProfit: null, liquidation: null }),
+      { t: H, o: true, h: 101, l: 90, c: 92 } as any, CFG);
+    eq(r?.reason, 'SL');
+    eq(r?.price, 95, '아는 값은 걸어 둔 가격뿐이다');
+    eq(r?.openUnknown, true);
+  });
+
+  test('손절·익절·청산가는 여전히 문자열로 적어도 읽는다 — 설정의 기존 계약', () => {
+    // 봉을 엄격하게 만든 것이 **설정 쪽 계약까지** 좁히지 않았는지 센다.
+    eq(exitOnBar({ side: 'LONG', entry: 100, stop: '95' as any, takeProfit: null,
+      liquidation: null, openedAt: 0 }, bar(100, 101, 94, 96), CFG)?.reason, 'SL');
+    eq(exitOnBar({ side: 'LONG', entry: 100, stop: null, takeProfit: '104' as any,
+      liquidation: null, openedAt: 0 }, bar(100, 105, 99, 104), CFG)?.reason, 'TP');
+  });
 }

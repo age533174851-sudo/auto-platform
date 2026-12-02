@@ -84,10 +84,37 @@ export interface ExitRuleConfig {
   maxHoldHours: number;
 }
 
+/**
+ * **주문·설정에 적힌 가격** (손절·익절·청산가).
+ *
+ * 이 값들은 설정에서 오고 문자열일 수 있어서 `Number()` 변환을 쓴다.
+ * 기존 계약이고 바꾸지 않는다.
+ */
 const pos = (v: any): number | null => {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : null;
 };
+
+/**
+ * **봉이 들고 온 값** (시가·고가·저가·종가).
+ *
+ * `pos()`를 여기에 쓰면 안 된다 — `Number()`가 **변환해 버린다.**
+ * 2026-12-02 검수에서 실측된 것(기준 main 은 거부, `pos()` 판은 통과):
+ *
+ *     l: true    → Number(true)  === 1    → `0 < 1 ≤ 손절가` → SL 체결
+ *     l: [1]     → Number([1])   === 1    → 같다
+ *     l: '0x1'   → Number('0x1') === 1    → 같다
+ *     h: [110]   → Number([110]) === 110  → TP 체결
+ *     c: true    → 시간 청산 **체결가 1**
+ *     o: true    → 손절 **체결가 1** (이것은 기준 main 에도 있던 결함이다)
+ *
+ * `Number.isFinite`는 변환하지 않으므로 기준 main 은 `true`·`[1]`·`'0x1'`
+ * 을 거부했다. 그 엄격함을 잃지 않으면서 0·음수만 더 막는다 —
+ * **숫자 타입인 것만** 받는다. 봉은 시세 리더가 이미 숫자로 정규화해서
+ * 넘기므로, 숫자가 아닌 값이 왔다는 것은 그 자체로 "못 읽음"이다.
+ */
+const barPrice = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
 
 /**
  * 이 봉에서 나가는가.
@@ -109,13 +136,16 @@ export function exitOnBar(
   // 청산을 발동시킨다**(`0 <= 손절가`는 항상 참이다). 2026-12-02 실측:
   // `l: 0`과 `l: -1`이 각각 `SL 95 도달`·`LIQUIDATION 80 도달`을 냈다.
   // 이 저장소의 가격은 전부 양수이므로, 0은 "안 거래됨"이 아니라 "못 읽음"이다.
-  const high = pos(bar.h);
-  const low = pos(bar.l);
+  //
+  // 읽기는 `barPrice`다 — `pos()`는 `Number()`로 `true`·`[1]`·`'0x1'`을
+  // 1로 **변환해** 통과시킨다(검수 실측). 봉에는 변환하지 않는 읽기를 쓴다.
+  const high = barPrice(bar.h);
+  const low = barPrice(bar.l);
   if (high == null || low == null) return null;
   const long = p.side !== 'SHORT';
   // 시가는 **없을 수 있다.** `Number(bar.o)`로 받으면 `null`이 `0`이 되어
   // (실측) `시가 0로 갭` · 체결가 0이 나왔다. 모르면 `null`로 둔다.
-  const open = pos(bar.o);
+  const open = barPrice(bar.o);
 
   const liq = pos(p.liquidation);
   const stop = pos(p.stop);
@@ -155,7 +185,7 @@ export function exitOnBar(
       // 추측한 가격으로 닫으면 그 손익이 장부에 남고 그 뒤의 모든 수치가
       // 그 위에 쌓인다 — `exitOnMark`가 같은 이유로 가격을 모를 때
       // 아무것도 닫지 않는다. 두 곳의 규칙을 같게 둔다.
-      const close = pos(bar.c);
+      const close = barPrice(bar.c);
       if (close == null) return null;
       return {
         reason: 'MAX_HOLD', price: close,
