@@ -115,4 +115,83 @@ export function runExitRulesTests() {
     assert(r?.gapped === true, '시세가 손절 너머면 걸어 둔 가격에 못 받은 것이다');
     eq(r?.price, 97);
   });
+
+  // ── 읽지 못한 봉 값은 가격이 아니다 ──────────────────────
+  //
+  // 2026-12-02 실측(main 5c29f5d2, `exitOnBar` 직접 실행). 이 파일이 머리말에
+  // 적은 원칙("모르는 것을 유리하게 읽으면 그 성적표는 검증이 아니라 희망이다")
+  // 과 정반대로 돌고 있던 세 자리다.
+
+  test('★ 종가를 못 읽으면 시간 청산을 하지 않는다 — null·"x"·0·음수가 체결가로 나갔다', () => {
+    const past = (c: any) => exitOnBar(
+      long({ stop: null, takeProfit: null, liquidation: null, openedAt: 0 }),
+      { t: 100 * H, o: 100, h: 101, l: 99, c } as Bar, CFG);
+    for (const c of [NaN, null, undefined, 'x', 0, -5]) {
+      eq(past(c), null, `종가 ${String(c)}`);
+    }
+    // 읽을 수 있으면 그대로 닫는다 — 관문을 더한 것이 기능을 없앤 것이 아니다.
+    const ok = past(100);
+    eq(ok?.reason, 'MAX_HOLD');
+    eq(ok?.price, 100);
+  });
+
+  test('★ 저가 0·음수가 모든 롱의 손절·청산을 발동시키지 않는다', () => {
+    // `Number.isFinite(0)`은 참이고 `0 <= 손절가`도 참이다. 검증이 없으면
+    // 저가를 못 읽은 봉 하나가 계좌의 모든 롱을 끊는다 (실측: `SL 95 도달`).
+    for (const l of [0, -1, NaN, null]) {
+      eq(exitOnBar(long({ stop: 95 }), { t: H, o: 100, h: 101, l, c: 100 } as Bar, CFG), null, `저가 ${String(l)}`);
+    }
+    for (const h of [0, -1, NaN, null]) {
+      eq(exitOnBar(short({ stop: 105 }), { t: H, o: 100, h, l: 99, c: 100 } as Bar, CFG), null, `고가 ${String(h)}`);
+    }
+    // 읽을 수 있으면 손절은 그대로 걸린다.
+    eq(exitOnBar(long({ stop: 95 }), bar(100, 101, 94, 96), CFG)?.reason, 'SL');
+  });
+
+  test('★ 시가를 못 읽으면 "갭 없음"으로 적지 않는다 — 확인 못 한 것을 깨끗한 체결로 세지 않는다', () => {
+    const r = exitOnBar(long({ stop: 95, liquidation: null }), { t: H, o: NaN, h: 101, l: 90, c: 92 } as Bar, CFG);
+    eq(r?.reason, 'SL');
+    eq(r?.price, 95);          // 아는 값은 걸어 둔 가격뿐이다
+    eq(r?.gapped, false);      // 갭이었다고 단정하지 않는다
+    eq(r?.openUnknown, true);  // **모른다는 사실을 값으로 남긴다**
+    assert(!!r && r.note.includes('시가를 읽지 못해'), r?.note ?? '');
+  });
+
+  test('★ 시가가 null 이면 0원 체결이 되지 않는다 — Number(null) === 0', () => {
+    // 실측: `{"price":0,"gapped":true,"note":"… 시가 0로 갭 …"}`.
+    // 롱 손절이 0원에 체결되면 그 거래의 손실이 -100%로 장부에 남는다.
+    const r = exitOnBar(long({ stop: 95, liquidation: null }), { t: H, o: null, h: 101, l: 90, c: 92 } as Bar, CFG);
+    eq(r?.price, 95);
+    eq(r?.openUnknown, true);
+  });
+
+  test('시가를 읽을 수 있으면 갭 판정은 그대로다 — 확인된 갭은 여전히 갭이다', () => {
+    const gap = exitOnBar(long({ stop: 95, liquidation: null }), bar(90, 101, 88, 92), CFG);
+    eq(gap?.price, 90);
+    eq(gap?.gapped, true);
+    eq(gap?.openUnknown, undefined);
+    const clean = exitOnBar(long({ stop: 95, liquidation: null }), bar(99, 101, 94, 96), CFG);
+    eq(clean?.price, 95);
+    eq(clean?.gapped, false);
+    eq(clean?.openUnknown, undefined);
+  });
+
+  test('익절은 시가를 몰라도 걸어 둔 가격이다 — 유리한 쪽을 더 주지 않는다', () => {
+    // 익절은 `adverse: false`로 들어간다. 갭이 유리하게 벌어져도 그 이득을
+    // 계산에 넣지 않는 것이 이 파일의 규칙이고, 그것은 바뀌지 않았다.
+    const r = exitOnBar(long({ stop: null, liquidation: null, takeProfit: 104 }), { t: H, o: NaN, h: 110, l: 99, c: 108 } as Bar, CFG);
+    eq(r?.reason, 'TP');
+    eq(r?.price, 104);
+    eq(r?.openUnknown, undefined);
+  });
+
+  test('실시간 데모 경로는 그대로다 — 시세 하나는 시가·고가·저가·종가가 같다', () => {
+    eq(exitOnMark(long(), 0, H, CFG), null);
+    eq(exitOnMark(long(), -1, H, CFG), null);
+    eq(exitOnMark(long(), NaN, H, CFG), null);
+    const r = exitOnMark(long({ stop: 95, liquidation: null }), 94, H, CFG);
+    eq(r?.reason, 'SL');
+    eq(r?.gapped, true);       // 시세가 손절 너머면 걸어 둔 가격에 못 받은 것이다
+    eq(r?.openUnknown, undefined);
+  });
 }
