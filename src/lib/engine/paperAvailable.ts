@@ -37,10 +37,31 @@ export interface UsedMargin {
   unreadable: number;
 }
 
+/**
+ * 숫자로 **읽는다** — 변환하지 않는다.
+ *
+ * `Number()` 는 너무 많은 것을 숫자로 만든다. 기준 SHA a8786a70 에서
+ * 직접 재면 이 파일의 머리말이 막겠다고 적은 두 가지가 그대로 뚫린다:
+ *
+ *   margin `[]` · `' \t'`      → `Number()` 가 0 → **미확인 0건**으로
+ *                                 세고 가용 잔고가 그만큼 커진다
+ *   margin `[500]` · `'0x10'`  → 500 · 16 을 **증거금으로 확정**
+ *   balance `[10000]` · `'0x2710'` → 10000 으로 확정
+ *   balance `' \t'` · `[]`      → 0 → 화면이 "돈이 없다"로 읽는다
+ *
+ * 이 값이 사이징 슬라이더의 분모다 — 주문 수량이 여기서 나온다. 그래서
+ * 숫자형과 **10진 문자열만** 받는다. 그 밖은 못 읽은 것이다.
+ */
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 function readNum(v: any): number | null {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!DECIMAL.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
 /** 열린 포지션들이 물고 있는 증거금. 못 읽은 줄을 0으로 세지 않는다. */
