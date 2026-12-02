@@ -147,6 +147,14 @@ export interface BacktestResult {
   /** 걸어 둔 가격에 못 받고 갭으로 밀린 청산 수 */
   gapExits?: number;
   /**
+   * **시가를 읽지 못해 갭 여부를 확인하지 못한 청산 수.**
+   *
+   * `gapExits`와 더하지 않는다 — 앞은 "갭이었다"는 관측이고 이것은
+   * "모른다"다. 이 수가 크면 그 성적표의 손절 손실은 **낙관일 수 있다**
+   * (갭은 손절에서 가장 비싸다). 0으로 적지 않기 위해 따로 센다.
+   */
+  unverifiedFillExits?: number;
+  /**
    * **이 백테스트가 데모와 같은 규칙으로 돌았는가.**
    *
    * 손절 없이 돌린 결과를 손절 있는 실전과 비교하면 안 된다. 숫자만
@@ -320,7 +328,7 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
   const tpPct = Math.max(0, cfg.takeProfitPct ?? DEFAULT_EXIT.takeProfitPct);
   const maxHoldHours = Math.max(0, cfg.maxHoldHours ?? DEFAULT_EXIT.maxHoldHours);
   /** 손절·청산으로 닫힌 횟수. 성적표에 같이 적는다 */
-  let stopExits = 0, liqExits = 0, gapExits = 0, shortTrades = 0;
+  let stopExits = 0, liqExits = 0, gapExits = 0, shortTrades = 0, unverifiedFillExits = 0;
 
   // 숏은 선물·마진에서만 된다. 명시하지 않으면 배율로 판단한다.
   const allowShort = cfg.strategy === 'dca'
@@ -422,6 +430,8 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
         if (hit.reason === 'SL') stopExits++;
         if (hit.reason === 'LIQUIDATION') liqExits++;
         if (hit.gapped) gapExits++;
+        // 확인 못 한 체결을 깨끗한 체결로 세지 않는다.
+        if (hit.openUnknown) unverifiedFillExits++;
         closeAt(hit.price, candle.t, hit.note);
       }
     }
@@ -601,7 +611,7 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
     sharpe,
     avgTradePct,
     sanityWarning,
-    stopExits, liqExits, gapExits, shortTrades, rulesNote,
+    stopExits, liqExits, gapExits, unverifiedFillExits, shortTrades, rulesNote,
     slippageCost, fundingPaid, costNote,
   };
 }
