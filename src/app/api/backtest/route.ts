@@ -196,6 +196,11 @@ export async function POST(req: NextRequest) {
       stopExits:      result.stopExits,
       liqExits:       result.liqExits,
       gapExits:       result.gapExits,
+      // **시가를 읽지 못해 갭 여부를 확인하지 못한 청산 수.**
+      // 집계만 해 두고 여기서 빠뜨리면 화면은 그 사실을 영원히 모른다 —
+      // 2026-12-02 검수에서 실제로 `Object.hasOwn(summary,'unverifiedFillExits')`
+      // 가 false 였다. `gapExits`와 더해 보내지 않는다(관측과 모름은 다르다).
+      unverifiedFillExits: result.unverifiedFillExits,
     },
     equityCurve: sampledEquity,
     trades: result.trades.slice(-50), // last 50
