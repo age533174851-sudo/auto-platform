@@ -25,7 +25,7 @@ function asVenue(r){
   return {algoId:r.algoId,clientAlgoId:r.clientAlgoId,orderType:r.kind,symbol:'BTCUSDT',side:r.closeSide,
     closePosition:true,algoType:'CONDITIONAL',positionSide:'BOTH',algoStatus:'NEW',workingType:'MARK_PRICE',triggerPrice:String(r.trigger)};
 }
-async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,alreadyFlat=false,bookFailure=false,sticky=false,tamper=false,missingAck=false,foreign=false,intentError=false,lostWriteReply=false,existingIntent=false,claimLost=false,finalClaimLost=false,mutatePrepared=false,legacy=false,cancel=true}={}){
+async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,alreadyFlat=false,bookFailure=false,sticky=false,tamper=false,missingAck=false,foreign=false,intentError=false,lostWriteReply=false,existingIntent=false,claimLost=false,finalClaimLost=false,mutatePrepared=false,legacy=false,cancel=true,claimTimestamp='valid'}={}){
   const oldFetch=globalThis.fetch;
   t.after(()=>{globalThis.fetch=oldFetch;delete globalThis.__bst});
   const calls=[],writes=[],ledgerWrites=[];
@@ -105,7 +105,7 @@ async function run(t,{mode='TESTNET',raw=true,flag=raw,open=false,alreadyFlat=fa
   if(existingIntent)row.steps._btcSmokeCloseIntent={clientOrderId:'smo-abcdef5678BTCUSDX0',quantity:'0.002',phase:'SUBMISSION_UNCONFIRMED'};
   if(legacy)delete row.steps._binanceBtcAlgo;
   stored=structuredClone(row);
-  const result=await settleAttempt(sb,row,{cancel,claimedAt});
+  const result=await settleAttempt(sb,row,{cancel,claimedAt:claimTimestamp==='valid'?claimedAt:claimTimestamp});
   return {result,writes,calls,book,ledgerWrites,stored};
 }
 test('settleAttempt confirms exact Algo cancellations after close and final both-books read',async t=>{
@@ -183,4 +183,14 @@ for (const cancel of [false,true]) for (const alreadyFlat of [false,true]) test(
   assert.equal(x.calls.includes('INTENT_WRITE'),false,'legacy rows do not acquire a new close intent');
   assert.equal(x.calls.some(c=>c.startsWith('ALGO_DELETE:')),false,'no new cancellation path');
   assert.equal(x.calls.filter(c=>c==='REDUCE_ONLY_CLOSE').length,alreadyFlat?0:1);
+});
+
+for (const claimTimestamp of [null,'invalid']) test('legacy outcome without a valid caller claim cannot report completion: '+claimTimestamp,async t=>{
+  const x=await run(t,{legacy:true,alreadyFlat:true,claimTimestamp});
+  assert.equal(x.result.verdict,'UNKNOWN');
+  assert.equal(x.result.reason,'BTC_CLOSE_OUTCOME_UNCONFIRMED');
+  assert.equal(x.result.completion.ok,false);
+  assert.equal(x.stored.state,'CLOSING');
+  assert.equal(x.writes.length,0);
+  assert.equal(x.calls.includes('REDUCE_ONLY_CLOSE'),false);
 });

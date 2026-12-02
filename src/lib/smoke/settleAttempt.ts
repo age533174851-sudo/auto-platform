@@ -398,8 +398,14 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
   const verdict = opts.cancel ? (completion!.ok ? 'CANCELLED' : 'FAIL') : v.code;
   const reason = opts.cancel ? completion!.reason : v.reason;
 
-  if (taggedAlgo) {
-    if (!closeFence || !await saveBtcSmokeCloseOutcome(sb, closeFence, { ...patch, state, steps, verdict, reason })) {
+  if (requiresBtcCloseReceipt) {
+    // Legacy callers claim CLOSING before entering this function. Persist only
+    // against that exact snapshot; SDK errors and lost claims are not completion.
+    const legacyFence = !taggedAlgo && typeof opts.claimedAt === 'string'
+      && Number.isFinite(Date.parse(opts.claimedAt))
+      ? { ...row, state: 'CLOSING', settle_claimed_at: opts.claimedAt } : null;
+    const fence = taggedAlgo ? closeFence : legacyFence;
+    if (!fence || !await saveBtcSmokeCloseOutcome(sb, fence, { ...patch, state, steps, verdict, reason })) {
       return blocked('BTC_CLOSE_OUTCOME_UNCONFIRMED');
     }
   } else await save(sb, row.id, { ...patch, state, steps, verdict, reason });

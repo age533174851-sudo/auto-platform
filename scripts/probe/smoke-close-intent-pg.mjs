@@ -20,7 +20,7 @@ registerHooks({resolve(s,c,next){
    export async function readOpenPosition(){const s=state();s.calls.push('POSITION_GET');return {ok:true,found:s.qty!==0,qty:s.qty,side:s.qty===0?null:'LONG'}}
    export async function closeSymbolPosition(){const s=state();s.calls.push(s.qty===0?'ALREADY_FLAT':'CLOSE_ACK');if(s.qty===0)return {attempted:false,ok:true};s.qty=0;return {attempted:true,ok:true,exchangeOrderId:'99'}}
    export async function readProtectiveOrders(){state().calls.push('REGULAR_GET');return []}
-   export async function readAllOpenOrdersForSmoke(){state().calls.push('BOTH_BOOKS');return []}
+   export async function readAllOpenOrdersForSmoke(){const s=state();s.calls.push('BOTH_BOOKS');await s.beforeBothBooks?.();return []}
    export async function cancelExact(){throw Error('No cancellation permitted in legacy flat fixture')}
   `),c);
  }
@@ -64,14 +64,30 @@ try{
  for(const cancel of [false,true])for(const alreadyFlat of [false,true]){
   x=await reset();q(`TRUNCATE ledger_events; UPDATE smoke_tests SET steps='{"PREFLIGHT":{"state":"PASS"},"ENTRY":{"state":"PASS"},"FILL":{"state":"PASS"},"STOP":{"state":"PASS"},"TAKE_PROFIT":{"state":"PASS"}}'::jsonb WHERE id='${id}'`);
   const fixture={qty:alreadyFlat?0:.002,calls:[]};globalThis.__btcLegacyPg=fixture;
-  const result=await settleAttempt(local,await read(),{cancel,claimedAt:x.at}),stored=await read();
+  const input=await read();if(!cancel)input.state='HOLDING'; // scheduled caller passes its pre-claim snapshot
+  const result=await settleAttempt(local,input,{cancel,claimedAt:x.at}),stored=await read();
   const fills=JSON.parse(q("SELECT coalesce(jsonb_agg(jsonb_build_object('kind',kind,'source',source,'quantity',quantity::text,'venueOrderId',venue_order_id)),'[]'::jsonb) FROM ledger_events")[0]);
   const ok=fills.length===0&&stored.steps._closeFill?.state==='UNVERIFIED'&&stored.steps.CLOSE?.state==='UNKNOWN'&&result.verdict!=='PASS'
    &&(cancel?result.verdict==='CANCELLED'&&result.completion?.ok===true:result.verdict==='UNKNOWN');
   legacy.push({cancel,alreadyFlat,ok,fillRows:fills.length,fills,closeState:stored.steps.CLOSE?.state,verdict:result.verdict,calls:fixture.calls});
   if(ok)pass('legacy '+(cancel?'cancel':'scheduled')+' '+(alreadyFlat?'flat':'ACK then flat')+' keeps actual ledger free of unverified fills');
  }
- const evidence={cases:results.length,results,realLoopbackPostgres:true,realPostgrestSdk:true,actualLedgerWriter:true,legacySettlementCases:legacy,authSynthetic:true,venueCalls:0,productionCalls:0};
+ const outcomeFailures=[];
+ for(const cancel of [false,true])for(const fault of ['write_denied','claim_lost']){
+  x=await reset();q(`TRUNCATE ledger_events; UPDATE smoke_tests SET steps='{"PREFLIGHT":{"state":"PASS"},"ENTRY":{"state":"PASS"},"FILL":{"state":"PASS"},"STOP":{"state":"PASS"},"TAKE_PROFIT":{"state":"PASS"}}'::jsonb WHERE id='${id}'`);
+  const fixture={qty:0,calls:[],beforeBothBooks:fault==='claim_lost'?()=>q(`UPDATE smoke_tests SET settle_claimed_at=now()+interval '1 second' WHERE id='${id}'`):undefined};
+  globalThis.__btcLegacyPg=fixture;
+  if(fault==='write_denied')q('REVOKE UPDATE ON smoke_tests FROM service_role');
+  let result;
+  try{const input=await read();if(!cancel)input.state='HOLDING';result=await settleAttempt(local,input,{cancel,claimedAt:x.at});}
+  finally{if(fault==='write_denied')q('GRANT UPDATE ON smoke_tests TO service_role');}
+  const stored=await read(),fillRows=Number(q('SELECT count(*) FROM ledger_events')[0]);
+  const ok=result.verdict==='UNKNOWN'&&result.reason==='BTC_CLOSE_OUTCOME_UNCONFIRMED'&&(cancel?result.completion?.ok===false:result.completion===null)&&stored.state==='CLOSING'&&fillRows===0&&!fixture.calls.includes('CLOSE_ACK');
+  outcomeFailures.push({cancel,fault,ok,verdict:result.verdict,reason:result.reason,completionOk:result.completion?.ok,storedState:stored.state,originalClaim:x.at,storedClaim:stored.settle_claimed_at,fillRows,calls:fixture.calls});
+  if(ok)pass('legacy '+(cancel?'cancel':'scheduled')+' '+fault+' cannot report a saved outcome or overwrite another claim');
+ }
+ const evidence={cases:results.length,results,realLoopbackPostgres:true,realPostgrestSdk:true,actualLedgerWriter:true,legacySettlementCases:legacy,legacyOutcomeFailures:outcomeFailures,authSynthetic:true,venueCalls:0,productionCalls:0};
  writeFileSync(process.env.CLOSE_INTENT_EVIDENCE||join(tmpdir(),'btc-smoke-close-intent-evidence.json'),JSON.stringify(evidence,null,2)+'\n');console.log(JSON.stringify(evidence));
  assert.equal(legacy.filter(x=>!x.ok).length,0,'legacy settlement must persist uncertainty without creating FILL receipts');
+ assert.equal(outcomeFailures.filter(x=>!x.ok).length,0,'legacy outcome needs an acknowledged owned state write');
 }finally{delete globalThis.__btcLegacyPg;rest.kill('SIGTERM');await new Promise(r=>rest.exitCode!==null?r():rest.once('exit',r));dropScratchDb(target,db);rmSync(dir,{recursive:true,force:true});}
