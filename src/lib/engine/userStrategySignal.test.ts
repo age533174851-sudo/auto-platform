@@ -15,7 +15,8 @@
 //  · 다른 아홉 신호는 이 데이터를 **보지 않는다** (성적표 비교 가능성)
 import { test, eq, assert } from '../../test/harness';
 import {
-  userStrategySignal, USER_STRATEGY_MIN_BARS, type UserStrategySignalSpec,
+  userStrategySignal, USER_STRATEGY_MIN_BARS, trailingUsableRun,
+  type UserStrategySignalSpec,
 } from './userStrategySignal';
 import { entrySignal, ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL } from './entrySignals';
 import { planEntry, DEFAULT_RUNNER } from './paperRunner';
@@ -289,5 +290,86 @@ export function runUserStrategySignalTests() {
     // 봉이 쌓이면 걸린다 — 같은 전략을 120봉으로 다시 본다.
     const full = userStrategySignal({ spec, bars: ICH_BARS, markPrice: ICH_PRICE });
     eq(full.side, 'LONG');
+  });
+
+  // ── 못 읽은 봉을 빼고 이어 붙이지 않는다 ──────────────────────
+  //
+  // 예전에는 `i.bars.filter(usableBar)` 였다. 기준 SHA `5c29f5d2` 에서
+  // 실제로 돌려서:
+  //
+  //   120봉 중 60번째 봉의 고가만 못 읽음 -> side = LONG, 사유에 표시 없음
+  //   **마지막 봉**을 못 읽음              -> side = LONG (118번째 봉으로 판정)
+  //
+  // 마지막 봉이 "지금 들어갈까"를 정하는 봉이다. 그게 빠진 것을 모르고
+  // 들어가면 사용자가 고른 조건과 **다른 봉**을 본 것이다.
+
+  /** 한 봉만 못 읽게 만든다 (고가를 NaN 으로) */
+  function holedAt(n: number, at: number): Bar[] {
+    const out = risingBars(n);
+    out[at] = { ...out[at], high: Number.NaN };
+    return out;
+  }
+  const GAP_SPEC: UserStrategySignalSpec = {
+    id: 'gap', name: '구멍 전략', action: 'buy', stopLossPct: 2,
+    conditions: [{ indicator: 'EMA', operator: '>', period: 20 }] as never,
+  };
+  const px = (b: Bar[]) => b[b.length - 1].close;
+
+  test('★ 가운데 구멍이 있으면 뒤쪽 연속 구간만 쓰고, 잘린 것을 적는다', () => {
+    const bars = holedAt(120, 60);
+    const v = userStrategySignal({ spec: GAP_SPEC, bars, markPrice: px(bars) });
+    // 60번째가 끊기므로 뒤쪽 59봉만 남는다 (61..119)
+    assert(v.reason.includes('120→59'), `잘린 것을 안 적었다: ${v.reason}`);
+    eq(v.side, 'LONG');
+  });
+
+  test('★ 가장 최근 봉을 못 읽으면 진입하지 않는다', () => {
+    const bars = holedAt(120, 119);
+    const v = userStrategySignal({ spec: GAP_SPEC, bars, markPrice: px(risingBars(120)) });
+    eq(v.side, null);
+    assert(v.reason.includes('0/'), `봉 0개로 안 적었다: ${v.reason}`);
+    assert(v.reason.includes('120봉'), `넘어온 수를 안 적었다: ${v.reason}`);
+  });
+
+  test('★ 구멍이 오래된 것이면 그대로 판정한다', () => {
+    const bars = holedAt(120, 0);
+    const v = userStrategySignal({ spec: GAP_SPEC, bars, markPrice: px(bars) });
+    eq(v.side, 'LONG');
+    assert(v.reason.includes('120→119'), `잘린 것을 안 적었다: ${v.reason}`);
+  });
+
+  test('★ 구멍이 최근이라 최소 봉 수에 못 미치면 쉰다', () => {
+    const bars = holedAt(120, 100);          // 뒤쪽 19봉만 남는다
+    const v = userStrategySignal({ spec: GAP_SPEC, bars, markPrice: px(bars) });
+    eq(v.side, null);
+    assert(v.reason.includes(`19/${USER_STRATEGY_MIN_BARS}`), `봉 수를 안 적었다: ${v.reason}`);
+  });
+
+  test('★ 전부 읽히면 사유에 봉 표시가 붙지 않는다 (기존 문구 유지)', () => {
+    const bars = risingBars(120);
+    const v = userStrategySignal({ spec: GAP_SPEC, bars, markPrice: px(bars) });
+    eq(v.side, 'LONG');
+    assert(!v.reason.includes('→'), `안 잘렸는데 표시가 붙었다: ${v.reason}`);
+  });
+
+  test('★ trailingUsableRun 은 끝에서부터 끊긴다', () => {
+    const good = risingBars(10);
+    eq(trailingUsableRun(good).length, 10);
+    eq(trailingUsableRun(holedAt(10, 9)).length, 0);    // 마지막이 나쁘면 빈 것이다
+    eq(trailingUsableRun(holedAt(10, 0)).length, 9);
+    eq(trailingUsableRun(holedAt(10, 5)).length, 4);
+    eq(trailingUsableRun([]).length, 0);
+    eq(trailingUsableRun(null).length, 0);
+    eq(trailingUsableRun(undefined).length, 0);
+  });
+
+  test('★ 거래량을 못 읽은 봉도 끊는다 — 0 은 끊지 않는다', () => {
+    const nanVol = risingBars(10);
+    nanVol[5] = { ...nanVol[5], volume: Number.NaN };
+    eq(trailingUsableRun(nanVol).length, 4);
+    // 거래량 0 은 "안 거래됨"이고 "못 읽음"이 아니다
+    const zeroVol = risingBars(10);
+    zeroVol[5] = { ...zeroVol[5], volume: 0 };
+    eq(trailingUsableRun(zeroVol).length, 10);
   });
 }

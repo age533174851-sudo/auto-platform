@@ -82,6 +82,32 @@ function usableBar(b: unknown): b is Bar {
 export const USER_STRATEGY_MIN_BARS = 40;
 
 /**
+ * 끝에서부터 **끊기지 않고 읽히는** 봉만 돌려준다.
+ *
+ * 예전에는 `i.bars.filter(usableBar)` 였다. 못 읽은 봉을 **빼고 남은 것을
+ * 이어 붙이는** 것이라, 가운데에 구멍이 있어도 그냥 짧아진 시계열이 되고
+ * RSI·MACD·일목이 그 구멍을 건너뛴 창에서 계산된다. 기준 SHA `5c29f5d2`
+ * 에서 실제로 돌려 보면:
+ *
+ *   120봉 중 60번째 봉의 고가만 못 읽음 -> side = LONG · 사유에 아무 표시 없음
+ *   **마지막 봉**을 못 읽음              -> side = LONG (118번째 봉으로 판정)
+ *
+ * 마지막 봉이 가장 중요하다 — "지금 들어갈까"를 정하는 봉이다. 그것이
+ * 빠진 것을 모르고 들어가면 사용자가 고른 조건과 다른 봉을 본 것이다.
+ *
+ * 그래서 **구멍 앞은 버리고 뒤쪽 연속 구간만 쓴다.** 구멍이 오래된
+ * 것이면 뒤쪽 구간이 충분히 길어 그대로 평가되고, 최근이면 짧아져서
+ * 아래의 최소 봉 수에 걸려 쉰다. 어느 쪽이든 **구멍을 건너뛴 창에서
+ * 지표를 내지 않는다.**
+ */
+export function trailingUsableRun(supplied: readonly unknown[] | null | undefined): Bar[] {
+  if (!Array.isArray(supplied)) return [];
+  let start = supplied.length;
+  while (start > 0 && usableBar(supplied[start - 1])) start--;
+  return supplied.slice(start) as Bar[];
+}
+
+/**
  * 사용자 전략 하나를 지금 봉에 걸어 본다.
  *
  * `side` 가 `null` 이면 들어가지 않는다. **이유를 반드시 적는다** —
@@ -122,11 +148,23 @@ export function userStrategySignal(i: {
   const tpPct = pos(spec.takeProfitPct);
 
   // 봉이 없으면 **종가로 지어내지 않는다.** 이 신호는 쉰다.
-  const bars = Array.isArray(i.bars) ? i.bars.filter(usableBar) : [];
+  //
+  // 못 읽은 봉을 빼고 이어 붙이지도 않는다 — `trailingUsableRun` 머리말에
+  // 측정값이 있다. 끝에서부터 끊기지 않는 구간만 쓴다.
+  const supplied = Array.isArray(i.bars) ? i.bars : [];
+  const bars = trailingUsableRun(supplied);
+  const dropped = supplied.length - bars.length;
   if (bars.length < USER_STRATEGY_MIN_BARS) {
     return { side: null,
-      reason: `'${name}' 을 평가할 봉이 모자랍니다 (${bars.length}/${USER_STRATEGY_MIN_BARS})` };
+      reason: `'${name}' 을 평가할 봉이 모자랍니다 (${bars.length}/${USER_STRATEGY_MIN_BARS})`
+        + (dropped > 0
+          ? ` — 넘어온 ${supplied.length}봉 중 ${dropped}봉이 못 읽히거나 그 앞이라 끊겼습니다`
+          : '') };
   }
+  // 잘렸으면 **잘린 사실을 사유에 남긴다.** 조용히 짧아지면 왜 판정이
+  // 달라졌는지 아무도 모른다.
+  const trimNote = dropped > 0
+    ? ` · 봉 ${supplied.length}→${bars.length} (구멍 앞을 버렸습니다)` : '';
 
   const price = pos(i.markPrice);
   if (price == null) {
@@ -154,7 +192,8 @@ export function userStrategySignal(i: {
     const miss = ev.dataMissing;
     return { side: null,
       reason: `'${name}' 조건 ${ev.passCount}/${ev.details.length} 통과`
-            + (miss.length ? ` · 봉 부족으로 못 본 지표: ${miss.join(', ')}` : '') };
+            + (miss.length ? ` · 봉 부족으로 못 본 지표: ${miss.join(', ')}` : '')
+            + trimNote };
   }
 
   // 손절·익절은 **사용자가 적은 퍼센트 그대로** 가격으로 바꾼다.
@@ -168,7 +207,8 @@ export function userStrategySignal(i: {
   return {
     side,
     reason: `'${name}' 조건 ${ev.passCount}/${ev.details.length} 충족 — ${side}`
-          + ` (손절 ${stopPct}%${tpPct == null ? '' : ` · 익절 ${tpPct}%`})`,
+          + ` (손절 ${stopPct}%${tpPct == null ? '' : ` · 익절 ${tpPct}%`})`
+          + trimNote,
     stopPrice: Number(stopPrice.toFixed(8)),
     ...(takeProfit == null ? {} : { takeProfit: Number(takeProfit.toFixed(8)) }),
   };
