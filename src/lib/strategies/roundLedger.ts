@@ -82,7 +82,7 @@ export interface RoundEntry {
    * 그 뒤로는 0이다. 이 값을 안 나누면 '총 투입'이 두 모드에서
    * 전혀 다른 뜻이 된다.
    */
-  capitalInjected: number;
+  capitalInjected: number | null;
   /** 끝 − 시작. **둘 중 하나라도 못 읽었으면 `null`이다** */
   pnl: number | null;
   trades: number;
@@ -168,8 +168,13 @@ export interface LedgerBook {
 export interface LedgerSummary {
   mode: RoundMode;
   totalRounds: number;
-  /** 총 투입 — 지금까지 새로 넣은 돈의 합 */
-  totalCapitalInjected: number;
+  /**
+   * 총 투입 — 지금까지 새로 넣은 돈의 합.
+   *
+   * **투입금 하나라도 못 읽었으면 `null`이다.** 0 으로 더하면 "안 넣었다"
+   * 는 사실이 되고, 총 회수를 아는 경우에 순손익이 전부 이익으로 확정된다.
+   */
+  totalCapitalInjected: number | null;
   /**
    * 총 회수 — 독립 회차는 각 판 끝 잔고의 합, 연속 복리는 마지막 잔고.
    *
@@ -200,6 +205,12 @@ export interface LedgerSummary {
    * 그래서 분모에서 빼고 **몇 건을 뺐는지 적는다**(0으로 적지 않는다).
    */
   undecidableRounds: number;
+  /**
+   * **투입금을 못 읽은 회차 수.** 손익 판정(`undecidableRounds`)과 다르다 —
+   * 투입을 몰라도 그 회차가 벌었는지 잃었는지는 알 수 있다. 다만 총 투입과
+   * 총 순손익은 알 수 없고, 그것을 0 으로 적지 않기 위해 따로 센다.
+   */
+  unknownInjectedRounds: number;
   /** 목표 달성률 0~1. 회차가 없으면 null — 0%가 아니다 */
   targetHitRate: number | null;
   /**
@@ -338,18 +349,40 @@ export interface AppendInput {
 }
 
 /**
- * 잔고로 읽을 수 있는 값인가.
+ * 돈으로 읽을 수 있는 값인가. **변환하지 않는다.**
+ *
+ * 받는 것은 둘뿐이다:
+ *   · `number` — 유한하고 음수가 아닌 것
+ *   · **정규 십진 문자열** — 공백을 떼고 `-1000` · `1000` · `1000.5` 모양
+ *
+ * 2026-12-02 검수에서 실측된 것(첫 수정이 `Number(v)`를 써서 통과시킨 값):
+ *
+ *     ' \t' → Number(' \t') === 0    → 시작 0 · pnl +1500 · 승률 100%
+ *     []    → Number([])    === 0    → 같다
+ *     '0x0' → 0 · '0x10' → 16        → 16 원에 끝난 회차로 기록
+ *     [100] → 100                    → 배열이 잔고가 된다
+ *
+ * `''`만 막아서는 부족했다 — 공백만 있는 문자열, 배열, 16진수가 전부
+ * 숫자로 **바뀌어** 저장되고, 저장된 뒤에는 원래 입력이 무엇이었는지
+ * 알 수 없다. #936 에서 같은 지적을 받고 봉 값에 `barPrice`(숫자 타입만)
+ * 를 둔 것과 같은 이유다.
  *
  * `0`은 **그대로 둔다** — "다 날렸다"는 사실이고, 그것을 `null`로 바꾸면
- * 실제 파산이 기록에서 사라진다. 막는 것은 `null`·`''`·`NaN`·`undefined`·
- * 불리언처럼 **읽지 못한 것**이다. `Number(null)`과 `Number('')`이 둘 다
- * `0`이라서, 기존 `Number(x) || 0`은 이 둘을 파산과 구별하지 못했다.
+ * 실제 파산이 기록에서 사라진다.
  */
-const equityOf = (v: unknown): number | null => {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) && n >= 0 ? n : null;
+const DECIMAL = /^[+-]?\d+(?:\.\d+)?$/;
+const moneyOf = (v: unknown): number | null => {
+  if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? v : null;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!DECIMAL.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  return null;
 };
+/** 잔고. `moneyOf`와 같은 계약 — 이름만 쓰는 쪽에 맞춘다 */
+const equityOf = moneyOf;
 
 export function appendRound(id: StrategyType, mode: RoundMode, r: AppendInput): LedgerBook {
   const b = loadBook(id, mode);
@@ -361,7 +394,10 @@ export function appendRound(id: StrategyType, mode: RoundMode, r: AppendInput): 
     preset: presetOf(r.preset),
     startEquity,
     endEquity,
-    capitalInjected: Number(r.capitalInjected) || 0,
+    // 투입금도 같은 계약이다. 못 읽은 것을 `0`으로 적으면 "이번 판에
+    // 새로 넣은 돈이 없다"는 **사실**이 되고, 그 0 이 총 순손익을 만든다
+    // (실측: inj=null → 총투입 0 · 순손익 +1500).
+    capitalInjected: moneyOf(r.capitalInjected),
     // 둘 중 하나라도 모르면 손익도 모른다. 모르는 쪽을 0으로 놓고 빼면
     // 없던 이익이나 없던 전액 손실이 생긴다.
     pnl: startEquity == null || endEquity == null ? null : endEquity - startEquity,
@@ -398,7 +434,13 @@ export function summarize(book: LedgerBook): LedgerSummary {
   const mode = roundModeOf(book?.mode);
   const n = rounds.length;
 
-  const totalCapitalInjected = rounds.reduce((a, r) => a + (Number(r.capitalInjected) || 0), 0);
+  // 투입금 하나를 못 읽으면 총 투입도 모르는 값이다 — 0 으로 더하면
+  // 총 회수를 아는 경우에 **순손익이 전부 이익으로** 확정된다.
+  const injected = rounds.map(r => moneyOf(r.capitalInjected));
+  const unknownInjectedRounds = injected.filter(v => v == null).length;
+  const totalCapitalInjected = unknownInjectedRounds > 0
+    ? null
+    : injected.reduce((a, v) => a + (v as number), 0);
   // 합에 들어갈 잔고를 **하나라도** 못 읽었으면 그 합은 모르는 값이다.
   const contributing = mode === 'CONTINUOUS_COMPOUND'
     ? (n > 0 ? [equityOf(rounds[n - 1].endEquity)] : [])
@@ -432,7 +474,8 @@ export function summarize(book: LedgerBook): LedgerSummary {
     totalRounds: n,
     totalCapitalInjected,
     totalFinalEquity,
-    totalNetPnl: totalFinalEquity == null ? null : totalFinalEquity - totalCapitalInjected,
+    totalNetPnl: totalFinalEquity == null || totalCapitalInjected == null
+      ? null : totalFinalEquity - totalCapitalInjected,
     successfulRounds,
     failedRounds: n - successfulRounds,
     ruinedRounds,
@@ -440,6 +483,7 @@ export function summarize(book: LedgerBook): LedgerSummary {
     // 한 판도 안 돌린 전략이 '성공률 0%'로 보인다.
     profitableRounds,
     undecidableRounds,
+    unknownInjectedRounds,
     targetHitRate: n > 0 ? successfulRounds / n : null,
     // 분모는 판정 가능한 회차뿐이다 — 판정 못 한 회차를 분모에 넣으면
     // 읽기 실패가 성적을 깎는다.
