@@ -269,7 +269,7 @@ export function runBacktestTests() {
   // 손절당한 거래가 살아남은 거래가 되고 **성적이 좋아진다.**
   // `candleCount` 는 37 로 같아서 사용자는 빠진 것을 알 수 없다.
   // 사용자는 이 숫자를 보고 자기 전략을 켤지 정한다.
-  function stopRunCandles(bad: Partial<Candle> | null) {
+  function stopRunCandles(breakLow: boolean) {
     const out: Candle[] = [];
     let t = Date.UTC(2025, 0, 1);
     const push = (o: number, h: number, l: number, c: number) => {
@@ -278,23 +278,23 @@ export function runBacktestTests() {
     for (let i = 0; i < 20; i++) push(98, 98, 98, 98);     // 워밍업
     push(100, 100, 100, 100);                              // 골든크로스 진입
     for (let i = 0; i < 10; i++) push(100, 100, 100, 100);
-    if (bad === null) push(100, 100, 80, 99);              // 저가 80 — 손절 범위
-    else { out.push({ t, o: 100, ...bad, c: 99, v: 1 } as Candle); t += 3600000; }
-
+    if (breakLow) out.push({ t, o: 100, h: 100, l: 80, c: 99, v: 1 }); // 저가 80 — 손절 범위
+    else out.push({ t, o: 100, h: NaN, l: NaN, c: 99, v: 1 });  // 범위를 못 읽음
+    t += 3600000;
     for (let i = 0; i < 5; i++) push(99, 99, 99, 99);
     return out;
   }
   const STOP_CFG = { symbol: 'BTC', strategy: 'ema-cross', initialCash: 1_000_000,
-    feeRate: 0, leverage: 1, positionPct: 1, emaFast: 3, emaSlow: 10, stopPct: 5 };
+    feeRate: 0, leverage: 1, positionPct: 1, emaFast: 3, emaSlow: 10, stopPct: 2 };
 
   test('★ 고가·저가를 못 읽은 봉이 몇 개인지 결과에 적는다', () => {
-    const r = runBacktest(stopRunCandles({ h: NaN, l: NaN }), STOP_CFG as any);
+    const r = runBacktest(stopRunCandles(false), STOP_CFG as any);
     eq((r as any).rangeUnreadableBars, 1,
       '범위를 못 읽은 봉 수를 세지 않았습니다 — 사용자는 빠진 것을 알 수 없습니다');
   });
 
   test('★ 손절 판정을 못 한 구간이 있으면 경고를 띄운다 — "손절 0건"으로 적지 않는다', () => {
-    const r = runBacktest(stopRunCandles({ h: NaN, l: NaN }), STOP_CFG as any);
+    const r = runBacktest(stopRunCandles(false), STOP_CFG as any);
     assert(!!r.sanityWarning,
       `범위를 못 읽은 봉이 있는데 경고가 없습니다 (stopExits=${r.stopExits})`);
     assert(/고가|저가|범위/.test(String(r.sanityWarning)),
@@ -302,35 +302,35 @@ export function runBacktestTests() {
   });
 
   test('★ 전부 읽힌 백테스트에는 그 경고를 붙이지 않는다 — 거짓으로 겁주지 않는다', () => {
-    const r = runBacktest(stopRunCandles(null), STOP_CFG as any);
+    const r = runBacktest(stopRunCandles(true), STOP_CFG as any);
     eq((r as any).rangeUnreadableBars, 0);
     assert(!/고가|저가|범위/.test(String(r.sanityWarning ?? '')),
       `전부 읽혔는데 범위 경고가 붙었습니다: ${r.sanityWarning}`);
     eq(r.stopExits, 1, '손절이 실제로 걸린 대조군입니다');
   });
 
-  // 검수 r89: `exitOnBar` 는 `barPrice` 라서 **유한할 뿐 아니라 양수**도
-  // 요구한다(`exitRules.ts` 의 `high == null || low == null → return null`).
-  // 처음 적은 내 술어는 `Number.isFinite` 뿐이어서 `0` 과 음수를 놓쳤다 —
-  // 그 봉도 똑같이 "청산 없음" 이 되는데 경고는 0 이었다.
-  // **세는 쪽과 거부하는 쪽이 같은 함수여야 한다.**
-  test('★ 고가·저가가 0 이나 음수여도 "못 읽음" 으로 센다 — 0 은 가격이 아니다', () => {
-    // 둘 다 넣는다 — 하나를 빼면 `undefined` 가 되어 옛 술어도 걸러서
-    // 0·음수를 **격리하지 못한다**(처음 적었다가 대조군이 통과해 알았다).
-    for (const bad of [{ h: 100, l: 0 }, { h: 100, l: -1 }, { h: 0, l: 80 }, { h: -1, l: 80 }]) {
-      const r = runBacktest(stopRunCandles(bad), STOP_CFG as any);
-      eq((r as any).rangeUnreadableBars, 1, `${JSON.stringify(bad)} 를 읽은 봉으로 셌습니다`);
-      assert(/고가|저가|범위/.test(String(r.sanityWarning ?? '')),
-        `${JSON.stringify(bad)} 에 경고가 없습니다`);
+  test('청산 함수가 거부하는 0·음수 범위도 미확인으로 진단한다', () => {
+    for (const [h, l] of [[100, 0], [100, -1], [0, 80], [-1, 80]]) {
+      const candles = stopRunCandles(true);
+      candles[31] = { ...candles[31], h, l };
+      const r = runBacktest(candles, STOP_CFG as any);
+      eq(r.rangeUnreadableBars, 1, `${h}/${l} 범위를 확인했다고 했습니다`);
+      assert(/고가|저가|범위/.test(String(r.sanityWarning ?? '')));
+      eq(r.stopExits, 0, '기존 청산 함수가 거부한 봉에서 체결을 만들지 않습니다');
     }
   });
 
-  test('★ 봉이 모자라 계산을 안 했어도 못 읽은 봉 수는 남긴다 — 0 개와 구분된다', () => {
-    const few: Candle[] = [];
-    let t = Date.UTC(2025, 0, 1);
-    for (let i = 0; i < 5; i++) { few.push({ t, o: 100, h: NaN, l: NaN, c: 100, v: 1 }); t += 3600000; }
-    const r = runBacktest(few, STOP_CFG as any);
-    eq(r.totalTrades, 0, '봉이 모자라면 거래가 없다');
-    eq((r as any).rangeUnreadableBars, 5, '계산을 안 했다고 읽지 못한 사실까지 지우지 않는다');
+  test('부족한 봉의 빈 결과도 범위 진단을 잃지 않고 수치는 보존한다', () => {
+    const candles = stopRunCandles(true).slice(0, 10);
+    const normal = runBacktest(candles, STOP_CFG as any);
+    eq(normal.rangeUnreadableBars, 0);
+    eq(normal.sanityWarning, undefined, '기존 빈 결과에는 경고 필드가 없습니다');
+    candles[5] = { ...candles[5], l: NaN };
+    const bad = runBacktest(candles, STOP_CFG as any);
+    eq(bad.rangeUnreadableBars, 1);
+    assert(/고가|저가|범위/.test(String(bad.sanityWarning ?? '')));
+    eq(bad.finalEquity, normal.finalEquity);
+    eq(bad.totalReturnPct, normal.totalReturnPct);
+    eq(bad.trades.length, 0);
   });
 }

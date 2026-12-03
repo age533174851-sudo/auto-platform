@@ -283,27 +283,29 @@ export function bollinger(values: number[], period = 20, std = 2) {
   return { mid, upper, lower };
 }
 
-/**
- * 고가·저가를 **읽지 못한** 봉의 수.
- *
- * 술어는 `exitOnBar` 가 쓰는 것을 그대로 가져온다(`barPrice`) — 그 쪽은
- * 유한할 뿐 아니라 **양수**도 요구한다. 처음 이 파일에서 `Number.isFinite`
- * 로 다시 적었더니 판정이 둘로 갈려, `low: 0` 인 봉이 "청산 없음" 으로
- * 빠지는데 경고는 0 이었다(검수 r89 실측). **세는 쪽과 거부하는 쪽은
- * 같은 함수여야 한다.**
- */
-function countUnreadableRange(bars: Candle[]): number {
-  return bars.reduce((n, c) => n + (barPrice(c.h) !== null && barPrice(c.l) !== null ? 0 : 1), 0);
-}
-
 /* ─── Backtest runner ───────────────────────────────────── */
 export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestResult {
   const safeCandles = Array.isArray(candles) ? candles.filter(c => c && Number.isFinite(c.c)) : [];
-  const rangeUnreadableBars = countUnreadableRange(safeCandles);
+  // **범위를 못 읽은 봉을 버리지 않고 센다.** 버리면 종가 신호까지 사라지고,
+  // 그냥 두면 손절 판정이 조용히 빠진다. 그래서 남기되 **몇 개인지 적는다.**
+  // 술어는 **`exitOnBar` 가 쓰는 것을 그대로 가져온다**(`barPrice`).
+  // "같은 영역" 을 손으로 다시 적으면 사본이 둘이 되고, 언젠가 한쪽만
+  // 고쳐진다 — 이 자리에서 실제로 한 번 갈렸다(검수 r89). 그래서
+  // `exitRules` 가 거부에 쓰는 함수를 **그대로 세는 데도 쓴다.**
+  const rangeUnreadableBars = safeCandles.reduce(
+    (n, c) => n + (barPrice(c.h) !== null && barPrice(c.l) !== null ? 0 : 1), 0);
+  const rangeNote = rangeUnreadableBars > 0
+    ? `봉 ${rangeUnreadableBars}개의 고가·저가를 읽지 못했습니다 — `
+      + '그 구간에서 손절·익절이 걸렸는지 확인하지 못했습니다 (손절 0건이 아니라 모릅니다)'
+    : null;
   if (safeCandles.length < 30) {
-    // 봉이 모자라 계산하지 않았더라도 **읽지 못한 봉 수는 사실이다.**
-    // 여기서 떨어뜨리면 "0 개였다" 와 구분되지 않는다.
-    return { ...emptyResult(cfg), rangeUnreadableBars };
+    const empty = emptyResult(cfg);
+    return {
+      ...empty, rangeUnreadableBars,
+      sanityWarning: rangeNote
+        ? [empty.sanityWarning, rangeNote].filter(Boolean).join(' · ')
+        : empty.sanityWarning,
+    };
   }
 
   const closes = safeCandles.map(c => c.c);
@@ -601,10 +603,8 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
   else if (Math.abs(totalReturnPct) > 1000) sanityWarning = `비현실적 수익률 (${totalReturnPct.toFixed(0)}%) — 계산 오류 또는 과최적화 의심`;
   else if (finalEquity > cfg.initialCash * 50) sanityWarning = '최종 자산이 초기 대비 50배 초과 — 계산 오류 의심';
   // 위의 셋과 **겹칠 수 있다.** 덮어쓰지 않고 이어 붙인다 — 둘 다 사실이다.
-  if (rangeUnreadableBars > 0) {
-    const note = `봉 ${rangeUnreadableBars}개의 고가·저가를 읽지 못했습니다 — `
-      + '그 구간에서 손절·익절이 걸렸는지 확인하지 못했습니다 (손절 0건이 아니라 모릅니다)';
-    sanityWarning = sanityWarning ? `${sanityWarning} · ${note}` : note;
+  if (rangeNote) {
+    sanityWarning = sanityWarning ? `${sanityWarning} · ${rangeNote}` : rangeNote;
   }
 
   // 손절을 안 걸고 돌렸으면 그 사실이 성적표에 붙어 있어야 한다.
