@@ -187,3 +187,50 @@ test('a favorable fill at or below the planned stop cannot invent a positive 1R 
  assert.equal(d.decision.kind,'WAIT');assert.match(d.decision.reason,/RISK_BASIS_REQUIRED/);
  assert.equal(s.halfTake,null);assert.equal(s.partialTaken,false);
 });
+
+for(const factsAt of [NaN,undefined,f.at+86400000]){
+ test(`+1R ${String(factsAt)} facts: a cancelled partial only resizes at the old stop`,()=>{
+  const s=clone(partialCancelled()),d=decide(s,{...profit(s,2),factsAt});
+  assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.price,s.initialStop);
+  assert.equal(d.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);
+  assert.equal(d.state.partialTaken,false);assert.equal(d.state.halfTake.filled,1);
+  assert.equal(decide(d.state,{...profit(s,2),factsAt}).decision.kind,'WAIT');
+ });
+ test(`+1R ${String(factsAt)} facts: confirmed full half protects only its paid residual cost`,()=>{
+  let s=opened(),d=decide(s,profit(s));s=ack(d.state,report(d.state)).state;
+  const before=clone(s),r=decide(clone(s),{...profit(s,2,2),factsAt,trend:'UP'});
+  assert.equal(r.decision.kind,'MOVE_STOP');assert.equal(r.decision.intent.price,breakEven(before));
+  assert.equal(r.decision.intent.quantity,before.sleeve.positions.SYNTHETIC);
+  assert.equal(r.state.halfTake.filled,before.halfTake.target);
+  const wrong=report(r.state,{protectedQuantity:r.decision.intent.quantity+1});
+  assert.equal(ack(r.state,wrong).code,'PROTECTION_READBACK_REQUIRED');
+  const a=ack(r.state,report(r.state)).state;
+  assert.equal(a.stop,breakEven(before));assert.equal(a.sleeve.fees,before.sleeve.fees);
+ });
+}
+
+for(const terminalFirst of [false,true])test(`cancel/fill CAS race preserves final cumulative half (${terminalFirst?'terminal':'partial'} first)`,async()=>{
+ const initial=decide(opened(),profit(opened())).state;
+ let snapshot=clone(initial);
+ const store={async load(){return clone(snapshot);},async compareAndSwap(id,version,next){
+  if(snapshot.id!==id||snapshot.version!==version)return false;snapshot=clone(next);return true;}};
+ const partial=report(initial,{status:'PARTIAL',filled:1});partial.fee=partial.averagePrice*P.feeRate;
+ // This terminal cancellation confirms the final cumulative quantity, including
+ // fills that raced with cancellation. A cancel request alone is not a receipt.
+ const terminal=report(initial,{status:'CANCELLED'}),goal=initial.halfTake.target;
+ const ordered=terminalFirst?[terminal,partial]:[partial,terminal];
+ const r=await Promise.all(ordered.map(receipt=>commit(initial.id,receipt,store)));
+ assert.equal(r.filter(x=>x.code==='CAS_CONFLICT').length,1);
+ if(!terminalFirst){
+  assert.equal(snapshot.halfTake.filled,1);assert.equal(snapshot.partialTaken,false);
+  assert.equal((await commit(initial.id,terminal,store)).code,'STALE_REPORT');
+  await commit(initial.id,{...terminal,expectedVersion:snapshot.version},store);
+ }else assert.equal((await commit(initial.id,{...partial,expectedVersion:snapshot.version},store)).code,'STALE_REPORT');
+ assert.equal(snapshot.halfTake.filled,goal);assert.equal(snapshot.partialTaken,true);
+ assert.equal(snapshot.sleeve.positions.SYNTHETIC,goal);
+ assert.ok(Math.abs(snapshot.sleeve.fees-initial.sleeve.fees-terminal.fee)<1e-12);
+ const durable=clone(snapshot);assert.equal((await commit(initial.id,terminal,store)).code,'DUPLICATE_REPORT');
+ assert.deepEqual(snapshot,durable);
+ const d=decide(clone(snapshot),profit(snapshot,2));assert.equal(d.decision.kind,'MOVE_STOP');
+ assert.equal(d.decision.intent.quantity,goal);assert.ok(d.decision.intent.price>=breakEven(snapshot));
+});
