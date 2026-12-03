@@ -294,6 +294,60 @@ export function runPortfolioReturnsTests() {
     eq(r.reason, '');
   });
 
+  test('정상 짧은 소수와 끝 소수점은 기존 십진 입력으로 읽는다', () => {
+    const twr=timeWeightedReturn([{startValue:'.5' as any,flow:'.5' as any,endValue:'1.1' as any}]);
+    assert(twr.pct!=null,twr.reason);close(twr.pct!,10,1e-7);
+    const mw=moneyWeightedReturn([{atMs:Date.UTC(2025,0,1),amount:'-1.' as any},{atMs:Date.UTC(2026,0,1),amount:'1.1' as any}]);
+    assert(mw.pct!=null,mw.reason);close(mw.pct!,10,1e-7);
+    close(pnlBreakdown({realized:'1.',unrealized:0,fees:'.1',funding:0}).afterCost!,0.9,1e-7);
+  });
+
+  test('XIRR은 같은 현금흐름의 단위를 같이 줄여도 같은 답을 낸다', () => {
+    for(const scale of [1,1e-100,1e-200]) {
+      const r=moneyWeightedReturn([{atMs:Date.UTC(2025,0,1),amount:-scale},{atMs:Date.UTC(2026,0,1),amount:1.1*scale}]);
+      assert(r.pct!=null,r.reason);close(r.pct!,10,1e-7);
+    }
+  });
+
+  test('현금 단위를 줄여도 같은 부호의 NPV를 해가 있다고 판정하지 않는다', () => {
+    for(const scale of [1,1e-200]) {
+      const r=moneyWeightedReturn([{atMs:Date.UTC(2025,0,1),amount:-scale},{atMs:Date.UTC(2026,0,1),amount:1e-50*scale}]);
+      eq(r.pct,null);assert(!!r.reason,'범위 내 해가 없는 이유를 남긴다');
+    }
+  });
+
+  test('비유한 시간가중 계산이나 전달값으로 단순 수익률을 승인하지 않는다', () => {
+    for(const periods of [
+      [{startValue:1e308,flow:1e308,endValue:100}],
+      [{startValue:1,flow:0,endValue:1e307}],
+      [{startValue:1e-300,flow:0,endValue:1e300},{startValue:100,flow:0,endValue:0}],
+    ]) {
+      const r=timeWeightedReturn(periods);eq(r.pct,null);assert(!!r.reason,'비유한 계산 사유');
+      eq(naiveCheck(100,100,r,{pct:null,reason:'미확인'}).safeToShowNaive,false);
+    }
+    for(const bad of [NaN,Infinity,-Infinity]) {
+      const r=naiveCheck(100,110,{pct:bad,reason:'미확인'},{pct:bad,reason:'미확인'});
+      eq(r.safeToShowNaive,false);eq(r.twrPct,null);eq(r.mwrPct,null);eq(r.gapPp,null);
+    }
+    const overflow=naiveCheck(1e-300,1e300,{pct:10,reason:''},{pct:10,reason:''});
+    eq(overflow.naivePct,null);eq(overflow.safeToShowNaive,false);
+    eq(timeWeightedReturn([{startValue:100,flow:0,endValue:0}]).pct,-100,'실제 전액 손실은 보존');
+  });
+
+  test('유한 손익 원자료라도 비유한 합계를 순손익으로 내보내지 않는다', () => {
+    for(const input of [
+      {realized:1e308,unrealized:1e308,fees:0,funding:0},
+      {realized:0,unrealized:0,fees:1e308,funding:1e308},
+      {realized:1e308,unrealized:0,fees:-1e308,funding:0},
+    ]) {
+      const r=pnlBreakdown(input);eq(r.beforeCost,null);eq(r.afterCost,null);eq(r.costTotal,null);
+      assert(!!r.reason,'입력 결측과 계산 범위 초과를 구분할 사유');
+    }
+    eq(pnlBreakdown({realized:0,unrealized:0,fees:0,funding:0}).afterCost,0);
+    eq(pnlBreakdown({realized:100,unrealized:0,fees:0,funding:-10}).afterCost,110);
+  });
+
+
   // ── 검수 r86: 좁힌 정규식이 **정상 표기를 거부하던** 회귀 ──
   // `.5` · `-1.` · `+.25` 는 자바스크립트가 읽는 정상 10진 표기다.
   // 못 읽은 것을 막으려다 **읽을 수 있는 것까지** 막으면, 거짓으로

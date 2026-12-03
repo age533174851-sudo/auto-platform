@@ -123,6 +123,9 @@ export function timeWeightedReturn(periods: Period[] | null | undefined): Return
       };
     }
     const base = start + flow;
+    if (!Number.isFinite(base)) {
+      return { pct: null, reason: `${label}의 시작 자산 합계를 유한한 숫자로 계산하지 못했습니다`, periods: used };
+    }
     if (!(base > 0)) {
       // 돈이 없는 구간은 수익률이 없다. 1로 치고 넘기면 파산이 사라진다.
       return {
@@ -131,11 +134,18 @@ export function timeWeightedReturn(periods: Period[] | null | undefined): Return
         periods: used,
       };
     }
-    factor *= end / base;
+    const nextFactor = factor * (end / base);
+    if (!Number.isFinite(nextFactor)) {
+      return { pct: null, reason: `${label}의 수익률을 유한한 숫자로 계산하지 못했습니다`, periods: used };
+    }
+    factor = nextFactor;
     used++;
   }
 
-  return { pct: (factor - 1) * 100, reason: '', periods: used };
+  const pct = (factor - 1) * 100;
+  return Number.isFinite(pct)
+    ? { pct, reason: '', periods: used }
+    : { pct: null, reason: '누적 수익률을 유한한 숫자로 계산하지 못했습니다', periods: used };
 }
 
 // ── 금액가중 수익률 (MWR / XIRR) ──────────────────────────
@@ -163,6 +173,9 @@ function npv(flows: Array<{ t: number; a: number }>, rate: number): number {
   for (const f of flows) sum += f.a / Math.pow(1 + rate, f.t);
   return sum;
 }
+
+// 부호 비교에서 곱하면 작은 현금흐름은 0으로 underflow해 구간과 이분법 판정이 달라진다.
+const sameSign = (a: number, b: number) => (a > 0 && b > 0) || (a < 0 && b < 0);
 
 /**
  * 금액가중 수익률 (연율, XIRR).
@@ -219,7 +232,7 @@ export function moneyWeightedReturn(flows: CashFlow[] | null | undefined): Retur
 
   let lo = RATE_LO, hi = RATE_HI;
   const fLo = npv(norm, lo), fHi = npv(norm, hi);
-  if (!Number.isFinite(fLo) || !Number.isFinite(fHi) || fLo * fHi > 0) {
+  if (!Number.isFinite(fLo) || !Number.isFinite(fHi) || sameSign(fLo, fHi)) {
     return {
       pct: null,
       reason: `이 현금흐름에서는 연 ${(RATE_LO * 100).toFixed(0)}%~${RATE_HI * 100}% 사이에 해가 없습니다`,
@@ -230,7 +243,11 @@ export function moneyWeightedReturn(flows: CashFlow[] | null | undefined): Retur
   // 결정적이다 — 같은 입력이 같은 답을 낸다.
   for (let i = 0; i < 100; i++) {
     const mid = (lo + hi) / 2;
-    if (npv(norm, mid) * fLo > 0) lo = mid; else hi = mid;
+    const fMid = npv(norm, mid);
+    if (!Number.isFinite(fMid)) {
+      return { pct: null, reason: '현금흐름의 현재가치를 유한한 숫자로 계산하지 못했습니다' };
+    }
+    if (sameSign(fMid, fLo)) lo = mid; else hi = mid;
   }
 
   return { pct: ((lo + hi) / 2) * 100, reason: '' };
@@ -269,28 +286,33 @@ export function naiveCheck(
 ): NaiveCheck {
   const inv = num(investedTotal);
   const cur = num(currentValue);
-  const naive = inv != null && cur != null && inv > 0 ? ((cur - inv) / inv) * 100 : null;
-  const t = twr?.pct ?? null;
+  const naive = num(inv != null && cur != null && inv > 0 ? ((cur - inv) / inv) * 100 : null);
+  const t = num(twr?.pct);
+  const m = num(mwr?.pct);
   const gap = naive != null && t != null ? Math.abs(naive - t) : null;
 
   if (naive == null) {
-    return { naivePct: null, twrPct: t, mwrPct: mwr?.pct ?? null, gapPp: null,
+    return { naivePct: null, twrPct: t, mwrPct: m, gapPp: null,
       safeToShowNaive: false, reason: '넣은 돈을 확인하지 못해 단순 수익률을 낼 수 없습니다' };
   }
   if (gap == null) {
     // TWR을 못 냈으면 단순 수익률이 맞는지 **확인하지 못한** 것이다.
     // 확인하지 못한 것은 통과가 아니다.
-    return { naivePct: naive, twrPct: null, mwrPct: mwr?.pct ?? null, gapPp: null,
+    return { naivePct: naive, twrPct: null, mwrPct: m, gapPp: null,
       safeToShowNaive: false,
       reason: `시간가중 수익률을 내지 못해 이 값이 입출금에 왜곡됐는지 확인할 수 없습니다 — ${twr?.reason || ''}`.trim() };
   }
+  if (!Number.isFinite(gap)) {
+    return { naivePct: naive, twrPct: t, mwrPct: m, gapPp: null,
+      safeToShowNaive: false, reason: '수익률 차이를 유한한 숫자로 계산하지 못해 이 값을 검증하지 못했습니다' };
+  }
   if (gap >= NAIVE_GAP_WARN_PP) {
-    return { naivePct: naive, twrPct: t, mwrPct: mwr?.pct ?? null, gapPp: gap,
+    return { naivePct: naive, twrPct: t, mwrPct: m, gapPp: gap,
       safeToShowNaive: false,
       reason: `단순 수익률 ${naive.toFixed(2)}%와 시간가중 ${t.toFixed(2)}%가 ${gap.toFixed(2)}%p 다릅니다`
         + ' — 그 차이는 매매가 아니라 입출금 시점이 만든 것입니다' };
   }
-  return { naivePct: naive, twrPct: t, mwrPct: mwr?.pct ?? null, gapPp: gap,
+  return { naivePct: naive, twrPct: t, mwrPct: m, gapPp: gap,
     safeToShowNaive: true, reason: '' };
 }
 
@@ -350,9 +372,15 @@ export function pnlBreakdown(p: PnlParts | null | undefined): PnlBreakdown {
 
   const before = realized! + unrealized!;
   const cost = fees! + funding!;
+  const after = before - cost;
+  if (![before, cost, after].every(Number.isFinite)) {
+    return { realized, unrealized, fees, funding,
+      beforeCost: null, afterCost: null, costTotal: null, missing: [],
+      reason: '손익 합계를 유한한 숫자로 계산하지 못했습니다 — 원자료 결측과 계산 범위 초과는 다릅니다' };
+  }
   return {
     realized, unrealized, fees, funding,
-    beforeCost: before, afterCost: before - cost, costTotal: cost,
+    beforeCost: before, afterCost: after, costTotal: cost,
     missing: [],
     reason: '',
   };
