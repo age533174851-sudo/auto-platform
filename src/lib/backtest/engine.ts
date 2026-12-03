@@ -4,7 +4,7 @@
 // 청산 규칙만 밖에서 가져온다(lib/engine/exitRules) — 데모 자동매매와
 // **같은 함수**를 써야 두 성적표를 비교할 수 있기 때문이다. 규칙을 두 벌
 // 두면 한쪽만 고쳐지고, 그때 백테스트는 실전과 다른 기계의 성적이 된다.
-import { exitOnBar, DEFAULT_EXIT } from '../engine/exitRules';
+import { exitOnBar, barPrice, DEFAULT_EXIT } from '../engine/exitRules';
 
 export type Strategy = 'ema-cross' | 'rsi' | 'macd' | 'bollinger' | 'dca';
 
@@ -283,15 +283,27 @@ export function bollinger(values: number[], period = 20, std = 2) {
   return { mid, upper, lower };
 }
 
+/**
+ * 고가·저가를 **읽지 못한** 봉의 수.
+ *
+ * 술어는 `exitOnBar` 가 쓰는 것을 그대로 가져온다(`barPrice`) — 그 쪽은
+ * 유한할 뿐 아니라 **양수**도 요구한다. 처음 이 파일에서 `Number.isFinite`
+ * 로 다시 적었더니 판정이 둘로 갈려, `low: 0` 인 봉이 "청산 없음" 으로
+ * 빠지는데 경고는 0 이었다(검수 r89 실측). **세는 쪽과 거부하는 쪽은
+ * 같은 함수여야 한다.**
+ */
+function countUnreadableRange(bars: Candle[]): number {
+  return bars.reduce((n, c) => n + (barPrice(c.h) !== null && barPrice(c.l) !== null ? 0 : 1), 0);
+}
+
 /* ─── Backtest runner ───────────────────────────────────── */
 export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestResult {
   const safeCandles = Array.isArray(candles) ? candles.filter(c => c && Number.isFinite(c.c)) : [];
-  // **범위를 못 읽은 봉을 버리지 않고 센다.** 버리면 종가 신호까지 사라지고,
-  // 그냥 두면 손절 판정이 조용히 빠진다. 그래서 남기되 **몇 개인지 적는다.**
-  const rangeUnreadableBars = safeCandles.reduce(
-    (n, c) => n + (Number.isFinite(c.h) && Number.isFinite(c.l) ? 0 : 1), 0);
+  const rangeUnreadableBars = countUnreadableRange(safeCandles);
   if (safeCandles.length < 30) {
-    return emptyResult(cfg);
+    // 봉이 모자라 계산하지 않았더라도 **읽지 못한 봉 수는 사실이다.**
+    // 여기서 떨어뜨리면 "0 개였다" 와 구분되지 않는다.
+    return { ...emptyResult(cfg), rangeUnreadableBars };
   }
 
   const closes = safeCandles.map(c => c.c);
