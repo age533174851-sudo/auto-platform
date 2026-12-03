@@ -116,6 +116,21 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
     .select('id, symbol, side, fill_price, entry_price, quantity, stop_loss, take_profit, liquidation_price, opened_at, margin')
     .eq('user_id', uid).eq('paper_account_id', scope.accountId).eq('status', 'open');
 
+  // 목록 자체를 못 받았다. **`[]`로 평탄화하면 "포지션 0건"과 같아진다** —
+  // `availableView`의 2차 방어(`!Array.isArray` → 미확인 1건)에 원본이 닿지
+  // 못해 가용 잔고가 잔고 전액으로 나오고, `open`도 빈 목록이 되어
+  // `openCount: 0`으로 진입 관문까지 함께 열린다. 실측(검수 r98):
+  //   availableView(10_000, null) → available null   ← 방어가 사는 쪽
+  //   availableView(10_000, [])   → available 10_000  ← 평탄화한 쪽
+  // 못 읽은 것은 0건이 아니다. `error`만 보는 1차 방어를 통과해도 여기서 멈춘다.
+  if (!Array.isArray(rows)) {
+    return {
+      ok: false, error: 'positions_unreadable',
+      message: '열린 모의 포지션 목록을 받지 못해 이번 사이클을 건너뜁니다 — 포지션이 0건이라는 뜻이 아닙니다',
+      steps,
+    };
+  }
+
   if (readErr) {
     // 무엇이 열려 있는지 모르는 채로 새로 넣지 않는다. 중복 진입이 되고,
     // 손절이 걸려야 할 포지션을 그냥 두는 것이기도 하다.
@@ -126,7 +141,7 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
     };
   }
 
-  const open = (Array.isArray(rows) ? rows : []).map(toOpenPos);
+  const open = rows.map(toOpenPos);
   const marks: Record<string, number | null> = {};
   for (const s of Array.from(new Set([...open.map(p => p.symbol), ...symbols]))) {
     marks[s] = await markPriceOf(s);
@@ -174,15 +189,20 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
 
   // ── 3. 진입 ───────────────────────────────────────────────────
   // 가용 잔고 = 잔고 − 열린 포지션이 물고 있는 증거금.
+  //
+  // 계산은 `paperAvailable` 한 곳에 있다 — `/api/paper/account` ·
+  // `/api/paper/positions` · `/api/paper/order`와 같은 함수다. 예전 이 자리는
+  // `Number(p.margin) || 0`이었다. 못 읽은 증거금을 0으로, 음수 증거금은
+  // 더해서 세어 **가용 잔고가 부푼 채로 진입 수량을 계획했다.**
+  // 못 읽었으면 `null`이고, `planEntry`가 진입하지 않는다.
   let available: number | null = null;
   try {
     const { getPaperAccount } = await import('@/lib/engine/paperStore');
+    const { availableView } = await import('@/lib/engine/paperAvailable');
     const acct = await getPaperAccount(sb, uid);
-    const used = (Array.isArray(rows) ? rows : [])
-      .filter((r: any) => stillOpen.some(p => p.id === String(r.id)))
-      .reduce((a: number, p: any) => a + (Number(p.margin) || 0), 0);
-    const bal = Number(acct?.balance);
-    available = Number.isFinite(bal) ? bal - used : null;
+    const openRows = rows
+      .filter((r: any) => stillOpen.some(p => p.id === String(r.id)));
+    available = availableView(acct?.balance, openRows).available;
   } catch { available = null; }
 
   const { collectRegime } = await import('@/lib/risk/regimeCheck');
