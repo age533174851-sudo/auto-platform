@@ -2215,8 +2215,13 @@ export async function reconcilePendingOrders(
       const bf = await import('@/lib/exchanges/binanceFutures');
       const pr: any = await bf.getFuturesPositions(creds.apiKey, creds.apiSecret, creds.testnet);
       if (pr?.success) {
+        // `|| 0`을 두지 않는다. `getFuturesPositions`는 읽을 수 없는
+        // positionAmt를 `amount: NaN`으로 남겨 '모른다'를 전한다. 그것을
+        // 0으로 접으면 `pos_qty_before = 0`과 '변화 없음'이 되어, 주문
+        // 미발견과 합쳐 FAILED(재시도 열림)로 확정된다 (#439).
+        // NaN은 `resolveUnknown`의 positionReadable이 '교차 확인 불가'로 읽는다.
         posBySymbol = new Map(
-          (pr.positions as any[]).map((p: any) => [String(p.symbol).toUpperCase(), Number(p.amount) || 0]),
+          (pr.positions as any[]).map((p: any) => [String(p.symbol).toUpperCase(), Number(p.amount)]),
         );
       }
     } catch { posBySymbol = null; }   // null이면 교차 확인 불가로 취급된다
