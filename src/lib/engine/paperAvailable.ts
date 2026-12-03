@@ -24,7 +24,7 @@ export interface UsedMargin {
   /** 읽어낸 증거금 합계 */
   used: number;
   /**
-   * 못 읽은 줄 수. 0이 아니면 합계를 믿으면 안 된다.
+   * 못 읽었거나 더한 결과를 표현할 수 없는 줄 수. 0이 아니면 합계를 믿으면 안 된다.
    *
    * **목록 자체를 못 받은 경우도 여기 들어온다.** 예전에는 배열이 아니면
    * `{used: 0, unreadable: 0}`을 돌려줬다 — 즉 "조회 실패"가 "포지션 0건,
@@ -37,10 +37,31 @@ export interface UsedMargin {
   unreadable: number;
 }
 
+/**
+ * 숫자로 **읽는다** — 변환하지 않는다.
+ *
+ * `Number()` 는 너무 많은 것을 숫자로 만든다. 기준 SHA a8786a70 에서
+ * 직접 재면 이 파일의 머리말이 막겠다고 적은 두 가지가 그대로 뚫린다:
+ *
+ *   margin `[]` · `' \t'`      → `Number()` 가 0 → **미확인 0건**으로
+ *                                 세고 가용 잔고가 그만큼 커진다
+ *   margin `[500]` · `'0x10'`  → 500 · 16 을 **증거금으로 확정**
+ *   balance `[10000]` · `'0x2710'` → 10000 으로 확정
+ *   balance `' \t'` · `[]`      → 0 → 화면이 "돈이 없다"로 읽는다
+ *
+ * 이 값이 사이징 슬라이더의 분모다 — 주문 수량이 여기서 나온다. 그래서
+ * 숫자형과 **10진 문자열만** 받는다. 그 밖은 못 읽은 것이다.
+ */
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 function readNum(v: any): number | null {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!DECIMAL.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
 }
 
 /** 열린 포지션들이 물고 있는 증거금. 못 읽은 줄을 0으로 세지 않는다. */
@@ -53,7 +74,12 @@ export function usedMarginOf(positions: any): UsedMargin {
     const m = readNum(p?.margin);
     // 음수 증거금은 정상 값이 아니다 — 못 읽은 것으로 본다.
     if (m === null || m < 0) { unreadable += 1; continue; }
-    used += m;
+    const next = used + m;
+    // 개별 값이 유한해도 합계는 범위를 넘을 수 있다. Infinity를 정상 합계로
+    // 내보내면 가용 계산이 0으로 접혀 "돈이 없다"가 된다. 읽은 부분 합계는
+    // 보존하되, 기존 소비자들이 모름으로 차단하도록 미확인 줄로 센다.
+    if (!Number.isFinite(next)) { unreadable += 1; continue; }
+    used = next;
   }
   return { used, unreadable };
 }
