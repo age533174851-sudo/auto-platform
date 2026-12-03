@@ -144,7 +144,7 @@ const no = (reason: string, pullbackAtr: number | null = null): ScaleInDecision 
  * @param i.bars         최근 봉. 마지막이 현재 봉이다
  * @param i.atr          평균 변동폭. 되돌림을 재는 단위
  * @param i.trendUp      추세가 위인가. `null`이면 **들어가지 않는다**
- * @param i.filledSteps  이 포지션에서 이미 채운 분할 단계 수
+ * @param i.filledSteps  확인된 비음수 정수 단계 수. 최초 호출의 생략만 0이다.
  */
 export function wedomScaleIn(i: {
   bars?: Bar[] | null;
@@ -208,7 +208,10 @@ export function wedomScaleIn(i: {
     );
   }
 
-  const filled = Math.max(0, Math.floor(fin(i.filledSteps) ?? 0));
+  const filled = i.filledSteps === undefined ? 0 : i.filledSteps;
+  if (typeof filled !== 'number' || !Number.isSafeInteger(filled) || filled < 0) {
+    return no('이미 체결된 눌림 단계 수를 확인하지 못했습니다 — 단계 기록 복구 전 추가 진입하지 않습니다', pullbackAtr);
+  }
   if (filled >= sorted.length) {
     return no(`눌림 구간 ${filled}/${sorted.length}을 모두 채웠습니다 — 더 늘리지 않습니다`, pullbackAtr);
   }
