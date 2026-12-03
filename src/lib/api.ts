@@ -4,20 +4,24 @@
  * All calls go through /api/* internal routes.
  */
 
-export type DataStatus = 'live' | 'mixed' | 'mock' | 'error' | 'loading';
+import type {StockQuoteEvidence,StockQuoteStatus} from './markets/stockQuote';
+export type DataStatus = 'live' | 'mixed' | 'mock' | 'error' | 'loading' | StockQuoteStatus;
 
 export interface MarketRow {
   id:        string;
   nameKr:    string;
   nameEn:    string;
   sym:       string;
-  price:     number;
-  priceUsd:  number;
-  change24h: number;
-  volume24h: number;
+  price:     number | null;
+  priceUsd:  number | null;
+  change24h: number | null;
+  volume24h: number | null;
   category:  string;
   logo:      string;
-  status:    'live' | 'mock';
+  status:    'live' | 'mock' | StockQuoteStatus;
+  quote?: StockQuoteEvidence | null;
+  asOf?: string | null;
+  eligibleForPaper?: false;
 }
 
 export interface CalendarEvent {
@@ -94,7 +98,7 @@ export async function getCryptoData(ids?: string[]): Promise<{ data: MarketRow[]
 export async function getStocksData(ids?: string[]): Promise<{ data: MarketRow[]; status: DataStatus }> {
   const q = ids?.length ? `?ids=${ids.join(',')}` : '';
   const res = await api<any>(`/api/stocks${q}`);
-  return { data: res?.data ?? [], status: res?.status ?? 'mock' };
+  return { data: res?.data ?? [], status: res?.status ?? 'unavailable' };
 }
 
 export async function getFxRates(): Promise<{ rates: Record<string,number>; status: DataStatus }> {
