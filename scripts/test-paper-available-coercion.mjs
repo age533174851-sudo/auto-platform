@@ -98,3 +98,21 @@ test('대조군: 여러 줄 중 하나만 못 읽어도 합계를 믿지 않는�
   assert.equal(v.available, null);
   assert.match(v.unknownReason ?? '', /1건/);
 });
+
+test('각 증거금이 유한해도 합산 범위를 넘으면 가용 0으로 확정하지 않는다', () => {
+  for (const margin of [Number.MAX_VALUE, String(Number.MAX_VALUE)]) {
+    const rows = [{ margin }, { margin }, { margin: 10 }];
+    const used = usedMarginOf(rows);
+    assert.ok(Number.isFinite(used.used), '읽어낸 부분 합계에 Infinity를 내보내지 않는다');
+    assert.ok(used.unreadable > 0, '합산을 확인하지 못한 것도 소비자가 알아야 한다');
+    assert.equal(availableBalance(10000, used), null);
+    const view = availableView(10000, rows);
+    assert.equal(view.available, null);
+    assert.equal(view.usedMargin, null);
+    assert.ok(view.unknownReason);
+  }
+  // 큰 금액 하나를 읽는 것과 합산이 범위를 넘는 것은 다르다.
+  assert.deepEqual(usedMarginOf([{ margin: Number.MAX_VALUE }]),
+    { used: Number.MAX_VALUE, unreadable: 0 });
+  assert.equal(availableView(10000, [{ margin: Number.MAX_VALUE }]).available, 0);
+});

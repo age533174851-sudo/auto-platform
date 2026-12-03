@@ -24,7 +24,7 @@ export interface UsedMargin {
   /** 읽어낸 증거금 합계 */
   used: number;
   /**
-   * 못 읽은 줄 수. 0이 아니면 합계를 믿으면 안 된다.
+   * 못 읽었거나 더한 결과를 표현할 수 없는 줄 수. 0이 아니면 합계를 믿으면 안 된다.
    *
    * **목록 자체를 못 받은 경우도 여기 들어온다.** 예전에는 배열이 아니면
    * `{used: 0, unreadable: 0}`을 돌려줬다 — 즉 "조회 실패"가 "포지션 0건,
@@ -74,7 +74,12 @@ export function usedMarginOf(positions: any): UsedMargin {
     const m = readNum(p?.margin);
     // 음수 증거금은 정상 값이 아니다 — 못 읽은 것으로 본다.
     if (m === null || m < 0) { unreadable += 1; continue; }
-    used += m;
+    const next = used + m;
+    // 개별 값이 유한해도 합계는 범위를 넘을 수 있다. Infinity를 정상 합계로
+    // 내보내면 가용 계산이 0으로 접혀 "돈이 없다"가 된다. 읽은 부분 합계는
+    // 보존하되, 기존 소비자들이 모름으로 차단하도록 미확인 줄로 센다.
+    if (!Number.isFinite(next)) { unreadable += 1; continue; }
+    used = next;
   }
   return { used, unreadable };
 }
