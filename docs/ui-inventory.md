@@ -11,9 +11,9 @@
 
 | | 수 |
 |---|--:|
-| **실제 화면 (SCREEN_INDEX)** | 68 |
+| **실제 화면 (SCREEN_INDEX)** | 70 |
 | 들여다본 화면 (SURVEYED) | 6 |
-| 존재만 확인 (LISTED_ONLY) | 62 |
+| 존재만 확인 (LISTED_ONLY) | 64 |
 | 조사한 것 중 이관 완료 / 일부 / 미이관 | 2 / 1 / 3 |
 | primitive (있음 / 중복 / 없음 / 옛방식 / 제안) | 10 / 3 / 6 / 2 / 2 |
 | 네비게이션 정의 위치 | 3 |
@@ -89,6 +89,7 @@
 | **시즌전략** `season` | `tab:season` | MENU · MTABS · SWITCH | 목록만 | `UNSURVEYED` |
 | **계절성 분석** `seasonality` | `tab:seasonality` | MTABS · SWITCH | 목록만 | `UNSURVEYED` |
 | **소셜** `social` | `tab:social` | MENU · MTABS · SWITCH | 목록만 | `UNSURVEYED` |
+| **피드백·문의** `feedback` | `tab:feedback` | MENU · MTABS · SWITCH | 목록만 | `UNSURVEYED` |
 | **구독** `subscription` | `tab:subscription` | MTABS · SWITCH | 목록만 | `UNSURVEYED` |
 | **손익·세금** `tax` | `tab:tax` | MTABS · SWITCH | 목록만 | `UNSURVEYED` |
 | **TradFi** `tradfi` | `tab:tradfi` | MTABS · SWITCH | 목록만 | `UNSURVEYED` |
@@ -96,6 +97,7 @@
 | **WUNDER봇** `wunder` | `tab:wunder` | MTABS · SWITCH | 목록만 | `UNSURVEYED` |
 | **터미널** `terminal` | `/terminal` | ROUTE | 목록만 | `UNSURVEYED` |
 | **관리자** `admin` | `/admin` | ROUTE | 목록만 | `UNSURVEYED` |
+| **지원팀 문의 답변** `feedback_staff` | `/support/staff` | ROUTE | 목록만 | `UNSURVEYED` |
 | **차트 (전용 라우트)** `route_chart` | `/chart` | ROUTE | 목록만 | `UNSURVEYED` |
 | **개발자** `developer` | `/developer` | ROUTE | 목록만 | `UNSURVEYED` |
 | **로그인** `auth` | `/auth` | ROUTE | 목록만 | `UNSURVEYED` |
@@ -119,6 +121,7 @@
 - **`menu_hub`** — **어떤 메뉴에도 없다.** 코드에서만 갈 수 있는 화면이다 — 사용자가 스스로 찾아갈 방법이 없다
 - **`terminal`** — 주문을 직접 내는 화면 (`terminal-order-path` 결정). Inventory 완료 전에는 이관을 시작하지 않는다
 - **`admin`** — 일반 사용자 화면 목록에 넣지 않는다
+- **`feedback_staff`** — 기존 관리자 대시보드에서 진입 · 서버 관리자 역할 검증
 - **`route_chart`** — 탭의 `chart`와 이름이 같지만 다른 화면이다
 - **`auth`** — **키·시크릿을 화면에 남기지 않는다**
 - **`auth_callback`** — 사용자가 머무는 화면이 아니라 거쳐 가는 자리다

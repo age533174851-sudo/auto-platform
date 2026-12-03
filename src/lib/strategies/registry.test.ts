@@ -56,13 +56,12 @@ export function runStrategyRegistryTests() {
 
   console.log('[전략 목록 — 환경별로 고를 수 있는 것]');
 
-  test('테스트넷 목록과 실전 목록이 다르다', () => {
+  test('검증 증거가 연결되지 않은 내장 전략은 TESTNET까지만 연다', () => {
     const t = runnableStrategies('TESTNET').map(s => s.id);
     const l = runnableStrategies('LIVE').map(s => s.id);
-    assert(t.includes('daily-ladder'), '지금 도는 전략이 테스트넷 목록에 없다');
-    assert(l.includes('daily-ladder'), '지금 도는 전략이 실전 목록에 없다');
-    // 분봉 돌파는 스케줄된 적이 없어 실전을 닫아 뒀다.
+    assert(t.includes('daily-ladder'), '계단식 전략이 테스트넷 목록에 없다');
     assert(t.includes('scalp'), '분봉 돌파가 테스트넷 목록에 없다');
+    assert(!l.includes('daily-ladder'), 'OOS/PAPER 증거가 없는 계단식 전략이 실전 목록에 있다');
     assert(!l.includes('scalp'), '실행 이력이 없는 전략이 실전 목록에 있다');
   });
 
@@ -77,10 +76,12 @@ export function runStrategyRegistryTests() {
     }
   });
 
-  test('실전에서 안 여는 전략은 실전에서 막는다', () => {
-    const r = resolveStrategy({ id: 'scalp', env: 'LIVE' });
-    eq(r.ok, false); eq(r.code, 'ENV_NOT_READY');
-    assert(r.spec != null, '막아도 어떤 전략이었는지는 알려 줘야 한다');
+  test('실전 검증이 끝나지 않은 내장 전략은 LIVE에서 막는다', () => {
+    for (const id of ['daily-ladder', 'scalp']) {
+      const r = resolveStrategy({ id, env: 'LIVE' });
+      eq(r.ok, false, id); eq(r.code, 'ENV_NOT_READY', id);
+      assert(r.spec != null, '막아도 어떤 전략이었는지는 알려 줘야 한다');
+    }
   });
 
   test('테스트넷에서는 통과한다', () => {
@@ -118,12 +119,52 @@ export function runStrategyRegistryTests() {
     eq(strategyIdOfRow({}), LEGACY_STRATEGY_ID);
     eq(strategyIdOfRow({ strategy_id: null }), LEGACY_STRATEGY_ID);
     eq(strategyIdOfRow(null), LEGACY_STRATEGY_ID);
-    // 모르는 값도 옛 줄로 본다 — 여기서 실행을 막는 것은 resolveStrategy의 일이다.
-    eq(strategyIdOfRow({ strategy_id: 'nope' }), LEGACY_STRATEGY_ID);
+    eq(strategyIdOfRow({ strategy_id: '   ' }), LEGACY_STRATEGY_ID);   // 공백만 = 비어 있음
   });
 
   test('적혀 있으면 그대로 읽는다', () => {
     eq(strategyIdOfRow({ strategy_id: 'scalp' }), 'scalp');
+  });
+
+  // ★ 여기 있던 단정 하나가 fail-open 이었다
+  // ─────────────────────────────────────────
+  // 예전 단정:
+  //     eq(strategyIdOfRow({ strategy_id: 'nope' }), LEGACY_STRATEGY_ID);
+  //     // 주석: "여기서 실행을 막는 것은 resolveStrategy의 일이다"
+  //
+  // 그런데 값을 먼저 'daily-ladder' 로 바꿔 버리니 resolveStrategy 는
+  // **막을 기회를 한 번도 못 가졌다.** 기준 SHA 308365d3 실측:
+  //
+  //   strategy_id = 'nope'      -> strategyIdOfRow=daily-ladder  resolveStrategy: OK 실행됨 → 일봉 계단식
+  //   strategy_id = 'user:abc'  -> strategyIdOfRow=daily-ladder  resolveStrategy: OK 실행됨 → 일봉 계단식
+  //
+  // 사용자가 고르지 않은 전략이 그 계좌에서 도는 것이다 —
+  // resolveStrategy 가 제 메시지에 적어 둔 바로 그 일이.
+
+  test('★ 적혀 있는데 모르는 값이면 기본 전략으로 바꿔 치지 않는다', () => {
+    eq(strategyIdOfRow({ strategy_id: 'nope' }), 'nope');
+    eq(strategyIdOfRow({ strategy_id: 'user:abc' }), 'user:abc');
+    assert(strategyIdOfRow({ strategy_id: 'nope' }) !== LEGACY_STRATEGY_ID,
+      '모르는 값을 계단식으로 바꿔 쳤다');
+  });
+
+  test('★ 그 값은 resolveStrategy 가 UNKNOWN_STRATEGY 로 막는다 (끝까지 확인)', () => {
+    for (const id of ['nope', 'user:abc', 'daily-laddr']) {
+      const r = resolveStrategy({ id: strategyIdOfRow({ strategy_id: id }), env: 'TESTNET' });
+      eq(r.ok, false);
+      eq(r.code, 'UNKNOWN_STRATEGY');
+      assert(r.spec == null, `${id} 가 어떤 전략으로 풀렸다`);
+    }
+  });
+
+  test('★ 옛 줄과 아는 전략은 그대로 돈다 (대조군)', () => {
+    // 막는 범위를 "적혀 있는데 모르는 값" 하나로 좁혔다는 증거.
+    const legacy = resolveStrategy({ id: strategyIdOfRow({}), env: 'TESTNET' });
+    eq(legacy.ok, true);
+    eq(legacy.spec!.id, LEGACY_STRATEGY_ID);
+    const scalp = resolveStrategy({ id: strategyIdOfRow({ strategy_id: 'scalp' }), env: 'TESTNET' });
+    eq(scalp.ok, true);
+    eq(scalp.spec!.id, 'scalp');
   });
 
   console.log('[평가 결과 — 관망은 실패가 아니다]');

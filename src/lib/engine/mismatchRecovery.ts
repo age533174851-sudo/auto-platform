@@ -26,7 +26,7 @@
 //
 // 그래서 둘로 나눈다: **더하는 복구는 자동, 지우는 복구는 확인.**
 
-import type { Mismatch, MismatchCode } from './stateReconcile';
+import { positionSymbolKey, type Mismatch, type MismatchCode } from './stateReconcile';
 
 export type RecoveryAction =
   /** 미확정 주문을 거래소와 대조해 확정한다 */
@@ -127,6 +127,20 @@ const RULES: Record<MismatchCode, Rule> = {
     why: '부분 체결이나 부분 청산이 앱에 반영되지 않았습니다 — 거래소 수량이 사실입니다',
     safeToAutomate: true, destructive: false,
   },
+  // 한쪽 수량을 읽지 못했다. **들여올 값이 없다** — QTY_DIFFERS처럼
+  // 거래소 값을 자동으로 쓰면 NaN이 장부에 들어간다. 기준도 정할 수 없다.
+  POSITION_QTY_UNKNOWN: {
+    authority: 'UNKNOWN', action: 'MANUAL_ONLY',
+    label: '거래소에서 확인',
+    why: '포지션 수량을 읽지 못했습니다 — 노출을 모르는 채로 맞추거나 들여오지 않습니다',
+    safeToAutomate: false, destructive: false,
+  },
+  POSITION_SNAPSHOT_AMBIGUOUS: {
+    authority: 'UNKNOWN', action: 'MANUAL_ONLY',
+    label: '스냅샷 재조회 필요',
+    why: '중복 거래소 행 또는 서로 다른 앱 슬롯 설정이 있습니다 — 재조회·장부 대조 없이 한 값을 선택하거나 보호 주문을 바꾸지 않습니다',
+    safeToAutomate: false, destructive: false,
+  },
   LEVERAGE_DIFFERS: {
     authority: 'EXCHANGE', action: 'SYNC_LEVERAGE',
     label: '배율 맞추기',
@@ -213,9 +227,17 @@ export interface RecoveryPlan {
  * 급한 것부터 정렬한다. 보호 없는 포지션이 잔고 차이 뒤에 묻히면 안 된다.
  */
 export function recoveryPlan(mismatches: Mismatch[] | null | undefined): RecoveryPlan {
-  const steps = (Array.isArray(mismatches) ? mismatches : [])
+  const list=Array.isArray(mismatches)?mismatches:[];
+  const ambiguous=list.filter(m=>m.code==='POSITION_SNAPSHOT_AMBIGUOUS');
+  const unscoped=ambiguous.some(m=>!positionSymbolKey(m.symbol??''));
+  const ambiguousSymbols=new Set(ambiguous.map(m=>positionSymbolKey(m.symbol??'')).filter(Boolean));
+  const steps = list
     .map(recoveryStepOf)
     .filter(Boolean) as RecoveryStep[];
+  // Other diagnostics on an ambiguous symbol are not independent permission
+  // to adopt quantities, sync settings or replace protection. Other symbols run.
+  // Without a symbol there is no known safe scope for an automatic mutation.
+  for(const st of steps)if(unscoped||ambiguousSymbols.has(positionSymbolKey(st.symbol)))st.safeToAutomate=false;
 
   const rank = (st: RecoveryStep) =>
     (st.action === 'ATTACH_STOP' ? 0

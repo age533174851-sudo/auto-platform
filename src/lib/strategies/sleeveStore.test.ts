@@ -11,7 +11,8 @@
 //  4. jsonb에 섞인 문자열 하나가 NaN을 만들어, 비교가 조용히 통과하는 것
 import { test, assert, eq } from '../../test/harness';
 import {
-  recordOf, rowOf, positionsOf, avgPricesOf, stageOf, checkOwnership, type SleeveLoad,
+  recordOf, rowOf, positionsOf, avgPricesOf, stageOf, checkOwnership,
+  unreadablePositionsOf, type SleeveLoad,
 } from './sleeveStore';
 
 const row = (over: any = {}) => ({
@@ -182,5 +183,104 @@ export function runSleeveStoreTests() {
     // 그 포지션은 평균가를 모르고, 그 청산은 손익이 안 적힌다.
     const r = recordOf(row({ cost_basis: undefined }))!;
     eq(Object.keys(r.state.avgPrices!).length, 0);
+  });
+
+  // ── 못 읽은 수량을 '없음'으로 적지 않는다 ────────────────────
+  //
+  // `positionsOf`는 읽지 못한 수량의 심볼을 **통째로 버렸다.** NaN을
+  // 막으려는 것이었고 그건 맞지만, 그 바람에 "들고 있는데 얼마인지
+  // 모른다"가 "안 들고 있다"가 되었다. 기준 SHA a5f8233d 에서 재면:
+  //
+  //   positions: { BTCUSDT: null } → positionsOf → {}
+  //   checkOwnership(청산) → "갖고 있지 않습니다 — 거래소에 포지션이
+  //                           있어도 남의 것입니다"   ← 거짓이다
+  //   rowOf(...).positions → {}    ← 저장하면 영구히 지워진다
+
+  test('수량을 못 읽은 심볼을 따로 센다', () => {
+    eq(unreadablePositionsOf({ BTCUSDT: null, ETHUSDT: 2 }).join(','), 'BTCUSDT');
+    eq(unreadablePositionsOf({ BTCUSDT: 'half' }).join(','), 'BTCUSDT');
+    eq(unreadablePositionsOf({ BTCUSDT: true }).join(','), 'BTCUSDT');
+  });
+
+  test('읽은 0은 못 읽은 것이 아니다', () => {
+    // 0은 "안 들고 있다"다 — 지금처럼 버리지만 모름으로 세지 않는다.
+    eq(unreadablePositionsOf({ BTCUSDT: 0 }).length, 0);
+    eq(Object.keys(positionsOf({ BTCUSDT: 0 })).length, 0);
+  });
+
+  test('못 읽은 수량은 숫자 맵에 섞이지 않는다 — NaN 방지는 그대로', () => {
+    const r = recordOf(row({ positions: { BTCUSDT: null, ETHUSDT: 2 } }))!;
+    eq(Object.keys(r.state.positions).join(','), 'ETHUSDT');
+    for (const v of Object.values(r.state.positions)) assert(Number.isFinite(v), 'NaN이 섞였다');
+    eq((r.state.unreadablePositions ?? []).join(','), 'BTCUSDT');
+  });
+
+  test('청산 소유권: 못 읽은 수량을 "갖고 있지 않다"고 적지 않는다', () => {
+    const r = recordOf(row({ positions: { BTCUSDT: null } }))!;
+    const v = checkOwnership(loadOf({ records: [r] }), r.spec.id, 'BTCUSDT', 0.5);
+    // 막는 것은 그대로다 — 모르는 위에서 남의 포지션을 닫지 않는다.
+    eq(v.allowed, false);
+    eq(v.enforced, true);
+    eq(v.ownedQty, null, '모르는 수량을 0으로 적었다');
+    assert(/읽지 못했습니다/.test(v.reason), `모름이라고 적지 않았다: ${v.reason}`);
+    assert(!/갖고 있지 않습니다/.test(v.reason), `없다고 단정했다: ${v.reason}`);
+  });
+
+  test('저장할 때 못 읽은 보유를 지우지 않는다', () => {
+    const r = recordOf(row({ positions: { BTCUSDT: null, ETHUSDT: 2 } }))!;
+    const back = rowOf(r).positions as any;
+    eq(back.ETHUSDT, 2);
+    assert('BTCUSDT' in back, '못 읽은 보유가 저장에서 사라졌다');
+    eq(back.BTCUSDT, null, '원래 값을 그대로 돌려줘야 한다 — 지어내지 않는다');
+  });
+
+  test('대조군: 정상 수량은 그대로 읽고 쓴다', () => {
+    const r = recordOf(row({ positions: { BTCUSDT: 0.6 } }))!;
+    eq(r.state.positions.BTCUSDT, 0.6);
+    eq((r.state.unreadablePositions ?? []).length, 0);
+    eq((rowOf(r).positions as any).BTCUSDT, 0.6);
+    const v = checkOwnership(loadOf({ records: [r] }), r.spec.id, 'BTCUSDT', 0.5);
+    eq(v.allowed, true);
+    eq(v.ownedQty, 0.6);
+  });
+
+  test('공백·배열·16진수 수량은 저장·재조회 뒤에도 미확인 소유로 남는다', () => {
+    for (const bad of [' \t', [], [0.6], '0x1', {}]) {
+      const r = recordOf(row({ positions: { BTCUSDT: bad, ETHUSDT: 2 } }))!;
+      const saved = JSON.parse(JSON.stringify(rowOf(r)));
+      assert(Object.prototype.hasOwnProperty.call(saved.positions, 'BTCUSDT'), '미확인 심볼이 저장에서 삭제됐다');
+      eq(JSON.stringify(saved.positions.BTCUSDT), JSON.stringify(bad));
+      const again = recordOf(saved)!;
+      const verdict = checkOwnership(loadOf({ records: [again] }), r.spec.id, 'BTCUSDT', 0.5);
+      eq(verdict.allowed, false, '잘못된 수량을 소유로 확정했다');
+      eq(verdict.ownedQty, null);
+      eq(again.state.positions.ETHUSDT, 2, '다른 심볼은 보존한다');
+    }
+  });
+
+  test('정상 십진 수량·짧은 소수·지수 문자열과 실제 0은 계속 읽는다', () => {
+    for (const value of [0.6, -0.6, '0.6', '-0.6', '.6', '+0.6', '6e-1']) {
+      const r = recordOf(row({ positions: { BTCUSDT: value } }))!;
+      const verdict = checkOwnership(loadOf({ records: [r] }), r.spec.id, 'BTCUSDT', 0.5);
+      eq(verdict.allowed, true);
+      eq(verdict.ownedQty, 0.6);
+      eq((r.state.unreadablePositions ?? []).length, 0);
+    }
+    const zero = recordOf(row({ positions: { BTCUSDT: 0 } }))!;
+    eq((zero.state.unreadablePositions ?? []).length, 0);
+    eq(checkOwnership(loadOf({ records: [zero] }), zero.spec.id, 'BTCUSDT', 0.5).ownedQty, 0);
+  });
+
+  test('평균가도 같은 판정이다 — 배열·16진수는 가격이 아니다', () => {
+    // 수량만 고치면 `[100]` 이 평균가 100 으로 확정되고, 그 평균가로 낸
+    // 청산 손익이 낙폭이 되어 계좌를 멈춘다.
+    for (const p of [[100], '0x10', ' \t', {}, true] as any[]) {
+      eq(Object.keys(avgPricesOf({ BTCUSDT: p })).length, 0,
+        `${JSON.stringify(p)} 를 가격으로 읽었다`);
+    }
+    // 대조군 — 숫자와 10진 문자열은 그대로 읽는다
+    eq(avgPricesOf({ BTCUSDT: 62000 }).BTCUSDT, 62000);
+    eq(avgPricesOf({ BTCUSDT: '62000' }).BTCUSDT, 62000);
+    eq(avgPricesOf({ BTCUSDT: ' 62000.5 ' }).BTCUSDT, 62000.5);
   });
 }

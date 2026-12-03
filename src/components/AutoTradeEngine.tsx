@@ -128,6 +128,38 @@ export default function AutoTradeEngine() {
 
             // 시그널 발생?
             if (!evaluation.allPass) {
+              // ★ 영원히 안 걸리는 전략은 **반드시** 남긴다.
+              //
+              // 아래 분기는 `passCount > 0` 일 때만 로그를 남긴다. 그런데
+              // 엔진이 모르는 지표(MACD·볼린저밴드 등)를 고른 전략은
+              // passCount 가 **언제나 0** 이라 로그조차 안 남았다. 화면에
+              // 아무것도 안 뜨니 사용자는 "조건이 아직 안 맞았나 보다"
+              // 하고 기다린다 — 기다려도 영원히 안 걸린다.
+              const blockers: string[] = evaluation.unsupported ?? [];
+              if (evaluation.neverPasses && blockers.length > 0) {
+                const note = (evaluation.details ?? [])
+                  .find((d: any) => d?.verdict === 'UNSUPPORTED' && d?.note)?.note;
+                saveLog({
+                  id:           `log-${Date.now()}-${strat.id.slice(-6)}`,
+                  strategyId:   strat.id,
+                  strategyName: strat.name,
+                  asset:        strat.asset,
+                  timeframe:    strat.timeframe,
+                  action:       strat.action,
+                  // 'skipped'(이번엔 안 맞음)가 아니다. 이건 **막힌** 것이다.
+                  status:       'blocked',
+                  at:           Date.now(),
+                  mode:         strat.mode,
+                  conditionsAll:  evaluation.details.length,
+                  conditionsPass: evaluation.passCount,
+                  conditionDetails: evaluation.details,
+                  indicators:    snapshot,
+                  reason:        `이 전략은 지금 설정으로는 걸리지 않습니다 — ${blockers.join(', ')}`
+                               + (note ? ` · ${note}` : ''),
+                });
+                continue;
+              }
+
               // skipped 로그는 너무 많이 쌓이지 않게 — 매 평가마다는 X, 
               // 조건이 1개라도 통과한 경우만 기록 (관찰용)
               if (evaluation.passCount > 0) {
@@ -145,7 +177,9 @@ export default function AutoTradeEngine() {
                   conditionsPass: evaluation.passCount,
                   conditionDetails: evaluation.details,
                   indicators:    snapshot,
-                  reason:        `조건 ${evaluation.passCount}/${evaluation.details.length} 통과`,
+                  reason:        `조건 ${evaluation.passCount}/${evaluation.details.length} 통과`
+                               + ((evaluation.dataMissing ?? []).length
+                                   ? ` · 봉 부족으로 못 본 지표: ${evaluation.dataMissing.join(', ')}` : ''),
                 };
                 saveLog(log);
               }
@@ -191,7 +225,7 @@ export default function AutoTradeEngine() {
             // 시장상태(레짐) 게이트 — 나쁜 장에서 진입 차단
             if (strat.marketFilter && strat.marketFilter !== 'any' && snapshot.ema20 && snapshot.ema60 && price) {
               try {
-                const { regimeAllowsEntry } = await import('@/lib/risk/regime');
+                const { regimeAllowsEntry, regimeFromSnapshot } = await import('@/lib/risk/regime');
                 // 국면을 **손으로 만들지 않는다.**
                 //
                 // 예전에는 여기서 detectRegime의 계산식을 복사해 객체를 조립했다.
@@ -199,25 +233,13 @@ export default function AutoTradeEngine() {
                 // detectRegime에 '봉이 모자라면 판정하지 않는다'를 넣었을 때
                 // 이 조립본은 그 검사를 통째로 비껴갔다. `allowEntry: true`가
                 // 상수로 박혀 있었으므로 계산이 무엇이든 허용이었다.
-                const ema20 = snapshot.ema20, ema60 = snapshot.ema60;
-                const volPct = snapshot.atr && price ? (snapshot.atr / price) * 100 : 0;
-                const gap = ((ema20 - ema60) / ema60) * 100;
-                const pricePos = ((price - ema60) / ema60) * 100;
-                const trendScore = Math.max(-100, Math.min(100, gap * 8 + pricePos * 2));
-                const trend = trendScore > 12 ? 'uptrend' : trendScore < -12 ? 'downtrend' : 'sideways';
-                const volatility = volPct >= 4 ? 'high_vol' : volPct < 1.2 ? 'low_vol' : 'normal_vol';
-                // 이 화면은 봉 배열이 아니라 스냅샷(ema20/ema60/atr)을 갖고 있어
-                // detectRegime을 그대로 부를 수 없다. 대신 그 값들이 **실제로
-                // 계산된 것**임을 확인했을 때만 dataOk를 켠다 — 위 if 조건이
-                // ema20·ema60·price가 모두 있음을 이미 보장한다.
-                const regime = {
-                  trend: trend as any, volatility: volatility as any,
-                  label: '', trendScore, volPct, recommendation: '', allowEntry: true,
-                  dataOk: Number.isFinite(ema20) && Number.isFinite(ema60) && Number.isFinite(price)
-                          && ema60 !== 0,
-                  bars: 0,
-                  dataReason: '스냅샷 기반 판정 (봉 배열 없음)',
-                };
+                //
+                // 이 화면은 봉 배열이 아니라 스냅샷(ema20/ema60/atr)을 갖고
+                // 있어 detectRegime을 그대로 부를 수 없다. 그래서 같은
+                // 판정식을 쓰는 스냅샷 입구를 부른다.
+                const regime = regimeFromSnapshot({
+                  price, ema20: snapshot.ema20, ema60: snapshot.ema60, atr: snapshot.atr,
+                });
                 const gate = regimeAllowsEntry(regime, strat.action, strat.marketFilter);
                 if (!gate.allowed) {
                   saveLog({

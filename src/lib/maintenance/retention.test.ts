@@ -8,7 +8,7 @@
 //  4. 거부된 규칙을 조용히 빼서 왜 안 지워졌는지 모르게 하는 것
 import { test, assert, eq } from '../../test/harness';
 import {
-  planCleanup, checkDeleteSize, DEFAULT_RULES,
+  planCleanup, checkDeleteSize, readExactCount, DEFAULT_RULES,
   MIN_RETENTION_DAYS, MAX_DELETE_PER_RUN,
 } from './retention';
 
@@ -127,9 +127,40 @@ export function runRetentionTests() {
     eq(checkDeleteSize(50, 100).ok, true);
   });
 
-  test('전체 개수를 모르면 개수 상한만 본다', () => {
-    // total=0은 '표가 비었다'일 수도 '못 셌다'일 수도 있다.
-    // 그때 전체 삭제 검사를 걸면 정상 정리까지 막힌다.
-    eq(checkDeleteSize(10, 0).ok, true);
+  // #448 — 전체 개수를 못 센 것(null)과 실제 0건을 가른다.
+  // 예전에는 못 센 것을 0으로 넘겨 '표 전체 삭제' 검사가 꺼진 채
+  // 최대 5000건까지 지웠다. 실제 전체가 10건이면 표가 비워진다.
+  test('전체 개수를 못 셌으면 지우지 않는다 (null·NaN·음수)', () => {
+    for (const total of [null, NaN, -1, Infinity]) {
+      const r = checkDeleteSize(10, total);
+      eq(r.ok, false, `total=${total}에서 삭제가 통과했다`);
+      assert(r.reason.includes('전체 개수'), r.reason);
+    }
+  });
+
+  test('대상은 있는데 전체가 0건이면 읽기가 어긋난 것 — 지우지 않는다', () => {
+    eq(checkDeleteSize(10, 0).ok, false);
+  });
+
+  test('전체 개수를 못 셌어도 지울 것이 0건이면 할 일 없음으로 통과', () => {
+    eq(checkDeleteSize(0, null).ok, true);
+  });
+
+  console.log('[데이터 정리 — 개수 응답 읽기]');
+
+  test('정상 개수만 숫자로 읽는다', () => {
+    eq(readExactCount({ error: null, count: 12 }), 12);
+    eq(readExactCount({ error: null, count: 0 }), 0);
+  });
+
+  test('오류·count 없음·이상한 값은 0이 아니라 null', () => {
+    eq(readExactCount({ error: { message: 'x' }, count: 12 }), null);
+    eq(readExactCount({ error: null, count: null }), null);
+    eq(readExactCount({ error: null }), null);
+    eq(readExactCount({ error: null, count: -3 }), null);
+    eq(readExactCount({ error: null, count: 1.5 }), null);
+    eq(readExactCount({ error: null, count: 'abc' }), null);
+    eq(readExactCount(null), null);
+    eq(readExactCount(undefined), null);
   });
 }
