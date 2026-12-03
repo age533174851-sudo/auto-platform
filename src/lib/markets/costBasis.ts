@@ -18,7 +18,8 @@
 // ──────
 // 매수 수수료를 코인으로 냈으면 **받은 수량이 그만큼 줄어든다.**
 // 이걸 무시하면 보유 수량이 실제보다 많게 잡히고, 그 수량으로 매도를
-// 걸면 거부된다. 매도 수수료는 보통 견적통화라 실현손익에서 뺀다.
+// 걸면 거부된다. 매도 수수료가 기초자산이면 별도 출고로 원가를 소비하고,
+// 견적통화이면 실현손익에서 뺀다.
 
 export interface SpotTrade {
   isBuyer: boolean;
@@ -63,11 +64,16 @@ export function computeCostBasis(trades: SpotTrade[]): SpotCostBasis {
       const avg = qty > 0 ? cost / qty : 0;
       // 보유보다 많이 팔린 기록이 있어도(이체 등) 원가는 보유분까지만 인식한다
       const sold = Math.min(t.qty, qty);
+      // 기초자산 수수료는 매도 수량과 별도의 출고다. 알고 있는 보유분의
+      // 원가만 배분한다 — 체결 내역에 없는 입고 원가는 만들어내지 않는다.
+      const baseFeeQty = t.commissionAsset === t.baseAsset
+        ? Math.min(Math.max(c, 0), Math.max(qty - sold, 0)) : 0;
       realized += sold * (t.price - avg);
       // 매도 수수료는 보통 견적통화(USDT)로 낸다
       if (t.commissionAsset !== t.baseAsset) realized -= c;
-      cost -= sold * avg;
-      qty -= sold;
+      realized -= baseFeeQty * avg;
+      cost -= (sold + baseFeeQty) * avg;
+      qty -= sold + baseFeeQty;
       // 부동소수점 찌꺼기가 남으면 "0.0000000001개 보유"가 된다
       if (qty < 1e-12) { qty = 0; cost = 0; }
     }
