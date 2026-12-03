@@ -224,4 +224,156 @@ export function runPortfolioReturnsTests() {
     const b = pnlBreakdown({ realized: 100, unrealized: 0, fees: 210, funding: 90 });
     eq(b.afterCost, -200);
   });
+
+  // ── 못 읽은 입출금을 0으로 두지 않는다 ─────────────────────
+  //
+  // 이 파일의 머리말에 적힌 예시가 그대로 깨진다. 기준 SHA a5f8233d:
+  //
+  //   정상                      TWR  −1.00%
+  //   2월 입금(900만)을 못 읽음  TWR +989.00%  · reason ""
+  //
+  // `undefined` · `'nine million'` · `true` · `[]` · `{}` · `null` 전부
+  // 같은 989% 를 낸다. `Period.flow` 는 **필수** 필드이므로 "입출금 없음"은
+  // 0 으로 적어야 하고, 적히지 않은 것은 모르는 것이다.
+
+  test('입출금을 못 읽으면 수익률을 내지 않는다 — 입금이 수익이 된다', () => {
+    const head = { startValue: 1_000_000, flow: 0, endValue: 900_000, label: '1월' };
+    for (const bad of [undefined, 'nine million', true, [], {}, null, NaN]) {
+      const r = timeWeightedReturn([
+        head,
+        { startValue: 900_000, flow: bad as any, endValue: 10_890_000, label: '2월' },
+      ]);
+      eq(r.pct, null, `flow=${JSON.stringify(bad) ?? 'undefined'} 에서 ${r.pct}% 를 냈다`);
+      assert(/2월/.test(r.reason), `어느 구간인지 안 적었다: ${r.reason}`);
+      assert(/읽지 못/.test(r.reason), r.reason);
+    }
+  });
+
+  test('대조군: 머리말의 예시는 그대로 −1.00% 다', () => {
+    const r = timeWeightedReturn([
+      { startValue: 1_000_000, flow: 0, endValue: 900_000, label: '1월' },
+      { startValue: 900_000, flow: 9_000_000, endValue: 10_890_000, label: '2월' },
+    ]);
+    close(r.pct!, -1, 0.001);
+    eq(r.periods, 2);
+    // 0 은 "입출금 없음"이고 값이다 — 모름으로 바꾸지 않는다.
+    close(timeWeightedReturn([{ startValue: 100, flow: 0, endValue: 110 }]).pct!, 10, 0.001);
+    // 문자열 숫자는 읽는다 (기존 계약)
+    close(timeWeightedReturn([{ startValue: 100, flow: '10' as any, endValue: 121 }]).pct!, 10, 0.001);
+  });
+
+  test('못 읽은 현금흐름을 버리고 답을 내지 않는다', () => {
+    // 버리면 남은 것만으로 푼 답이 '완성된 답'처럼 나온다 (#931 과 같은 족속).
+    const D = (d: number) => Date.UTC(2026, 0, d);
+    const full = [
+      { atMs: D(1), amount: -1_000_000, label: '1월 입금' },
+      { atMs: D(32), amount: -9_000_000, label: '2월 입금' },
+      { atMs: D(60), amount: 10_890_000, label: '현재 평가액' },
+    ];
+    assert(moneyWeightedReturn(full).pct != null, '정상 입력이 막혔다');
+
+    const noAmount = full.map((f, i) => i === 1 ? { ...f, amount: 'nine million' as any } : f);
+    const a = moneyWeightedReturn(noAmount);
+    eq(a.pct, null);
+    assert(/읽지 못/.test(a.reason), a.reason);
+
+    const noTime = full.map((f, i) => i === 0 ? { ...f, atMs: 'yesterday' as any } : f);
+    const b = moneyWeightedReturn(noTime);
+    eq(b.pct, null, `버린 뒤 ${b.pct}% 를 냈다`);
+    assert(/읽지 못/.test(b.reason), b.reason);
+  });
+
+  test('대조군: 정상 현금흐름 세 건은 그대로 푼다', () => {
+    const D = (d: number) => Date.UTC(2026, 0, d);
+    const r = moneyWeightedReturn([
+      { atMs: D(1), amount: -1_000_000 },
+      { atMs: D(32), amount: -9_000_000 },
+      { atMs: D(60), amount: 10_890_000 },
+    ]);
+    assert(r.pct != null && r.pct > 100, `기대 170% 근처, 실제 ${r.pct}`);
+    eq(r.reason, '');
+  });
+
+  test('정상 짧은 소수와 끝 소수점은 기존 십진 입력으로 읽는다', () => {
+    const twr=timeWeightedReturn([{startValue:'.5' as any,flow:'.5' as any,endValue:'1.1' as any}]);
+    assert(twr.pct!=null,twr.reason);close(twr.pct!,10,1e-7);
+    const mw=moneyWeightedReturn([{atMs:Date.UTC(2025,0,1),amount:'-1.' as any},{atMs:Date.UTC(2026,0,1),amount:'1.1' as any}]);
+    assert(mw.pct!=null,mw.reason);close(mw.pct!,10,1e-7);
+    close(pnlBreakdown({realized:'1.',unrealized:0,fees:'.1',funding:0}).afterCost!,0.9,1e-7);
+  });
+
+  test('XIRR은 같은 현금흐름의 단위를 같이 줄여도 같은 답을 낸다', () => {
+    for(const scale of [1,1e-100,1e-200]) {
+      const r=moneyWeightedReturn([{atMs:Date.UTC(2025,0,1),amount:-scale},{atMs:Date.UTC(2026,0,1),amount:1.1*scale}]);
+      assert(r.pct!=null,r.reason);close(r.pct!,10,1e-7);
+    }
+  });
+
+  test('현금 단위를 줄여도 같은 부호의 NPV를 해가 있다고 판정하지 않는다', () => {
+    for(const scale of [1,1e-200]) {
+      const r=moneyWeightedReturn([{atMs:Date.UTC(2025,0,1),amount:-scale},{atMs:Date.UTC(2026,0,1),amount:1e-50*scale}]);
+      eq(r.pct,null);assert(!!r.reason,'범위 내 해가 없는 이유를 남긴다');
+    }
+  });
+
+  test('비유한 시간가중 계산이나 전달값으로 단순 수익률을 승인하지 않는다', () => {
+    for(const periods of [
+      [{startValue:1e308,flow:1e308,endValue:100}],
+      [{startValue:1,flow:0,endValue:1e307}],
+      [{startValue:1e-300,flow:0,endValue:1e300},{startValue:100,flow:0,endValue:0}],
+    ]) {
+      const r=timeWeightedReturn(periods);eq(r.pct,null);assert(!!r.reason,'비유한 계산 사유');
+      eq(naiveCheck(100,100,r,{pct:null,reason:'미확인'}).safeToShowNaive,false);
+    }
+    for(const bad of [NaN,Infinity,-Infinity]) {
+      const r=naiveCheck(100,110,{pct:bad,reason:'미확인'},{pct:bad,reason:'미확인'});
+      eq(r.safeToShowNaive,false);eq(r.twrPct,null);eq(r.mwrPct,null);eq(r.gapPp,null);
+    }
+    const overflow=naiveCheck(1e-300,1e300,{pct:10,reason:''},{pct:10,reason:''});
+    eq(overflow.naivePct,null);eq(overflow.safeToShowNaive,false);
+    eq(timeWeightedReturn([{startValue:100,flow:0,endValue:0}]).pct,-100,'실제 전액 손실은 보존');
+  });
+
+  test('유한 손익 원자료라도 비유한 합계를 순손익으로 내보내지 않는다', () => {
+    for(const input of [
+      {realized:1e308,unrealized:1e308,fees:0,funding:0},
+      {realized:0,unrealized:0,fees:1e308,funding:1e308},
+      {realized:1e308,unrealized:0,fees:-1e308,funding:0},
+    ]) {
+      const r=pnlBreakdown(input);eq(r.beforeCost,null);eq(r.afterCost,null);eq(r.costTotal,null);
+      assert(!!r.reason,'입력 결측과 계산 범위 초과를 구분할 사유');
+    }
+    eq(pnlBreakdown({realized:0,unrealized:0,fees:0,funding:0}).afterCost,0);
+    eq(pnlBreakdown({realized:100,unrealized:0,fees:0,funding:-10}).afterCost,110);
+  });
+
+
+  // ── 검수 r86: 좁힌 정규식이 **정상 표기를 거부하던** 회귀 ──
+  // `.5` · `-1.` · `+.25` 는 자바스크립트가 읽는 정상 10진 표기다.
+  // 못 읽은 것을 막으려다 **읽을 수 있는 것까지** 막으면, 거짓으로
+  // 안심시키는 것을 고치고 거짓으로 겁주는 쪽으로 옮겨 간 것뿐이다.
+  test('★ 앞·뒤 점이 붙은 정상 10진 표기는 읽는다 — .5 · -1. · +.25', () => {
+    const r = timeWeightedReturn([{ startValue: 100, endValue: 110, flow: '.5' as any }]);
+    assert(r.pct !== null, `정상 표기 ".5" 를 못 읽었습니다 — ${r.reason}`);
+    const m = moneyWeightedReturn([
+      { atMs: 0, amount: '-1.' as any }, { atMs: 365 * 86400_000, amount: 1.1 },
+    ]);
+    assert(m.pct !== null, `정상 표기 "-1." 을 못 읽었습니다 — ${m.reason}`);
+    const p = timeWeightedReturn([{ startValue: 100, endValue: 110, flow: '+.25' as any }]);
+    assert(p.pct !== null, `정상 표기 "+.25" 를 못 읽었습니다 — ${p.reason}`);
+  });
+
+  test('★ 지수 표기도 읽는다 — 1e3 · -2.5e-3', () => {
+    const a = timeWeightedReturn([{ startValue: 1000, endValue: 1100, flow: '1e1' as any }]);
+    assert(a.pct !== null, `"1e1" 을 못 읽었습니다 — ${a.reason}`);
+    const b = timeWeightedReturn([{ startValue: 1000, endValue: 1100, flow: '-2.5e-3' as any }]);
+    assert(b.pct !== null, `"-2.5e-3" 를 못 읽었습니다 — ${b.reason}`);
+  });
+
+  test('★ 그래도 못 읽는 것은 그대로 막는다 — 0x10 · Infinity · 1_0 · 빈 문자열', () => {
+    for (const bad of ['0x10', 'Infinity', '1_0', '', '   ', '1,000']) {
+      const r = timeWeightedReturn([{ startValue: 100, endValue: 110, flow: bad as any }]);
+      assert(r.pct === null, `"${bad}" 를 입출금으로 읽었습니다`);
+    }
+  });
 }

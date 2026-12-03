@@ -78,23 +78,15 @@ export const RECONCILE_TARGET_STATUSES = [
 export const DEFAULT_GRACE_MS = 90_000;
 
 /**
- * 크론 쿼리의 `graceSec` 원문 → 유예(ms). **없으면 기본 90초다** (#456).
- *
- * 예전에는 라우트가 `Number(searchParams.get('graceSec'))`를 그대로 썼다.
- * 파라미터가 없으면 `get()`은 `null`이고 **`Number(null) === 0`**이라,
- * 기본 호출이 유예 0초로 돌았다 — 방금 나간 주문을 앞질러 "거래소에 없음"
- * 으로 확정할 수 있는 자리다. 빈 문자열도 `Number('') === 0`으로 같았다.
- *
- * 그래서 **글자로 적힌 유효한 0 이상의 수만** 받아들인다. 명시적 `0`은
- * 사람이 고른 값이므로 그대로 0이다. 없음·빈 값·숫자 아님·음수·무한대는
- * 전부 안전한 기본값이다.
+ * /api/cron/reconcile의 유예 파라미터.
+ * URLSearchParams.get()의 null을 Number(null)=0으로 바꾸면,
+ * 미지정 요청에서 진행 중인 주문을 90초 앞당겨 대조하게 된다.
  */
-export function graceMsFromQuery(raw: string | null | undefined): number {
-  if (raw == null) return DEFAULT_GRACE_MS;
-  const s = String(raw).trim();
-  if (s === '') return DEFAULT_GRACE_MS;
-  const n = Number(s);
-  return Number.isFinite(n) && n >= 0 ? n * 1000 : DEFAULT_GRACE_MS;
+export function parseReconcileGraceMs(raw: string | null): number {
+  if (raw === null || raw.trim() === '') return DEFAULT_GRACE_MS;
+  const seconds = Number(raw);
+  const ms = seconds * 1000;
+  return Number.isFinite(ms) && ms >= 0 ? ms : DEFAULT_GRACE_MS;
 }
 
 /** 한 번에 몇 개 연결까지. 서버리스 실행 시간 안에 끝나야 한다 */

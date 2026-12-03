@@ -144,6 +144,11 @@ const DECLARED = {
   pollSmokeTests: { role: '스모크 테스트 청산', safetyCritical: false },
   pollSmokeRuns: { role: '스모크 테스트 다음 회차', safetyCritical: false },
   pollSmokeCancels: { role: '사람이 누른 테스트 종료 처리', safetyCritical: false },
+  // 멈추면 **스모크 차단이 그대로 남는다** — 노출이 확인 안 된 채로
+  // 새 회차가 열리는 일은 생기지 않는다(막히는 쪽으로 실패한다).
+  // 그래서 safetyCritical 이 아니다. 잃는 것은 사람이 화면을 10분
+  // 열어 둬야 한다는 것뿐이다.
+  pollSmokeAttest: { role: '잔여 노출 두 번째 관측 — 스모크 차단 해제', safetyCritical: false },
 };
 
 // tick()에서 불리지만 주기 작업이 아닌 것 (락·하트비트)

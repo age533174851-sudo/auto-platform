@@ -8,14 +8,37 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+import { isTransientError, withRetry } from './lib/ai-retry.mjs';
 import { councilOutcome } from './lib/council-outcome.mjs';
 
 const sourcePath = fileURLToPath(new URL('./ai-issue-council.mjs', import.meta.url));
 const source = readFileSync(sourcePath, 'utf8');
-const importLine = /^import\s+\{\s*councilOutcome\s*\}\s+from\s+["']\.\/lib\/council-outcome\.mjs["'];?$/m;
-assert.match(source, importLine, 'Probe loader must be reviewed if script imports change');
+// 프로브는 지역 모듈 경계만 주입한다. 스크립트에 새 import가 생기면 이 표에
+// 올려야 하고, 올리지 않으면 아래 단정이 RED가 된다 — 조용히 통과하지 않는다.
+const INJECTABLE = new Map([
+  ['./lib/council-outcome.mjs', { councilOutcome }],
+  ['./lib/ai-retry.mjs', { isTransientError, withRetry }],
+]);
+const importLine = /^import\s+\{([^}]*)\}\s+from\s+["']([^"']+)["'];?$/gm;
+assert.match(source, /^import\s+\{/m, 'Probe loader must be reviewed if script imports change');
+const injected = {};
+let stripped = 0;
 // Only the module boundary is injected. All production branches and main() run.
-const executable = source.replace(importLine, '/* councilOutcome injected by offline probe */');
+const executable = source.replace(importLine, (line, names, spec) => {
+  const mod = INJECTABLE.get(spec);
+  assert.ok(mod, `Probe loader must inject every script import: ${spec}`);
+  for (const raw of names.split(',')) {
+    const name = raw.trim();
+    if (!name) continue;
+    assert.ok(name in mod, `Probe loader must inject ${name} from ${spec}`);
+    injected[name] = mod[name];
+  }
+  stripped += 1;
+  return `/* ${names.trim().replace(/\s+/g, ' ')} injected by offline probe */`;
+});
+assert.ok(stripped >= 1, 'Probe loader must strip the imports it injects');
+assert.equal(injected.councilOutcome, councilOutcome, 'councilOutcome must stay injected');
+assert.doesNotMatch(executable, /^import\s/m, 'No import statement may survive into the VM');
 const head = 'ed00c1a4fbd7b2a64ab00413d6dda88936b4ed05';
 const task = 'AUTO-ed00c1a';
 const comment = (provider, round, run = 'previous-run', sha = head.slice(0, 7)) => ({
@@ -55,13 +78,14 @@ async function observe(spec) {
   const configured = spec.providers ?? active;
   const posted = [];
   const calls = { GEMINI: 0, OPENAI: 0, ANTHROPIC: 0 };
+  const geminiModels = [];
   const logs = [];
   const exits = [];
   const unexpected = [];
   const env = {
     EVENT_NAME: spec.event ?? 'schedule', GITHUB_REPOSITORY: 'fixture/repo',
     ISSUE_NUMBER: '724', BASE_BRANCH: 'main', GITHUB_TOKEN: 'fixture-github-only',
-    ANTHROPIC_MODEL: 'fixture-claude', GEMINI_MODEL: 'fixture-gemini',
+    ANTHROPIC_MODEL: 'fixture-claude', GEMINI_MODEL: spec.geminiModel ?? 'fixture-gemini',
   };
   for (const id of configured) env[`${id}_API_KEY`] = `fixture-${id}-only`;
   const response = data => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
@@ -94,7 +118,10 @@ async function observe(spec) {
       }
       if (url.pathname.endsWith(':generateContent') && method === 'POST') {
         calls.GEMINI++;
-        if (spec.failGemini) return { ok: false, status: 503, text: async () => 'fixture unavailable' };
+        const model = url.pathname.split('/').at(-1).split(':')[0];
+        geminiModels.push(model);
+        const status = spec.geminiStatus?.(model, calls.GEMINI) ?? (spec.failGemini ? 503 : 200);
+        if (status !== 200) return { ok: false, status, text: async () => 'fixture unavailable' };
         return response({ candidates: [{ content: { parts: [{ text: 'Offline Gemini fixture opinion' }] } }] });
       }
     }
@@ -111,7 +138,7 @@ async function observe(spec) {
     throw new Error(`Unexpected offline request: ${unexpected.at(-1)}`);
   };
   const context = vm.createContext({
-    fetch, councilOutcome, URL,
+    fetch, ...injected, URL,
     AbortSignal: { timeout: () => undefined },
     setTimeout: callback => { callback(); return 0; },
     process: { env, exit: code => { exits.push(code); } },
@@ -130,7 +157,7 @@ async function observe(spec) {
     : spec.expect === 'configuration-error'
       ? !skipped && exits.includes(1) && posted.length === 0 && logs.some(v => v.includes('등록된 AI API 키가 없습니다'))
       : !skipped && ranEveryProvider && posted.length === configured.length * 2 && exits.length === 0;
-  return { name: spec.name, expected: spec.expect, pass, skipped, calls, posted: posted.length, postedComments: posted, exits };
+  return { name: spec.name, expected: spec.expect, pass, skipped, calls, geminiModels, posted: posted.length, postedComments: posted, exits };
 }
 
 for (const spec of cases) {
@@ -146,4 +173,45 @@ test('503 partial round is retried next schedule and completed round then skips'
   assert.equal(second.pass, true, JSON.stringify(second));
   const third = await observe({ name: 'done', comments: second.postedComments, expect: 'skip' });
   assert.equal(third.pass, true, JSON.stringify(third));
+});
+
+const FLASH = 'gemini-3.8-flash';
+const LITE = 'gemini-3.5-flash-lite';
+
+test('Gemini uses Flash-Lite on the last attempt and records the actual model in both rounds', async () => {
+  const result = await observe({
+    comments: [], geminiModel: 'gemini-2.5-flash', expect: 'run',
+    geminiStatus: model => model === FLASH ? 503 : 200,
+  });
+  assert.deepEqual(result.geminiModels, [FLASH, FLASH, LITE, LITE]);
+  assert.equal(result.pass, true, JSON.stringify(result));
+  const comments = result.postedComments.filter(c => /^\[R[12] \| AGENT: GEMINI\]/.test(c.body));
+  assert.equal(comments.length, 2);
+  for (const { body } of comments) assert.ok(body.includes(LITE));
+});
+
+test('Gemini stays on Flash if it recovers on its first retry', async () => {
+  const result = await observe({
+    comments: [], geminiModel: FLASH, expect: 'run',
+    geminiStatus: (_model, attempt) => attempt === 1 ? 503 : 200,
+  });
+  assert.deepEqual(result.geminiModels, [FLASH, FLASH, FLASH]);
+  assert.equal(result.pass, true, JSON.stringify(result));
+});
+
+test('A missing Flash-Lite does not restart retries or acquire a different model', async () => {
+  const result = await observe({
+    comments: [], geminiModel: FLASH, expect: 'partial',
+    geminiStatus: model => model === FLASH ? 503 : 404,
+  });
+  assert.deepEqual(result.geminiModels, [FLASH, FLASH, LITE, FLASH, FLASH, LITE]);
+  assert.equal(result.pass, true, JSON.stringify(result));
+});
+
+test('A Gemini permission error does not trigger a retry or change models', async () => {
+  const result = await observe({
+    comments: [], geminiModel: FLASH, expect: 'partial', geminiStatus: () => 403,
+  });
+  assert.deepEqual(result.geminiModels, [FLASH, FLASH]);
+  assert.equal(result.pass, true, JSON.stringify(result));
 });

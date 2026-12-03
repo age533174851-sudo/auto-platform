@@ -13,13 +13,56 @@ export interface IndicatorSnapshot {
   priceChange?: number;
   currentPrice?: number;
   atr?: number;
+  /**
+   * `atr`을 무엇으로 쟀는지. 고가·저가가 있으면 진짜 True Range,
+   * 종가만 있으면 종가 변동폭 근사다. **근사를 진짜라고 적지 않는다** —
+   * 근사는 갭을 못 보므로 변동성을 낮게 센다.
+   */
+  atrBasis?: 'true_range' | 'close_only';
+  macd?:        number;
+  macdSignal?:  number;
+  macdHist?:    number;
+  bbUpper?:     number;
+  bbMid?:       number;
+  bbLower?:     number;
+  stochK?:      number;
+  stochD?:      number;
+  /** 일목 전환선(9봉 중간값). 고가·저가가 없거나 52봉 미만이면 없다 */
+  ichTenkan?:   number;
+  /** 일목 기준선(26봉 중간값) */
+  ichKijun?:    number;
+  /**
+   * **지금 봉 자리의 구름** 상·하단. 선행스팬을 26봉 앞으로 민 값이라
+   * 78봉(52+26) 이상 있어야 생긴다 — 밀지 않은 스팬으로 대신하지
+   * 않는다. 차트에 그려진 구름과 다른 것을 보고 판정하지 않기 위해서다.
+   */
+  ichCloudTop?:    number;
+  ichCloudBottom?: number;
 }
+
+/**
+ * 조건 하나의 판정.
+ *
+ * **`pass: false` 하나로 뭉뚱그리지 않는다.** 예전에는 셋이 전부
+ * `pass: false`였다:
+ *
+ *   FAIL          조건을 봤고, 안 맞았다          — 나중에 맞을 수 있다
+ *   DATA_MISSING  지표를 계산할 봉이 모자랐다      — 봉이 쌓이면 맞을 수 있다
+ *   UNSUPPORTED   엔진이 이 지표·연산자를 모른다   — **영원히 안 맞는다**
+ *
+ * 화면에서 셋이 똑같이 "조건 불충족"으로 보이면, 사용자는 영원히 안 걸릴
+ * 전략을 켜 두고 기다린다. 실제로 그렇게 돼 있었다.
+ */
+export type ConditionVerdict = 'PASS' | 'FAIL' | 'DATA_MISSING' | 'UNSUPPORTED';
 
 export interface ConditionEvalResult {
   indicator: string;
   pass:      boolean;
   current:   string;    // 현재값 표시용
   expected:  string;    // 기대값
+  verdict:   ConditionVerdict;
+  /** 사람이 읽을 사유. UNSUPPORTED·DATA_MISSING일 때 무엇이 없는지 적는다 */
+  note?:     string;
 }
 
 export interface ExecutionLog {

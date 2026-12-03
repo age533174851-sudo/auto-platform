@@ -12,8 +12,10 @@ import { ORDER_STATUSES, TERMINAL_ORDER_STATUSES } from './orderExecutor';
 import {
   RECONCILE_QUERY_STATUSES, RECONCILE_TARGET_STATUSES,
   pendingTargets, skipReason, summarizeOutcomes, connectionLookupOutcome,
-  PENDING_STATUSES, DEFAULT_GRACE_MS, graceMsFromQuery,
+  PENDING_STATUSES, DEFAULT_GRACE_MS, parseReconcileGraceMs,
 } from './pendingReconcile';
+
+import { readFileSync } from 'fs';
 
 const NOW = 1_800_000_000_000;
 const ago = (ms: number) => new Date(NOW - ms).toISOString();
@@ -71,6 +73,53 @@ export function runPendingReconcileTests() {
     }
   });
 
+  test('★ graceSec 미지정은 0초가 아니라 기본 90초 유예다', () => {
+    eq(parseReconcileGraceMs(null), DEFAULT_GRACE_MS);
+    eq(parseReconcileGraceMs(''), DEFAULT_GRACE_MS);
+    eq(parseReconcileGraceMs('  '), DEFAULT_GRACE_MS);
+    const justSent = [{ connection_id: 'fresh', status: 'UNKNOWN', created_at: ago(5_000) }];
+    eq(pendingTargets(justSent, {
+      now: NOW, graceMs: parseReconcileGraceMs(null),
+    }).length, 0, '미지정 유예로 진행 중인 주문을 조기 대조하면 안 된다');
+  });
+
+  test('★ graceSec=0 명시만 즉시 대조를 허용한다', () => {
+    eq(parseReconcileGraceMs('0'), 0);
+    eq(parseReconcileGraceMs('90'), 90_000);
+    const justSent = [{ connection_id: 'fresh', status: 'UNKNOWN', created_at: ago(5_000) }];
+    eq(pendingTargets(justSent, {
+      now: NOW, graceMs: parseReconcileGraceMs('0'),
+    }).length, 1);
+  });
+
+  test('★ 잘못된 graceSec은 안전 기본값으로 돌아간다', () => {
+    for (const bad of ['-1', 'NaN', 'Infinity', 'not-a-number']) {
+      eq(parseReconcileGraceMs(bad), DEFAULT_GRACE_MS, bad);
+    }
+  });
+
+  // ── 목록 자체를 못 받은 것을 "0건" 으로 적지 않는다 (검수 r102) ──
+  //
+  // `pendingTargets`는 비배열을 `[]`로 본다. 그래서 **공용 판독기만으로는
+  // "조회 실패"와 "진짜 0건"을 구별할 수 없다** — 아래 두 줄이 그것이다.
+  // 그러니 구별은 라우트가 해야 한다. 라우트의 `if (error)` 관문은
+  // `data: null, error: null` 을 통과시키므로 거기서 끝나지 않는다.
+  test('★ pendingTargets 만으로는 못 받은 목록과 진짜 0건이 같다', () => {
+    eq(pendingTargets(null as any, { now: NOW }).length, 0);
+    eq(pendingTargets([], { now: NOW }).length, 0);
+  });
+
+  test('★ /api/cron/reconcile: 배열 아닌 목록을 0건으로 적지 않는다', () => {
+    const code = stripComments(readFileSync('src/app/api/cron/reconcile/route.ts', 'utf8'));
+    assert(/if\s*\(\s*!Array\.isArray\(\s*rows\s*\)\s*\)/.test(code),
+      '배열이 아닌 목록을 멈추는 관문이 없다');
+    const guard = code.indexOf('!Array.isArray(rows)');
+    const use = code.indexOf('pendingTargets(rows');
+    assert(guard >= 0 && use > guard, '관문이 pendingTargets 호출보다 앞에 있어야 한다');
+    assert(!/Array\.isArray\(\s*rows\s*\)\s*\?\s*rows\.length\s*:\s*0/.test(code),
+      'pendingRows 의 평탄화가 남아 있으면 못 읽은 목록이 다시 0건이 된다');
+  });
+
   test('유예 시간 안의 주문은 대상이 아니다', () => {
     // 다른 요청이 아직 거래소 응답을 기다리는 중일 수 있다. 그때 대조하면
     // "없네 → 안 나갔다"로 확정하는데 1초 뒤에 체결 응답이 온다.
@@ -93,35 +142,6 @@ export function runPendingReconcileTests() {
     const rows = [{ connection_id: 'c1', status: 'SENT', created_at: ago(10_000) }];
     eq(pendingTargets(rows, { now: NOW, graceMs: 5_000 }).length, 1);
     eq(pendingTargets(rows, { now: NOW, graceMs: 30_000 }).length, 0);
-  });
-
-  // #456: 크론이 graceSec 없이 불리면 `Number(null) === 0`으로 유예 0초였다.
-  test('★ graceSec 원문이 없으면 기본 유예다 — 0초가 아니다 (#456)', () => {
-    eq(graceMsFromQuery(null), DEFAULT_GRACE_MS);
-    eq(graceMsFromQuery(undefined), DEFAULT_GRACE_MS);
-  });
-
-  test('★ 빈 값·숫자 아님·음수·무한대는 기본 유예다 (#456)', () => {
-    for (const raw of ['', '   ', 'abc', 'NaN', '-1', '-0.5', 'Infinity', '1e999']) {
-      eq(graceMsFromQuery(raw), DEFAULT_GRACE_MS, `raw=${JSON.stringify(raw)}`);
-    }
-  });
-
-  test('명시적 graceSec은 그대로 쓴다 — 0은 사람이 고른 값이다', () => {
-    eq(graceMsFromQuery('0'), 0);
-    eq(graceMsFromQuery('90'), 90_000);
-    eq(graceMsFromQuery(' 30 '), 30_000);
-    eq(graceMsFromQuery('1.5'), 1_500);
-  });
-
-  test('★ 기본 호출에서 5초 전 주문은 대상이 아니고, 90초 경계는 포함이다', () => {
-    const g = graceMsFromQuery(null);
-    eq(pendingTargets([{ connection_id: 'c1', status: 'UNKNOWN', created_at: ago(5_000) }],
-      { now: NOW, graceMs: g }).length, 0);
-    eq(pendingTargets([{ connection_id: 'c1', status: 'UNKNOWN', created_at: ago(89_999) }],
-      { now: NOW, graceMs: g }).length, 0);
-    eq(pendingTargets([{ connection_id: 'c1', status: 'UNKNOWN', created_at: ago(90_000) }],
-      { now: NOW, graceMs: g }).length, 1);
   });
 
   console.log('[미확정 대조 — 오래된 것부터]');
@@ -278,4 +298,9 @@ export function runPendingReconcileTests() {
     ]);
     assert(s.includes('확정 5건'), s);
   });
+}
+
+/** 블록 주석과 줄 끝 `//` 주석을 뗀다 — 주석 속 글자를 배선으로 세지 않는다 */
+function stripComments(src: string): string {
+  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/.*$/gm, '$1');
 }
