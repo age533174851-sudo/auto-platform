@@ -278,14 +278,14 @@ export function runBacktestTests() {
     for (let i = 0; i < 20; i++) push(98, 98, 98, 98);     // 워밍업
     push(100, 100, 100, 100);                              // 골든크로스 진입
     for (let i = 0; i < 10; i++) push(100, 100, 100, 100);
-    if (breakLow) push(100, 100, 80, 99);                  // 저가 80 — 손절 범위
+    if (breakLow) out.push({ t, o: 100, h: 100, l: 80, c: 99, v: 1 }); // 저가 80 — 손절 범위
     else out.push({ t, o: 100, h: NaN, l: NaN, c: 99, v: 1 });  // 범위를 못 읽음
     t += 3600000;
     for (let i = 0; i < 5; i++) push(99, 99, 99, 99);
     return out;
   }
   const STOP_CFG = { symbol: 'BTC', strategy: 'ema-cross', initialCash: 1_000_000,
-    feeRate: 0, leverage: 1, positionPct: 1, emaFast: 3, emaSlow: 10, stopLossPct: 5 };
+    feeRate: 0, leverage: 1, positionPct: 1, emaFast: 3, emaSlow: 10, stopPct: 2 };
 
   test('★ 고가·저가를 못 읽은 봉이 몇 개인지 결과에 적는다', () => {
     const r = runBacktest(stopRunCandles(false), STOP_CFG as any);
@@ -307,5 +307,30 @@ export function runBacktestTests() {
     assert(!/고가|저가|범위/.test(String(r.sanityWarning ?? '')),
       `전부 읽혔는데 범위 경고가 붙었습니다: ${r.sanityWarning}`);
     eq(r.stopExits, 1, '손절이 실제로 걸린 대조군입니다');
+  });
+
+  test('청산 함수가 거부하는 0·음수 범위도 미확인으로 진단한다', () => {
+    for (const [h, l] of [[100, 0], [100, -1], [0, 80], [-1, 80]]) {
+      const candles = stopRunCandles(true);
+      candles[31] = { ...candles[31], h, l };
+      const r = runBacktest(candles, STOP_CFG as any);
+      eq(r.rangeUnreadableBars, 1, `${h}/${l} 범위를 확인했다고 했습니다`);
+      assert(/고가|저가|범위/.test(String(r.sanityWarning ?? '')));
+      eq(r.stopExits, 0, '기존 청산 함수가 거부한 봉에서 체결을 만들지 않습니다');
+    }
+  });
+
+  test('부족한 봉의 빈 결과도 범위 진단을 잃지 않고 수치는 보존한다', () => {
+    const candles = stopRunCandles(true).slice(0, 10);
+    const normal = runBacktest(candles, STOP_CFG as any);
+    eq(normal.rangeUnreadableBars, 0);
+    eq(normal.sanityWarning, undefined, '기존 빈 결과에는 경고 필드가 없습니다');
+    candles[5] = { ...candles[5], l: NaN };
+    const bad = runBacktest(candles, STOP_CFG as any);
+    eq(bad.rangeUnreadableBars, 1);
+    assert(/고가|저가|범위/.test(String(bad.sanityWarning ?? '')));
+    eq(bad.finalEquity, normal.finalEquity);
+    eq(bad.totalReturnPct, normal.totalReturnPct);
+    eq(bad.trades.length, 0);
   });
 }

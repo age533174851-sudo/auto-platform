@@ -288,10 +288,22 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
   const safeCandles = Array.isArray(candles) ? candles.filter(c => c && Number.isFinite(c.c)) : [];
   // **범위를 못 읽은 봉을 버리지 않고 센다.** 버리면 종가 신호까지 사라지고,
   // 그냥 두면 손절 판정이 조용히 빠진다. 그래서 남기되 **몇 개인지 적는다.**
+  // 기존 exitOnBar의 barPrice와 같은 영역이다: 봉 가격은 유한한 양수다.
   const rangeUnreadableBars = safeCandles.reduce(
-    (n, c) => n + (Number.isFinite(c.h) && Number.isFinite(c.l) ? 0 : 1), 0);
+    (n, c) => n + (Number.isFinite(c.h) && c.h > 0
+      && Number.isFinite(c.l) && c.l > 0 ? 0 : 1), 0);
+  const rangeNote = rangeUnreadableBars > 0
+    ? `봉 ${rangeUnreadableBars}개의 고가·저가를 읽지 못했습니다 — `
+      + '그 구간에서 손절·익절이 걸렸는지 확인하지 못했습니다 (손절 0건이 아니라 모릅니다)'
+    : null;
   if (safeCandles.length < 30) {
-    return emptyResult(cfg);
+    const empty = emptyResult(cfg);
+    return {
+      ...empty, rangeUnreadableBars,
+      sanityWarning: rangeNote
+        ? [empty.sanityWarning, rangeNote].filter(Boolean).join(' · ')
+        : empty.sanityWarning,
+    };
   }
 
   const closes = safeCandles.map(c => c.c);
@@ -589,10 +601,8 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
   else if (Math.abs(totalReturnPct) > 1000) sanityWarning = `비현실적 수익률 (${totalReturnPct.toFixed(0)}%) — 계산 오류 또는 과최적화 의심`;
   else if (finalEquity > cfg.initialCash * 50) sanityWarning = '최종 자산이 초기 대비 50배 초과 — 계산 오류 의심';
   // 위의 셋과 **겹칠 수 있다.** 덮어쓰지 않고 이어 붙인다 — 둘 다 사실이다.
-  if (rangeUnreadableBars > 0) {
-    const note = `봉 ${rangeUnreadableBars}개의 고가·저가를 읽지 못했습니다 — `
-      + '그 구간에서 손절·익절이 걸렸는지 확인하지 못했습니다 (손절 0건이 아니라 모릅니다)';
-    sanityWarning = sanityWarning ? `${sanityWarning} · ${note}` : note;
+  if (rangeNote) {
+    sanityWarning = sanityWarning ? `${sanityWarning} · ${rangeNote}` : rangeNote;
   }
 
   // 손절을 안 걸고 돌렸으면 그 사실이 성적표에 붙어 있어야 한다.
