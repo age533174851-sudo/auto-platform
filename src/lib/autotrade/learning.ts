@@ -4,6 +4,7 @@
 // AI가 스스로 국면별 전략 가중치를 학습하는 구조 (TRAIGO의 최종 목표).
 import type { Regime } from './regime';
 import type { StrategyFamily } from './tactical';
+import { ordersToClosedTrades } from './retrospect';
 
 const KEY = 'tg_regime_learning_v1';
 
@@ -99,6 +100,35 @@ export function auditToLearnedTrades(
     out.push({ regime, family, win: trade.realized > 0, pnl: trade.realized });
   }
   return out;
+}
+
+// ── 학습에 넣을 거래 — **지어내지 않는다** ──
+//
+// 예전 `LearningPanel`은 실제 매매가 5건 미만이면 하드코딩된 데모 거래를
+// 대신 넣었고, 「Tactical에 반영」을 누르면 그 지어낸 표가 저장되어
+// `computeTactical`이 배분 비중에 곱했다. 모자라면 모자란 것이다 —
+// 학습 거래 0건, 반영 불가로 답한다.
+export const MIN_LEARNING_TRADES = 5;
+
+export interface LearningInput {
+  /** LEDGER = 실제 기록에서 왔다 · INSUFFICIENT = 학습할 근거가 모자라다 */
+  source: 'LEDGER' | 'INSUFFICIENT';
+  trades: LearnedTrade[];
+  /** 이 거래로 만든 표를 Tactical에 저장해도 되는가 */
+  canApply: boolean;
+}
+
+export function learningInput(
+  orders: unknown,
+  audit: Parameters<typeof auditToLearnedTrades>[0],
+): LearningInput {
+  const none: LearningInput = { source: 'INSUFFICIENT', trades: [], canApply: false };
+  if (!Array.isArray(orders)) return none;
+  const closed = ordersToClosedTrades(orders);
+  if (closed.length < MIN_LEARNING_TRADES) return none;
+  const trades = auditToLearnedTrades(Array.isArray(audit) ? audit : [], closed);
+  if (trades.length < MIN_LEARNING_TRADES) return none;
+  return { source: 'LEDGER', trades, canApply: true };
 }
 
 // 학습 인사이트 생성 (사람이 읽는 설명)
