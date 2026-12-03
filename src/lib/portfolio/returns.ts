@@ -64,7 +64,11 @@ export interface ReturnResult {
  *
  * 그래서 숫자형과 **10진 문자열만** 받는다. 그 밖은 못 읽은 것이다.
  */
-const DECIMAL = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+// 검수 r86: 처음에 적은 `\d+(?:\.\d+)?` 는 **너무 좁았다.** `.5` · `-1.` ·
+// `+.25` 는 자바스크립트가 읽는 정상 표기인데 거부했다. 못 읽은 것을
+// 막으려다 읽을 수 있는 것까지 막으면, 거짓으로 안심시키던 것을
+// **거짓으로 겁주는 쪽**으로 옮긴 것뿐이다.
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const num = (v: any): number | null => {
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
   if (typeof v === 'string') {

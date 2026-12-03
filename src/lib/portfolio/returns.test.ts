@@ -293,4 +293,33 @@ export function runPortfolioReturnsTests() {
     assert(r.pct != null && r.pct > 100, `기대 170% 근처, 실제 ${r.pct}`);
     eq(r.reason, '');
   });
+
+  // ── 검수 r86: 좁힌 정규식이 **정상 표기를 거부하던** 회귀 ──
+  // `.5` · `-1.` · `+.25` 는 자바스크립트가 읽는 정상 10진 표기다.
+  // 못 읽은 것을 막으려다 **읽을 수 있는 것까지** 막으면, 거짓으로
+  // 안심시키는 것을 고치고 거짓으로 겁주는 쪽으로 옮겨 간 것뿐이다.
+  test('★ 앞·뒤 점이 붙은 정상 10진 표기는 읽는다 — .5 · -1. · +.25', () => {
+    const r = timeWeightedReturn([{ startValue: 100, endValue: 110, flow: '.5' as any }]);
+    assert(r.pct !== null, `정상 표기 ".5" 를 못 읽었습니다 — ${r.reason}`);
+    const m = moneyWeightedReturn([
+      { atMs: 0, amount: '-1.' as any }, { atMs: 365 * 86400_000, amount: 1.1 },
+    ]);
+    assert(m.pct !== null, `정상 표기 "-1." 을 못 읽었습니다 — ${m.reason}`);
+    const p = timeWeightedReturn([{ startValue: 100, endValue: 110, flow: '+.25' as any }]);
+    assert(p.pct !== null, `정상 표기 "+.25" 를 못 읽었습니다 — ${p.reason}`);
+  });
+
+  test('★ 지수 표기도 읽는다 — 1e3 · -2.5e-3', () => {
+    const a = timeWeightedReturn([{ startValue: 1000, endValue: 1100, flow: '1e1' as any }]);
+    assert(a.pct !== null, `"1e1" 을 못 읽었습니다 — ${a.reason}`);
+    const b = timeWeightedReturn([{ startValue: 1000, endValue: 1100, flow: '-2.5e-3' as any }]);
+    assert(b.pct !== null, `"-2.5e-3" 를 못 읽었습니다 — ${b.reason}`);
+  });
+
+  test('★ 그래도 못 읽는 것은 그대로 막는다 — 0x10 · Infinity · 1_0 · 빈 문자열', () => {
+    for (const bad of ['0x10', 'Infinity', '1_0', '', '   ', '1,000']) {
+      const r = timeWeightedReturn([{ startValue: 100, endValue: 110, flow: bad as any }]);
+      assert(r.pct === null, `"${bad}" 를 입출금으로 읽었습니다`);
+    }
+  });
 }
