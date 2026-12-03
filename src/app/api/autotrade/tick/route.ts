@@ -1,12 +1,17 @@
 // /api/autotrade/tick
 // 입력: { asset, market, timeframe, conditions[] }
-// 출력: { snapshot, evaluation: { allPass, details, passCount } }
+// 출력: { snapshot, evaluation: { allPass, details, passCount,
+//                                 unsupported[], dataMissing[], neverPasses } }
+//
+// `neverPasses` 가 참이면 **이 전략은 기다려도 안 걸린다.** 엔진이 모르는
+// 지표나 연산자가 섞여 있다는 뜻이다. 예전에는 그것이 "조건 불충족"과
+// 똑같이 보여서, 사용자가 영원히 안 걸릴 전략을 켜 두고 기다렸다.
 //
 // 실제 체결은 클라이언트에서 (paper 모드만), 이 API는 평가만.
 // live 모드 체결은 [3] 거래소 연결 라운드에서 추가.
 
 import { NextRequest, NextResponse } from 'next/server';
-import { buildSnapshot, evaluateAll } from '@/lib/autotrade/engine';
+import { snapshotFromCandles, evaluateAll } from '@/lib/autotrade/engine';
 import { fetchCandles, isCandleError } from '@/lib/marketCandles';
 import type { StrategyCondition } from '@/lib/strategies/types';
 
@@ -89,7 +94,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: klines.error, message: klines.message }, { status });
   }
 
-  const snapshot = buildSnapshot(klines.closes, klines.volumes);
+  // 봉 묶음을 **통째로** 넘긴다. 예전에는 종가·거래량만 손으로 꺼내
+  // 넘겼고, 같이 받아 둔 고가·저가는 여기서 버려졌다 — 그래서 ATR 이
+  // 종가 근사였고 스토캐스틱은 아예 안 돌았다. 통째로 넘기면 뺄 것이 없다.
+  const snapshot = snapshotFromCandles(klines);
   const evaluation = evaluateAll(conditions, snapshot);
 
   return NextResponse.json({

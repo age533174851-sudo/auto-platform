@@ -2,6 +2,7 @@
 // 가상 매매 DB 저장 계층. 포지션 오픈/청산 + 계좌 잔고 갱신.
 import { simulateFill, computeClose, type PaperFill, type ExitReason } from './paperExecution';
 import { paperEventTimeNow } from './paperEventTime';
+import { readPaperCloseSnapshot } from './paperCloseSnapshot';
 import type { PositionPlan } from './riskManager';
 
 const DEFAULT_BALANCE = 10000;
@@ -192,9 +193,17 @@ export async function closePaperPosition(
   exitReason: ExitReason,
   feeRatePct = 0.05
 ): Promise<{ ok: boolean; realizedPnl?: number; pnlPct?: number; error?: string }> {
-  const { data: pos, error } = await sb.from('paper_positions').select('*').eq('id', positionId).maybeSingle();
+  let { data: pos, error } = await sb.from('paper_positions').select('*').eq('id', positionId).maybeSingle();
   if (error || !pos) return { ok: false, error: '포지션을 찾을 수 없습니다' };
   if (pos.status === 'closed') return { ok: false, error: '이미 청산된 포지션' };
+
+  let expectedSnapshot: Record<string, unknown> | undefined;
+  if (pos.market === 'SPOT') {
+    const current = await readPaperCloseSnapshot(sb, pos);
+    if (!current.ok) return current;
+    pos = current.position;
+    expectedSnapshot = current.snapshot;
+  }
 
   const fill: PaperFill = {
     side: pos.side, entryPrice: Number(pos.entry_price), fillPrice: Number(pos.fill_price),
@@ -249,10 +258,11 @@ export async function closePaperPosition(
   // 닫혀도 두 손익이 모두 남는다.
   //
   // 금액은 위 `computeClose`가 계산한 값을 그대로 넘긴다 — 공식을 SQL에
-  // 다시 적지 않는다. 함수가 보장하는 것은 계산이 아니라 원자성이다.
+  // 다시 적지 않는다. 현물은 같은 잠금 아래 snapshot도 비교한다. 부분매도로
+  // 원가·잔여량이 바뀌면 정산을 거부하고 다음 평가가 새 수량으로 계산한다.
   let settled: any = null;
   try {
-    const { data, error: rpcErr } = await sb.rpc('paper_settle_close', {
+    const settlementArgs = {
       p_position_id: positionId,
       p_exit_price: closed.exitPrice,
       p_exit_reason: closed.exitReason,
@@ -262,7 +272,11 @@ export async function closePaperPosition(
       p_pnl_pct: closed.pnlPct,
       // 진입과 같은 자리에서 만든다. 없으면 포지션을 닫지도 않는다.
       p_event_effective_at: paperEventTimeNow(),
-    });
+    };
+    // Both named RPCs settle atomically. SPOT never falls back after a failed check.
+    const { data, error: rpcErr } = expectedSnapshot
+      ? await sb.rpc('paper_settle_close_checked', { ...settlementArgs, p_expected_snapshot: expectedSnapshot })
+      : await sb.rpc('paper_settle_close', settlementArgs);
     if (rpcErr) throw new Error(String((rpcErr as any).message ?? rpcErr));
     settled = Array.isArray(data) ? data[0] : data;
   } catch (e: any) {

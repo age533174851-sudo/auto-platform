@@ -128,6 +128,38 @@ export default function AutoTradeEngine() {
 
             // 시그널 발생?
             if (!evaluation.allPass) {
+              // ★ 영원히 안 걸리는 전략은 **반드시** 남긴다.
+              //
+              // 아래 분기는 `passCount > 0` 일 때만 로그를 남긴다. 그런데
+              // 엔진이 모르는 지표(MACD·볼린저밴드 등)를 고른 전략은
+              // passCount 가 **언제나 0** 이라 로그조차 안 남았다. 화면에
+              // 아무것도 안 뜨니 사용자는 "조건이 아직 안 맞았나 보다"
+              // 하고 기다린다 — 기다려도 영원히 안 걸린다.
+              const blockers: string[] = evaluation.unsupported ?? [];
+              if (evaluation.neverPasses && blockers.length > 0) {
+                const note = (evaluation.details ?? [])
+                  .find((d: any) => d?.verdict === 'UNSUPPORTED' && d?.note)?.note;
+                saveLog({
+                  id:           `log-${Date.now()}-${strat.id.slice(-6)}`,
+                  strategyId:   strat.id,
+                  strategyName: strat.name,
+                  asset:        strat.asset,
+                  timeframe:    strat.timeframe,
+                  action:       strat.action,
+                  // 'skipped'(이번엔 안 맞음)가 아니다. 이건 **막힌** 것이다.
+                  status:       'blocked',
+                  at:           Date.now(),
+                  mode:         strat.mode,
+                  conditionsAll:  evaluation.details.length,
+                  conditionsPass: evaluation.passCount,
+                  conditionDetails: evaluation.details,
+                  indicators:    snapshot,
+                  reason:        `이 전략은 지금 설정으로는 걸리지 않습니다 — ${blockers.join(', ')}`
+                               + (note ? ` · ${note}` : ''),
+                });
+                continue;
+              }
+
               // skipped 로그는 너무 많이 쌓이지 않게 — 매 평가마다는 X, 
               // 조건이 1개라도 통과한 경우만 기록 (관찰용)
               if (evaluation.passCount > 0) {
@@ -145,7 +177,9 @@ export default function AutoTradeEngine() {
                   conditionsPass: evaluation.passCount,
                   conditionDetails: evaluation.details,
                   indicators:    snapshot,
-                  reason:        `조건 ${evaluation.passCount}/${evaluation.details.length} 통과`,
+                  reason:        `조건 ${evaluation.passCount}/${evaluation.details.length} 통과`
+                               + ((evaluation.dataMissing ?? []).length
+                                   ? ` · 봉 부족으로 못 본 지표: ${evaluation.dataMissing.join(', ')}` : ''),
                 };
                 saveLog(log);
               }
