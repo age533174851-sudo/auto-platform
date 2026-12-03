@@ -108,16 +108,32 @@ export async function GET(req: NextRequest) {
       }, { status: 500, headers: { 'Cache-Control': 'no-store' } });
     }
 
+    // **목록 자체를 못 받았다.** Supabase는 조회 실패를 throw 대신
+    // `{ data, error }`로 돌려주는데, `data: null`에 `error: null`인 경우가
+    // 위의 `error` 관문을 통과한다. 그 뒤 `pendingTargets`는 비배열을 `[]`로
+    // 보므로 **`targets: 0` · `pendingRows: 0` · 200 `ok: true`** 가 되고,
+    // 이는 **진짜로 미확정 주문이 없을 때와 같은 응답**이다. 바로 위 주석이
+    // "0건과 못 셌음은 다르다"고 적어 둔 것이 여기서 깨졌다(검수 r102).
+    //
+    // 기존 `query_failed` 응답을 그대로 재사용한다. 진짜 `[]`는 막지 않는다.
+    if (!Array.isArray(rows)) {
+      return NextResponse.json({
+        ok: false, error: 'query_failed',
+        message: '미확정 주문 목록을 받지 못했습니다 (목록이 배열이 아닙니다)',
+        summary: '미확정 주문을 세지 못했습니다 — 0건이라는 뜻이 아닙니다',
+      }, { status: 500, headers: { 'Cache-Control': 'no-store' } });
+    }
+
     const targets = pendingTargets(rows, { now, graceMs, maxConnections: DEFAULT_MAX_CONNECTIONS });
     if (targets.length === 0) {
       return NextResponse.json({
-        ok: true, pendingRows: Array.isArray(rows) ? rows.length : 0,
+        ok: true, pendingRows: rows.length,
         targets: 0, outcomes: [], summary: summarizeOutcomes([]),
       }, { headers: { 'Cache-Control': 'no-store' } });
     }
     if (dryRun) {
       return NextResponse.json({
-        ok: true, dryRun: true, pendingRows: Array.isArray(rows) ? rows.length : 0,
+        ok: true, dryRun: true, pendingRows: rows.length,
         targets: targets.length, plan: targets,
       }, { headers: { 'Cache-Control': 'no-store' } });
     }
@@ -189,7 +205,7 @@ export async function GET(req: NextRequest) {
     const anyFailed = outcomes.some(o => !o.ok && !o.skipped);
     return NextResponse.json({
       ok: !anyFailed,
-      pendingRows: Array.isArray(rows) ? rows.length : 0,
+      pendingRows: rows.length,
       targets: targets.length,
       outcomes,
       summary: summarizeOutcomes(outcomes),
