@@ -113,7 +113,7 @@ const pos = (v: any): number | null => {
  * **숫자 타입인 것만** 받는다. 봉은 시세 리더가 이미 숫자로 정규화해서
  * 넘기므로, 숫자가 아닌 값이 왔다는 것은 그 자체로 "못 읽음"이다.
  */
-const barPrice = (v: unknown): number | null =>
+export const barPrice = (v: unknown): number | null =>
   typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
 
 /**
