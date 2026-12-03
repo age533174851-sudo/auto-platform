@@ -20,6 +20,7 @@ import { paperPositionViews, readPaperEquity, missingColumnOf } from './paperRea
 import { totalEquityOf } from './wallet';
 import { paperPanelOf, seedOptionsOf } from './paperPanel';
 import { amountOf } from './wallet';
+import { availableView } from '../engine/paperAvailable';
 import { readFileSync } from 'fs';
 
 /** `paper_accounts` 한 줄과 `paper_positions` 몇 줄을 가진 가짜 Supabase */
@@ -482,6 +483,32 @@ export function runPaperWiringTests() {
   // `require.cache`로 갈아끼워야 하는데, 그 사이 다른 시험이 가짜를
   // 물어 가 엉뚱한 곳이 깨졌다(실측). 판정은 `paperAvailable.test.ts`가
   // 덮고, 여기서는 **라우트가 그 판정을 쓰는지**만 본다.
+  // ── ⑦ 목록 자체를 못 받은 것을 "포지션 0건" 으로 적지 않는다 (검수 r98) ──
+  //
+  // `paperAvailable`의 2차 방어는 **배열이 아니면 미확인 1건**이다. 그런데
+  // `/api/paper/run`은 `Array.isArray(rows) ? rows : []`로 먼저 평탄화해서
+  // 넘겼다 — 그러면 원본 `null`이 그 방어에 닿지 못하고 가용 잔고가 잔고
+  // 전액으로 나온다. `error`만 보는 1차 방어를 통과하는 경로가 남아 있었다.
+  //
+  // 아래 두 줄이 그 경계다. 이 구별이 사라지면 "조회 실패"와 "포지션 0건"이
+  // 같은 답이 된다.
+  test('★ 목록을 못 받은 것과 진짜 0건은 다른 답이어야 한다', () => {
+    eq(availableView(10_000, null).available, null, '못 받은 목록이 잔고 전액이 되면 안 된다');
+    assert(availableView(10_000, null).unknownReason != null, '왜 모르는지를 적어야 한다');
+    eq(availableView(10_000, []).available, 10_000, '진짜 빈 목록은 막지 않는다');
+  });
+
+  test('★ /api/paper/run: 배열 아닌 목록에서 사이클을 멈춘다', () => {
+    const code = stripComments(readFileSync('src/app/api/paper/run/route.ts', 'utf8'));
+    assert(/if\s*\(\s*!Array\.isArray\(\s*rows\s*\)\s*\)/.test(code),
+      '배열이 아닌 목록을 멈추는 관문이 없다');
+    assert(!/Array\.isArray\(\s*rows\s*\)\s*\?\s*rows\s*:\s*\[\]/.test(code),
+      '평탄화가 남아 있으면 못 읽은 목록을 다시 0건으로 숨길 수 있다');
+    const guard = code.indexOf('!Array.isArray(rows)');
+    const use = code.indexOf('availableView(');
+    assert(guard >= 0 && use > guard, '관문이 availableView 호출보다 앞에 있어야 한다');
+  });
+
   test('/api/paper/run: 사용 증거금을 paperAvailable 한 곳에서 센다', () => {
     const code = stripComments(readFileSync('src/app/api/paper/run/route.ts', 'utf8'));
     assert(!/Number\(\s*\w+\.margin\s*\)\s*\|\|\s*0/.test(code),
