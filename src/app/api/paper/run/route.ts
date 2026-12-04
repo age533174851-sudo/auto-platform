@@ -28,6 +28,7 @@
 // 여기서 직접 openPaperPosition을 부르면 손절 필수·배율 상한·증거금·중복
 // 방지·일일 한도 검사가 **두 곳에 생긴다.** 둘은 반드시 어긋난다. 주문이
 // 나가는 길은 하나로 둔다.
+import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { planExits, planEntry, readRunnerConfig, type OpenPaperPos } from '@/lib/engine/paperRunner';
@@ -48,12 +49,13 @@ export const runtime = 'nodejs';
 function signalFrom(body: any): { signal: EntrySignalId; bad: string | null } {
   const raw = body?.signal ?? body?.strategy;
   if (raw == null || String(raw).trim() === '') return { signal: DEFAULT_ENTRY_SIGNAL, bad: null };
-  const got = parseEntrySignal(raw);
+  const parsed = parseEntrySignal(raw);
+  const got = parsed === PAPER_SWING_RECLAIM ? null : parsed;
   return got
     ? { signal: got, bad: null }
     : { signal: DEFAULT_ENTRY_SIGNAL,
         bad: `알 수 없는 진입 전략입니다: ${String(raw).slice(0, 40)} `
-           + `(가능: ${ENTRY_SIGNAL_IDS.join(' · ')})` };
+           + `(가능: ${ENTRY_SIGNAL_IDS.filter(id => id !== PAPER_SWING_RECLAIM).join(' · ')})` };
 }
 
 /** 데모가 볼 종목. PAPER_SYMBOLS로 바꾼다 */
@@ -114,6 +116,21 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
     .select('id, symbol, side, fill_price, entry_price, quantity, stop_loss, take_profit, liquidation_price, opened_at, margin')
     .eq('user_id', uid).eq('paper_account_id', scope.accountId).eq('status', 'open');
 
+  // 목록 자체를 못 받았다. **`[]`로 평탄화하면 "포지션 0건"과 같아진다** —
+  // `availableView`의 2차 방어(`!Array.isArray` → 미확인 1건)에 원본이 닿지
+  // 못해 가용 잔고가 잔고 전액으로 나오고, `open`도 빈 목록이 되어
+  // `openCount: 0`으로 진입 관문까지 함께 열린다. 실측(검수 r98):
+  //   availableView(10_000, null) → available null   ← 방어가 사는 쪽
+  //   availableView(10_000, [])   → available 10_000  ← 평탄화한 쪽
+  // 못 읽은 것은 0건이 아니다. `error`만 보는 1차 방어를 통과해도 여기서 멈춘다.
+  if (!Array.isArray(rows)) {
+    return {
+      ok: false, error: 'positions_unreadable',
+      message: '열린 모의 포지션 목록을 받지 못해 이번 사이클을 건너뜁니다 — 포지션이 0건이라는 뜻이 아닙니다',
+      steps,
+    };
+  }
+
   if (readErr) {
     // 무엇이 열려 있는지 모르는 채로 새로 넣지 않는다. 중복 진입이 되고,
     // 손절이 걸려야 할 포지션을 그냥 두는 것이기도 하다.
@@ -124,7 +141,7 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
     };
   }
 
-  const open = (Array.isArray(rows) ? rows : []).map(toOpenPos);
+  const open = rows.map(toOpenPos);
   const marks: Record<string, number | null> = {};
   for (const s of Array.from(new Set([...open.map(p => p.symbol), ...symbols]))) {
     marks[s] = await markPriceOf(s);
@@ -172,15 +189,20 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
 
   // ── 3. 진입 ───────────────────────────────────────────────────
   // 가용 잔고 = 잔고 − 열린 포지션이 물고 있는 증거금.
+  //
+  // 계산은 `paperAvailable` 한 곳에 있다 — `/api/paper/account` ·
+  // `/api/paper/positions` · `/api/paper/order`와 같은 함수다. 예전 이 자리는
+  // `Number(p.margin) || 0`이었다. 못 읽은 증거금을 0으로, 음수 증거금은
+  // 더해서 세어 **가용 잔고가 부푼 채로 진입 수량을 계획했다.**
+  // 못 읽었으면 `null`이고, `planEntry`가 진입하지 않는다.
   let available: number | null = null;
   try {
     const { getPaperAccount } = await import('@/lib/engine/paperStore');
+    const { availableView } = await import('@/lib/engine/paperAvailable');
     const acct = await getPaperAccount(sb, uid);
-    const used = (Array.isArray(rows) ? rows : [])
-      .filter((r: any) => stillOpen.some(p => p.id === String(r.id)))
-      .reduce((a: number, p: any) => a + (Number(p.margin) || 0), 0);
-    const bal = Number(acct?.balance);
-    available = Number.isFinite(bal) ? bal - used : null;
+    const openRows = rows
+      .filter((r: any) => stillOpen.some(p => p.id === String(r.id)));
+    available = availableView(acct?.balance, openRows).available;
   } catch { available = null; }
 
   const { collectRegime } = await import('@/lib/risk/regimeCheck');
@@ -226,7 +248,7 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
     // 돌려 나란히 보여 준다. 어느 전략이 지금 무엇을 보고 있는지 비교하는
     // 데 돈이 들지 않아야 한다.
     const signals = dryRun
-      ? ENTRY_SIGNAL_IDS.map(id => {
+      ? ENTRY_SIGNAL_IDS.filter(id => id !== PAPER_SWING_RECLAIM).map(id => {
           const p = planEntry({ ...common, signal: id });
           return { signal: id, label: ENTRY_SIGNAL_LABEL[id], kind: p.kind,
             side: p.side ?? null, reason: p.reason };
