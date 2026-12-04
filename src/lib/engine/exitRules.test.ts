@@ -1,5 +1,6 @@
 import { test, eq, assert } from '../../test/harness';
 import { exitOnBar, exitOnMark, type ExitPos, type Bar } from './exitRules';
+import { planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 
 export function runExitRulesTests() {
   console.log('[청산 규칙 — 데모와 백테스트가 같은 기계를 돌린다]');
@@ -318,4 +319,54 @@ export function runExitRulesTests() {
     eq(exitOnMark(long({ stop: null, takeProfit: null, liquidation: null,
       openedAt: null as any }), 100, T, CFG), null);
   });
+
+  // 실제 PAPER 호출부에서 시각 불명인 한 포지션이 다른 포지션의 시간 청산이나
+  // 보호 작업을 막지 않는지 확인한다. 거래소/DB 체결 시험이 아닌 합성 입력이다.
+  for (const side of ['LONG', 'SHORT'] as const) {
+    const T = 1_775_000_000_000;
+    const paperPos = (id: string, openedAt: unknown, protectedStop = false): OpenPaperPos => ({
+      id, symbol: 'BTCUSDT', side, fillPrice: 100, quantity: 1,
+      stopLoss: protectedStop ? (side === 'LONG' ? 101 : 99) : null,
+      takeProfit: null, liquidationPrice: null, openedAt: openedAt as number,
+    });
+    for (const [label, openedAt] of [
+      ['null', null], ['boolean', true], ['array', []], ['empty', ''],
+      ['whitespace', '   '], ['zero-sentinel', 0], ['numeric-string', String(T - 73 * H)],
+    ] as const) {
+      test(`PAPER ${side}: ${label} 시각을 보유 초과로 닫지 않고 다른 보호 작업을 계속한다`, () => {
+        const positions = [
+          paperPos('unknown-time', openedAt),
+          paperPos('known-old', T - 73 * H),
+          paperPos('protected', openedAt, true),
+        ];
+        const actions = planExits(positions, 100, T, { ...DEFAULT_RUNNER });
+        eq(actions.length, 2);
+        eq(actions[0].positionId, 'known-old');
+        eq(actions[0].exitReason, 'MAX_HOLD');
+        eq(actions[1].positionId, 'protected');
+        eq(actions[1].exitReason, 'SL');
+        eq(positions[0].openedAt, openedAt, '원본의 미확인 시각을 0으로 덮어쓰지 않는다');
+      });
+    }
+    test(`PAPER ${side}: 72시간 경계 전후 1ms와 시간 청산 비활성 설정을 보존한다`, () => {
+      for (const [delta, expected] of [[-1, 0], [0, 1], [1, 1]]) {
+        const actions = planExits([paperPos('boundary', T - 72 * H - delta)], 100, T,
+          { ...DEFAULT_RUNNER });
+        eq(actions.length, expected);
+        if (expected) eq(actions[0].exitReason, 'MAX_HOLD');
+      }
+      eq(planExits([paperPos('disabled', T - 73 * H)], 100, T,
+        { ...DEFAULT_RUNNER, maxHoldHours: 0 }).length, 0);
+    });
+    test(`PAPER ${side}: 현재 시각 미확인도 시간 청산만 보류하고 손절은 유지한다`, () => {
+      for (const now of [null, undefined, true, String(T), 0, NaN, Infinity]) {
+        const actions = planExits([
+          paperPos('time-only', T - 73 * H), paperPos('protected', T - H, true),
+        ], 100, now as number, { ...DEFAULT_RUNNER });
+        eq(actions.length, 1);
+        eq(actions[0].positionId, 'protected');
+        eq(actions[0].exitReason, 'SL');
+      }
+    });
+  }
 }
