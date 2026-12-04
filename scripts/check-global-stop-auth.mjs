@@ -40,14 +40,61 @@ if (!/from '@\/lib\/auth\/authToken'/.test(src)) {
   err(`${PAGE}: 정본 인증 모듈(lib/auth/authToken)을 쓰지 않습니다`);
 }
 
-/** 함수 본문을 이름으로 잘라 온다. 정규식으로 자르면 여러 줄 시그니처에서
- *  타입 블록까지만 잡혀 본문을 못 본다 — 이 저장소에서 실제로 겪었다. */
+/**
+ * 선언 하나의 **실제 범위**를 괄호 균형으로 잘라 온다.
+ *
+ * 정규식으로 자르면 여러 줄 시그니처에서 타입 블록까지만 잡혀 본문을 못
+ * 본다 — 이 저장소에서 실제로 겪었다. 그래서 다음 선언을 찾아 그 앞까지
+ * 자르는 쪽으로 바꿨는데, 그 "다음 선언"이 **두 칸 들여쓰기 + `useCallback`
+ * 또는 `async`** 모양에만 맞춰져 있었다:
+ *
+ *     const next = rest.slice(1).search(/\n  const \w+\s*=\s*(useCallback|async)/);
+ *     return next < 0 ? rest : rest.slice(0, next + 1);
+ *
+ * `AutoPage.tsx`에서 `handleGlobalStop`(501행)의 다음 해당 선언은
+ * `refresh`(1387행)였다. 그래서 본문이 **885줄**로 흘러넘쳤다. `ed00c1a4`에서
+ * 실제로 쟀다 (`scripts/test-global-stop-body-scope.mjs`가 같은 것을 잰다):
+ *
+ *   · 대조군 — 끄는 호출을 **실제로** 떼면 rc=1
+ *   · 거짓 초록 — 떼고, 흘러넘친 범위 안의 **무관한 화살표 함수**에
+ *     인증된 `method:'PATCH'` 호출을 두면 rc=0. 전체정지 버튼이 아무
+ *     요청도 보내지 않는데 검사기가 통과한다 — 이 검사기가 존재하는
+ *     이유 그 자체다.
+ *
+ * 그래서 다음 선언을 **추측하지 않고** 선언 자신의 끝을 찾는다. 괄호·중괄호·
+ * 대괄호를 함께 세고 문자열은 건너뛰며, **본문 중괄호를 한 번이라도 지난 뒤**
+ * 깊이가 0으로 돌아오는 자리에서 끝낸다.
+ *
+ * 세미콜론으로 끝내지 않는 이유: `};`의 `;`를 기다리면 누가 세미콜론을 빼는
+ * 순간 범위가 다시 파일 뒤쪽으로 흘러넘친다. 닫는 괄호는 문법이 보장한다.
+ *
+ * 중괄호를 지났는지 보는 이유: `const x = async () => {…}`에서 매개변수
+ * `()`만으로 깊이가 0으로 돌아오므로, 그 자리에서 끝내면 본문을 못 본다.
+ *
+ * 끝을 **못 찾으면 빈 값**을 돌려준다. 호출부가 "찾지 못했습니다"로
+ * 실패시킨다 — 파일 끝까지 넘겨서 통과시키지 않는다.
+ */
 function bodyOf(name) {
   const i = src.indexOf(name);
   if (i < 0) return '';
-  const rest = src.slice(i);
-  const next = rest.slice(1).search(/\n  const \w+\s*=\s*(useCallback|async)/);
-  return next < 0 ? rest : rest.slice(0, next + 1);
+  let depth = 0;
+  let sawBody = false;
+  for (let k = i; k < src.length; k += 1) {
+    const c = src[k];
+    if (c === "'" || c === '"' || c === '`') {       // 문자열 안의 괄호는 괄호가 아니다
+      k += 1;
+      while (k < src.length && src[k] !== c) { if (src[k] === '\\') k += 1; k += 1; }
+      continue;
+    }
+    if (c === '(' || c === '[') { depth += 1; continue; }
+    if (c === '{') { depth += 1; sawBody = true; continue; }
+    if (c === ')' || c === '}' || c === ']') {
+      depth -= 1;
+      if (depth === 0 && sawBody) return src.slice(i, k + 1);
+      continue;
+    }
+  }
+  return '';
 }
 
 /** 토큰을 담은 변수 이름. 이름이 바뀌어도 따라간다. */
