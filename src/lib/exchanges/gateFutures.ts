@@ -1186,7 +1186,7 @@ export async function closeAllPositionsGateFutures(
  */
 export async function cancelOrderGateFutures(
   key: string, secret: string, orderId: string | number,
-  opts?: { bucket?: 'price' | 'normal' | null; testnet?: boolean },
+  opts?: { bucket?: 'price' | 'normal' | null; testnet?: boolean; strictBucket?: boolean },
 ): Promise<{ success: boolean; bucket: 'price' | 'normal' | null; message: string }> {
   const testnet = opts?.testnet !== false;
   // **십진 문자열 그대로 쓴다.** 안전 범위를 벗어난 `number`가 들어오면
@@ -1200,8 +1200,14 @@ export async function cancelOrderGateFutures(
         : '주문 번호가 없어 취소하지 못했습니다' };
   }
 
-  const order: Array<'price' | 'normal'> =
-    opts?.bucket === 'normal' ? ['normal', 'price'] : ['price', 'normal'];
+  // A caller with an owned ID from one namespace must never delete the same
+  // numeric ID in the other namespace. Legacy callers keep their fallback.
+  if (opts?.strictBucket === true && opts.bucket !== 'normal' && opts.bucket !== 'price') {
+    return { success: false, bucket: null, message: '취소할 주문 장부를 확인하지 못했습니다' };
+  }
+  const order: Array<'price' | 'normal'> = opts?.strictBucket === true
+    ? [opts.bucket as 'price' | 'normal']
+    : opts?.bucket === 'normal' ? ['normal', 'price'] : ['price', 'normal'];
 
   const errs: string[] = [];
   for (const b of order) {

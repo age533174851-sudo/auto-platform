@@ -49,20 +49,52 @@ function run(s) {
 
     const S = ${JSON.stringify(s)};
     const cancels = [];
+    const normalCancels = [];
+    let normalReads = 0;
+    const requests = [];
+    if (S.realVenue) globalThis.fetch = async (address, init) => {
+      const assert = require('node:assert/strict'), crypto = require('node:crypto');
+      const u = new URL(address), method = init.method;
+      assert.equal(u.origin, 'https://api-testnet.gateapi.io');
+      const hash = crypto.createHash('sha512').update(init.body || '').digest('hex');
+      const payload = [method,u.pathname,u.search.slice(1),hash,init.headers.Timestamp].join(String.fromCharCode(10));
+      assert.equal(init.headers.SIGN,crypto.createHmac('sha512','s').update(payload).digest('hex'));
+      requests.push({method,path:u.pathname});
+      if (method === 'GET' && u.pathname.endsWith('/positions')) return Response.json([]);
+      if (method === 'GET' && u.pathname.endsWith('/orders')) {
+        normalReads++;
+        const rows = normalReads === 1 || S.normalLeftover === 'ECHO' ? S.orders : S.normalLeftover;
+        return Response.json(rows.map(o=>({id:o.id,contract:o.symbol})));
+      }
+      if (method === 'DELETE' && u.pathname.includes('/orders/'))
+        return Response.json({id:'111',label:'ORDER_NOT_FOUND'},{status:S.normalDeleteStatus || 200});
+      if (method === 'DELETE' && u.pathname.includes('/price_orders/'))
+        return Response.json({id:'111',label:'ORDER_NOT_FOUND'},{status:S.priceDeleteStatus || 200});
+      throw Error('unexpected fixture request '+method+' '+u.pathname);
+    };
     let sent = 0;
     // D 단계에서는 종료 주문이 나간 뒤 포지션이 0으로 읽힌다.
     const positionsNow = () => (S.positions && sent === 0) ? S.positions : [];
 
     const originalLoad = Module._load;
     Module._load = function(request, parent, ...rest) {
-      if (request === '@/lib/exchanges/futuresAdapter') return {
-        futuresOpenOrdersAll: async () => ({ ok: true, error: null, orders: S.orders }),
+      if (!S.realVenue && request === '@/lib/exchanges/futuresAdapter') return {
+        futuresOpenOrdersAll: async () => {
+          normalReads++;
+          if (normalReads === 1 || S.exchange !== 'gate') return { ok: true, error: null, orders: S.orders };
+          const rows = S.normalLeftover === 'ECHO' ? S.orders : S.normalLeftover;
+          return { ok: rows !== null, error: rows === null ? 'unreadable' : null, orders: rows };
+        },
+        futuresCancelOrder: async (exchange, _key, _secret, testnet, args) => {
+          normalCancels.push({ exchange, testnet, ...args });
+          return { success: true, message: 'accepted' };
+        },
         futuresFindByClientId: async () => ({ ok: true, found: false }),
       };
-      if (request === '@/lib/exchanges/futuresExec') return {
+      if (!S.realVenue && request === '@/lib/exchanges/futuresExec') return {
         futuresListPositions: async () => ({ ok: true, error: null, positions: positionsNow() }),
       };
-      if (request === '@/lib/engine/venuePositionOps') return {
+      if (!S.realVenue && request === '@/lib/engine/venuePositionOps') return {
         accountCloseModeGate: async () => ({ ok: true, code: 'ONE_WAY', mode: 'ONE_WAY', message: '' }),
         cancelExact: async (_c, _symbol, ids) => {
           cancels.push(...ids);
@@ -83,15 +115,21 @@ function run(s) {
     const { killCompletion } = require('./src/lib/risk/killSwitchTruth.ts');
     const sb = { from: () => ({ insert: async () => ({ error: null }) }) };
     (async () => {
+      if (S.adapterOnly) {
+        const fa = require('./src/lib/exchanges/futuresAdapter.ts');
+        const adapter = await fa.futuresCancelOrder('gate','k','s',true,
+          {orderId:'111',bucket:S.bucket,strictBucket:S.strictBucket});
+        process.stdout.write(JSON.stringify({adapter,requests}));return;
+      }
       const r = await executeKillActions(sb, 'u1', 'conn-1', {
-        key: 'k', secret: 's', testnet: true, exchange: 'binance', actionMode: S.mode,
+        key: 'k', secret: 's', testnet: true, exchange: S.exchange || 'binance', actionMode: S.mode,
       });
       let completion = null;
       try {
         completion = killCompletion({ actionMode: S.mode, exec: { ran: true, ...r },
           leftover: { code: 'CLEAR' } });
       } catch (e) { completion = { error: String(e && e.message || e) }; }
-      process.stdout.write(JSON.stringify({ cancel: r.cancel, close: r.close, cancels, completion }));
+      process.stdout.write(JSON.stringify({ cancel: r.cancel, close: r.close, cancels, normalCancels, normalReads, requests, completion }));
     })().catch(e => { process.stdout.write(JSON.stringify({ crash: String(e && e.stack || e) })); });
   `], { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const j = JSON.parse(out);
@@ -161,4 +199,66 @@ test('D 단계: 재조회 실패(null)는 실패 · 0건', () => {
   const r = run({ ...D, leftover: null });
   assert.equal(r.cancel.success, false);
   assert.equal(r.cancel.count, 0);
+});
+
+for (const base of [C,D]) test('Gate '+base.mode+': normal order remaining cannot disappear in an empty price book',()=>{
+  const r=run({...base,exchange:'gate',leftover:[],normalLeftover:'ECHO'});
+  assert.equal(r.cancel.success,false);assert.equal(r.cancel.count,0);
+  assert.equal(r.cancels.length,0,'regular IDs must not reach protective cancellation');
+  assert.equal(r.normalCancels.length,3);
+  assert.ok(r.normalCancels.every(c=>c.bucket==='normal'&&c.orderId===base.orders[0].id));
+});
+for (const rows of [null,{error:'bad shape'},[{id:null,symbol:'SOLUSDT'}]]) test('Gate normal readback fails closed: '+JSON.stringify(rows),()=>{
+  const r=run({...C,exchange:'gate',leftover:[],normalLeftover:rows});
+  assert.equal(r.cancel.success,false);assert.equal(r.cancel.count,0);
+  assert.equal(r.normalCancels.length,1,'unreadable readback stops retries');
+});
+test('Gate normal disappearance is confirmed even if price book still contains the same numeric ID',()=>{
+  const r=run({...C,exchange:'gate',leftover:'ECHO',normalLeftover:[]});
+  assert.equal(r.cancel.success,true);assert.equal(r.cancel.count,1);
+  assert.equal(r.cancels.length,0);assert.equal(r.normalCancels.length,1);
+  assert.deepEqual(r.normalCancels[0],{exchange:'gate',testnet:true,symbol:'SOLUSDT',orderId:'111',bucket:'normal',strictBucket:true});
+});
+test('Gate partial disappearance counts only verified IDs and retries only the remainder',()=>{
+  const r=run({...C,orders:[...C.orders,{id:'112',symbol:'SOLUSDT'}],exchange:'gate',leftover:[],normalLeftover:C.orders});
+  assert.equal(r.cancel.success,false);assert.equal(r.cancel.count,1);
+  assert.deepEqual(r.normalCancels.map(c=>c.orderId),['111','112','111','111']);
+});
+test('Gate regular orders of other symbols do not redirect the exact cancellation',()=>{
+  const r=run({...C,exchange:'gate',leftover:[],normalLeftover:[{id:'111',symbol:'ETHUSDT'}]});
+  assert.equal(r.cancel.success,true);assert.equal(r.cancel.count,1);
+  assert.equal(r.normalCancels.length,1);assert.equal(r.normalCancels[0].symbol,'SOLUSDT');
+});
+test('a planned ID omitted during symbol mapping cannot report successful cancellation',()=>{
+  const r=run({...C,orders:[{id:' 111 ',symbol:'SOLUSDT'}],leftover:[]});
+  assert.equal(r.cancel.success,false);assert.equal(r.cancel.count,0);
+  assert.equal(r.cancels.length,0);
+});
+
+test('real Gate adapters sign only normal exact-ID DELETEs and same-book GETs, even on404',()=>{
+  const r=run({...C,exchange:'gate',orders:[{id:'111',symbol:'SOL_USDT'}],normalLeftover:'ECHO',normalDeleteStatus:404,realVenue:true});
+  assert.equal(r.cancel.success,false);assert.equal(r.cancel.count,0);
+  assert.equal(r.requests.filter(v=>v.method==='DELETE').length,3);
+  assert.ok(r.requests.filter(v=>v.method==='DELETE').every(v=>v.path==='/api/v4/futures/usdt/orders/111'));
+  assert.equal(r.requests.some(v=>v.path.includes('price_orders')),false);
+  assert.equal(r.normalReads,4);
+});
+test('strict normal adapter404 never probes a conditional order with the same ID',()=>{
+  const r=run({adapterOnly:true,realVenue:true,bucket:'normal',strictBucket:true,normalDeleteStatus:404});
+  assert.equal(r.adapter.success,false);
+  assert.deepEqual(r.requests,[{method:'DELETE',path:'/api/v4/futures/usdt/orders/111'}]);
+});
+test('strict conditional adapter404 never probes a normal order with the same ID',()=>{
+  const r=run({adapterOnly:true,realVenue:true,bucket:'price',strictBucket:true,priceDeleteStatus:404});
+  assert.equal(r.adapter.success,false);
+  assert.deepEqual(r.requests,[{method:'DELETE',path:'/api/v4/futures/usdt/price_orders/111'}]);
+});
+test('strict adapter without a proven namespace submits nothing',()=>{
+  const r=run({adapterOnly:true,realVenue:true,strictBucket:true});
+  assert.equal(r.adapter.success,false);assert.deepEqual(r.requests,[]);
+});
+test('legacy adapter callers keep their existing fallback unless strict is selected',()=>{
+  const r=run({adapterOnly:true,realVenue:true,bucket:'normal',normalDeleteStatus:404});
+  assert.equal(r.adapter.success,true);
+  assert.deepEqual(r.requests.map(v=>v.path),['/api/v4/futures/usdt/orders/111','/api/v4/futures/usdt/price_orders/111']);
 });

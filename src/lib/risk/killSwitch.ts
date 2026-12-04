@@ -437,11 +437,39 @@ export async function executeKillActions(
    * 언젠가 한쪽만 고쳐진다.
    */
   const cancelVerified = async (ids: string[]): Promise<{ ok: boolean; cancelled: number }> => {
-    const { cancelLedger } = await import('@/lib/engine/protectionLedger');
+    const { cancelLedger, orderIdOf } = await import('@/lib/engine/protectionLedger');
     let okAll = true;
     let done = 0;
     for (const t of targetSymbolsOf(ids, ordersSnapshot)) {
-      const r = await ops.cancelExact(creds as any, t.symbol, t.ids).catch(() => null);
+      // This snapshot comes from futuresOpenOrdersAll: Gate regular orders,
+      // not price_orders. Cancel and re-read that same namespace and symbol.
+      const cancelNormalGate = async () => {
+        const attempts = t.ids.map(id => ({ id, requested: false, httpOk: false,
+          response: null as string | null, tries: 0 }));
+        let leftover: any[] | null = null;
+        let pending = [...t.ids];
+        for (let round = 0; round < 3 && pending.length > 0; round++) {
+          for (const id of pending) {
+            const a = attempts.find(v => v.id === id)!;
+            a.requested = true; a.tries++;
+            try {
+              const reply = await fa.futuresCancelOrder(ex as any, opts.key, opts.secret, opts.testnet,
+                { symbol: t.symbol, orderId: id, bucket: 'normal', strictBucket: true });
+              a.httpOk = reply.success === true;
+              a.response = a.httpOk ? '일반 주문 취소 접수' : '일반 주문 취소 요청 미확인';
+            } catch { a.httpOk = false; a.response = '일반 주문 취소 요청 미확인'; }
+          }
+          leftover = null;
+          const fresh = await readOpenOrders().catch(() => null);
+          if (fresh?.ok !== true || !Array.isArray(fresh.rows)
+            || fresh.rows.some(o => !orderIdOf(o) || !String(o?.symbol ?? '').trim())) break;
+          leftover = fresh.rows.filter(o => String(o.symbol).trim().toUpperCase() === t.symbol);
+          pending = cancelLedger({ ids: t.ids, attempts, leftover }).stillPresent;
+        }
+        return { attempts, leftover };
+      };
+      const r = await (ex === 'gate' ? cancelNormalGate()
+        : ops.cancelExact(creds as any, t.symbol, t.ids)).catch(() => null);
       if (r == null || r.leftover == null) { okAll = false; continue; }
       const led = cancelLedger({ ids: t.ids, attempts: r.attempts, leftover: r.leftover });
       const confirmed = led.entries.filter(e => e.state === 'CANCEL_CONFIRMED').length;
@@ -449,7 +477,7 @@ export async function executeKillActions(
       if (!led.ok || confirmed !== t.ids.length) okAll = false;
       done += confirmed;
     }
-    return { ok: okAll, cancelled: done };
+    return { ok: okAll && done === ids.length, cancelled: done };
   };
 
   // ── ③ 닫는 단계(`D`) — 모드 관문을 지나는 하나의 순서 ──
