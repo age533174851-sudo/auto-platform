@@ -77,10 +77,47 @@ export function checkEventWindow(
   return { blocked: false, reason: '회피 대상 지표 없음' };
 }
 
-// 캘린더 API 응답 → EconEvent[] 변환
-export function parseCalendarEvents(raw: any[]): EconEvent[] {
+/**
+ * 일정 목록을 읽은 결과. **버린 것을 세어 함께 돌려준다.**
+ *
+ * 이 읽기는 시각을 못 읽은 일정을 버린다. 버리는 것
+ * 자체는 옳다 — 비교할 시각이 없으면 회피 창을 만들 수 없고, 못 읽은
+ * 일정을 '하루 종일 회피'로 올리면 쓰레기 한 줄이 매매를 통째로 멈춘다.
+ *
+ * 틀린 것은 **그 사실이 아무 데도 남지 않는다**는 것이다. 2026-12-04 실측
+ * (기준 main `57736350`, 고영향 5건을 넣고 직접 실행):
+ *
+ *     받은 일정 5건 → 읽은 일정 1건 (조용히 사라진 4건)
+ *     회피 판정: blocked=false  reason=회피 대상 지표 없음
+ *
+ * 게이트가 자기 이유에 **못 읽은 것을 "없음"으로 적는다.** 저장소
+ * `CLAUDE.md`가 금지한 그것이다 — "UNKNOWN을 0으로 적지 않는다. 확인하지
+ * 못한 것은 통과가 아니다."
+ *
+ * 이 읽기는 **버리는 판단을 바꾸지 않는다.** 숫자를 돌려줄 자리를 만들어서,
+ * 부르는 쪽이 "회피 대상 없음"과 "확인하지 못했음"을 구분할 수 있게 한다.
+ *
+ * **얇은 겉껍데기(`parseCalendarEvents`)를 남기지 않았다.** `check-wiring`이
+ * 그것을 "돈 경로에 아무도 부르지 않는 판정 함수"로 잡았고, 그 지적이
+ * 옳다 — 같은 판정이 두 이름으로 있으면 언젠가 한쪽만 고쳐진다.
+ */
+export interface CalendarRead {
+  events: EconEvent[];
+  /** 받았지만 시각을 읽지 못해 회피 판정에 넣지 못한 일정 수 */
+  unreadable: number;
+  /** 애초에 목록을 받지 못했다 (배열이 아니다). `unreadable`과 다른 사실이다 */
+  listUnreadable: boolean;
+}
+
+/** 일정 목록을 읽고 **버린 수까지** 돌려준다 */
+export function parseCalendarEventsRead(raw: any): CalendarRead {
+  // `[]`와 "배열이 아니다"는 다른 사실이다. 앞은 일정이 없는 것이고
+  // 뒤는 목록을 못 받은 것이다 — 뒤를 '일정 0건'으로 적으면 회피가
+  // 켜져 있는데 아무것도 막지 않는 상태가 정상으로 보인다.
+  if (!Array.isArray(raw)) return { events: [], unreadable: 0, listUnreadable: true };
   const out: EconEvent[] = [];
-  for (const e of raw || []) {
+  let unreadable = 0;
+  for (const e of raw) {
     // date(YYYY-MM-DD) + time(HH:MM) → epoch
     let at = 0;
     if (e.at) at = e.at;
@@ -90,7 +127,8 @@ export function parseCalendarEvents(raw: any[]): EconEvent[] {
     } else if (e.date) {
       at = new Date(e.date).getTime();
     }
-    if (!at || isNaN(at)) continue;
+    // 버리는 판단은 그대로다. **버렸다는 사실만 센다.**
+    if (!at || isNaN(at)) { unreadable++; continue; }
     // `time_known === false`만 하루 종일로 본다. 값이 없으면(옛 행·다른
     // 공급자) 시각을 아는 것으로 둔다 — 없는 값을 '모른다'로 읽으면
     // 기존 일정이 전부 하루 종일 회피가 되어 매매가 통째로 멈춘다.
@@ -100,5 +138,5 @@ export function parseCalendarEvents(raw: any[]): EconEvent[] {
       impact: e.impact || 'medium', at, dayOnly,
     });
   }
-  return out;
+  return { events: out, unreadable, listUnreadable: false };
 }

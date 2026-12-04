@@ -1,5 +1,6 @@
 import { test, eq, assert } from '../../test/harness';
-import { checkEventWindow, parseCalendarEvents, type EconEvent } from './eventGuard';
+import { checkEventWindow, parseCalendarEventsRead, type EconEvent } from './eventGuard';
+import { readFileSync } from 'node:fs';
 
 export function runEventGuardTests() {
   console.log('[지표 회피 — 시각을 모르면 하루를 막는다]');
@@ -69,23 +70,100 @@ export function runEventGuardTests() {
     // 값이 없으면(옛 행·다른 공급자) 시각을 아는 것으로 둔다. 없는 값을
     // '모른다'로 읽으면 기존 일정이 전부 하루 종일 회피가 되어 매매가
     // 통째로 멈춘다.
-    const [a, b, c] = parseCalendarEvents([
+    const [a, b, c] = parseCalendarEventsRead([
       { id: '1', title: 'A', impact: 'high', at: 1_700_000_000_000, time_known: false },
       { id: '2', title: 'B', impact: 'high', at: 1_700_000_000_000, time_known: true },
       { id: '3', title: 'C', impact: 'high', at: 1_700_000_000_000 },
-    ]);
+    ]).events;
     eq(a.dayOnly, true);
     eq(b.dayOnly, false);
     eq(c.dayOnly, false);
   });
 
   test('시각을 못 만들면 버린다', () => {
-    eq(parseCalendarEvents([{ id: '1', title: 'A' }]).length, 0);
-    eq(parseCalendarEvents([{ id: '1', title: 'A', date: 'nope' }]).length, 0);
+    eq(parseCalendarEventsRead([{ id: '1', title: 'A' }]).events.length, 0);
+    eq(parseCalendarEventsRead([{ id: '1', title: 'A', date: 'nope' }]).events.length, 0);
   });
 
   test('빈 입력에도 터지지 않는다', () => {
-    eq(parseCalendarEvents(null as any).length, 0);
+    eq(parseCalendarEventsRead(null as any).events.length, 0);
     eq(checkEventWindow([]).blocked, false);
+  });
+
+  // ── 버린 일정이 아무 데도 남지 않았다 ──────────────────────
+  //
+  // 2026-12-04 실측(기준 main `57736350`, 고영향 5건을 직접 넣고 실행):
+  //
+  //     받은 일정 5건 → 읽은 일정 1건 (조용히 사라진 4건)
+  //     회피 판정: blocked=false  reason=회피 대상 지표 없음
+  //
+  // 게이트가 자기 이유에 **못 읽은 것을 "없음"으로 적었다.** 저장소
+  // CLAUDE.md 가 금지한 그것이다 — "UNKNOWN을 0으로 적지 않는다.
+  // 확인하지 못한 것은 통과가 아니다."
+
+  test('★ 버린 일정 수를 돌려준다 — 판정은 그대로다', () => {
+    const raw = [
+      { id: '1', title: 'CPI', impact: 'high', date: '2026-12-04', time: '13:30' },
+      { id: '2', title: 'FOMC', impact: 'high' },                       // 날짜 없음
+      { id: '3', title: 'NFP', impact: 'high', date: 'nope' },          // 못 읽는 날짜
+      { id: '4', title: 'PPI', impact: 'high', date: '2026-12-04', time: 'bad' },
+      { id: '5', title: 'GDP', impact: 'high', date: null },
+    ];
+    const r = parseCalendarEventsRead(raw);
+    eq(r.events.length, 1, '읽은 일정');
+    eq(r.unreadable, 4, '버린 일정을 센다');
+    eq(r.listUnreadable, false);
+    // **버리는 판단은 하나도 바뀌지 않았다** — 바뀌면 회피 판정이 바뀐다.
+    eq(r.events[0].title, 'CPI');
+    eq(r.events[0].impact, 'high');
+    eq(r.events[0].dayOnly, false);
+  });
+
+  test('★ 목록을 못 받은 것과 일정 0건을 구분한다', () => {
+    // 앞은 "일정이 없다", 뒤는 "목록을 못 받았다". 뒤를 0건으로 적으면
+    // 회피가 켜져 있는데 아무것도 막지 않는 상태가 정상으로 보인다.
+    const empty = parseCalendarEventsRead([]);
+    eq(empty.listUnreadable, false, '빈 배열은 받은 것이다');
+    eq(empty.unreadable, 0);
+    for (const bad of [null, undefined, 'nope', 5, { error: 'unauthorized' }] as any[]) {
+      const r = parseCalendarEventsRead(bad);
+      eq(r.listUnreadable, true, String(bad));
+      eq(r.events.length, 0);
+      eq(r.unreadable, 0, '버린 일정과 목록 미수신은 다른 숫자다');
+    }
+    // 예전 모양은 그대로 터지지 않는다
+    eq(parseCalendarEventsRead(null as any).events.length, 0);
+  });
+
+  test('★ 읽은 일정의 회피 판정은 전과 같다 (대조군)', () => {
+    const at = Date.now() + 20 * MIN;
+    const raw = [{ id: '1', title: 'CPI', impact: 'high', at }];
+    const r = parseCalendarEventsRead(raw);
+    eq(r.unreadable, 0);
+    eq(checkEventWindow(r.events, { beforeMin: 30, afterMin: 60, minImpact: 'high' }).blocked, true,
+      '읽은 일정은 전과 똑같이 막는다');
+  });
+
+  test('★ AutoTradeEngine 이 이 숫자를 실제로 장부에 남긴다 (배선)', () => {
+    // 모듈만 바꾸고 배선을 안 하면 CLAUDE.md 가 적어 둔 상습 고장이다.
+    const code = readFileSync('src/components/AutoTradeEngine.tsx', 'utf8');
+    assert(code.includes('parseCalendarEventsRead'), '정본 읽기를 부르지 않는다');
+    assert(!/parseCalendarEvents\b(?!Read)/.test(code.split('eventGuard')[1] ?? ''),
+      '예전 읽기가 남아 있으면 숫자가 버려진다');
+    assert(code.includes('read.listUnreadable') && code.includes('read.unreadable'),
+      '두 사실을 둘 다 보지 않는다');
+    assert(/일정 목록을 받지 못했습니다/.test(code), '목록 미수신을 적지 않는다');
+    assert(/발표 시각을 읽지 못해/.test(code), '버린 일정 수를 적지 않는다');
+    assert(/회피 없이 진행했습니다/.test(code), '회피를 못 한 회차를 적지 않는다');
+    // **두 게이트 모두** 빈 catch 가 돌아오지 않았는지 센다. 그것이 이
+    // 결함의 가장 윗겹이고, 한쪽만 고치면 다른 쪽이 같은 자리로 돌아온다.
+    // (`:45` 환율 대체값과 브라우저 알림의 빈 catch 는 삼키는 것이 맞아
+    //  범위에 넣지 않는다 — 막는 판정이 아니다.)
+    assert(/필터 없이 진행했습니다/.test(code), '레짐 게이트의 빈 catch 가 남아 있다');
+    const after = code.split('경제지표 회피 게이트')[1] ?? '';
+    const gates = after.split('live 모드: 실제 거래소 주문')[0];
+    assert(gates.length > 0 && gates.length < after.length, '게이트 구간을 잘라내지 못했다');
+    assert(!/\}\s*catch\s*\{\s*\}/.test(gates),
+      '게이트 구간에 빈 catch 가 남아 있다 — 막는 판정을 조용히 건너뛴다');
   });
 }
