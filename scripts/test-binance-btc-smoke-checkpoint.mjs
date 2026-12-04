@@ -140,3 +140,27 @@ for(const [name,intent] of [
  const r=row('CLOSING');r.steps._btcSmokeCloseIntent=intent;
  assert.equal(plan(scope(),r,{kind:'EXIT',clientOrderId:X.clientOrderId}).code,'EXIT_INTENT_UNCONFIRMED');
 });
+
+// PostgreSQL timestamps can change within a JS millisecond. Such a checkpoint
+// cannot reuse receipts obtained before that write, even with identical fields.
+for (const field of ['created_at','updated_at','settle_claimed_at','hold_until']) {
+ test('microsecond checkpoint change invalidates '+field,()=>{
+  const r=row('CLOSING');r[field]=iso(field==='created_at'?100000:200000).replace('.000Z','.000001Z');
+  const p=plan(scope(),r,A);assert.equal(p.code,'INSPECT_ONLY');
+  assert.equal(current(p,structuredClone(r)),true);
+  r[field]=r[field].replace('.000001Z','.000002Z');
+  assert.equal(current(p,r),false);
+ });
+}
+for (const state of ['ENTERING','CLOSING']) test('unchanged PostgreSQL microseconds remain current: '+state,()=>{
+ const r=row(state);r.updated_at='1970-01-01T00:03:20.123456+00:00';
+ const p=plan(scope(),r);assert.equal(p.code,'INSPECT_ONLY');
+ assert.equal(current(p,JSON.parse(JSON.stringify(r))),true);
+});
+test('microsecond write during signed fixture reads discards complete receipts',async t=>{
+ const r=row('CLOSING');r.updated_at='1970-01-01T00:03:20.000001+00:00';
+ const x=await signed(t,r,A,{onRead(n,r){if(n===1)r.updated_at='1970-01-01T00:03:20.000002+00:00';}});
+ assert.equal(x.result.code,'CHECKPOINT_CHANGED');assert.equal(x.result.roundTrip,undefined);
+ assert.equal(x.calls.length,5);assert.equal(x.rechecks,1);
+ assert.equal(x.calls.every(c=>c.path.startsWith('/fapi/v1/')),true);
+});

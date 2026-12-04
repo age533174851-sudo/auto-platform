@@ -21,12 +21,14 @@ function canonical(v: unknown): unknown {
 export function btcSmokeCheckpointVersion(row: Row): string | null {
   try {
     return JSON.stringify(canonical([row.id, row.user_id, row.connection_id, row.mode, row.symbol, row.side,
-      row.state, row.client_order_id, row.entry_order_id ?? null, timestamp(row.created_at), timestamp(row.updated_at),
-      row.settle_claimed_at == null ? null : timestamp(row.settle_claimed_at), row.closed_at ?? null,
+      // Snapshot equality must retain PostgreSQL microseconds. Date.parse is
+      // for lease arithmetic below; it collapses distinct persisted writes.
+      row.state, row.client_order_id, row.entry_order_id ?? null, row.created_at, row.updated_at,
+      row.settle_claimed_at ?? null, row.closed_at ?? null,
       row.entry_qty ?? null, row.entry_avg_price ?? null, row.margin_usd ?? null, row.leverage ?? null,
       row.sl_order_id ?? null, row.tp_order_id ?? null, row.sl_trigger ?? null, row.tp_trigger ?? null,
       row.verdict ?? null, row.reason ?? null,
-      row.hold_min ?? null, row.hold_until == null ? null : timestamp(row.hold_until), row.steps]));
+      row.hold_min ?? null, row.hold_until ?? null, row.steps]));
   } catch { return null; }
 }
 export function btcSmokeEntryIntentVersion(value: unknown): string | null {
