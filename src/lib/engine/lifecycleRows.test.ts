@@ -18,6 +18,7 @@ import {
   IDENTITY_COLUMNS, RISK_SNAPSHOT_COLUMNS,
 } from './lifecycleRows';
 import { managedCandidates, mayActOn } from './managedPosition';
+import { collectLifecycleFailures, exitRunOutcome } from './exitRunOutcome';
 
 const T = '2026-08-27T09:00:00.000Z';
 
@@ -138,6 +139,58 @@ export function runLifecycleRowsTests() {
     assert(src.includes('data: r?.data, error: r?.error'),
       '호출자 모양이 바뀌었다 — 이 시험의 전제를 다시 확인해야 한다');
   });
+
+  // Missing-column fallback still has to prove it received a list. An invalid
+  // IDENTITY response must not trigger LEGACY; that would hide a read failure.
+  for (const projection of ['IDENTITY', 'LEGACY'] as const) {
+    const expectedSelects = projection === 'IDENTITY'
+      ? [LIFECYCLE_SELECT_RISK, LIFECYCLE_SELECT_IDENTITY]
+      : [LIFECYCLE_SELECT_RISK, LIFECYCLE_SELECT_IDENTITY, LIFECYCLE_SELECT_LEGACY];
+    const fallbackQuery = (data: any) => {
+      const calls: string[] = [];
+      return { calls, fn: async (select: string) => {
+        calls.push(select);
+        if (select === LIFECYCLE_SELECT_RISK)
+          return { data: null, error: missingCol('entry_adverse_distance_pct') };
+        if (projection === 'LEGACY' && select === LIFECYCLE_SELECT_IDENTITY)
+          return { data: null, error: missingCol('execution_profile_id') };
+        return { data, error: null };
+      } };
+    };
+    for (const [label, data] of [
+      ['null', null], ['undefined', undefined], ['object', {}], ['string', 'rows'], ['number', 0],
+    ] as [string, any][]) {
+      test(`★ ${projection}: unreadable ${label} is not a successful empty list`, async () => {
+        const q = fallbackQuery(data);
+        const r = await loadLifecycleRows(q.fn);
+        eq(r.projection, null);
+        assert(r.error != null && /0건이라는 뜻이 아닙니다/.test(r.error));
+        eq(r.rows.length, 0);
+        eq(q.calls.join('|'), expectedSelects.join('|'), 'only a proven missing column permits another query');
+        const outcome = exitRunOutcome({ results: [],
+          lifecycleFailed: collectLifecycleFailures({ error: r.error, results: [] }) });
+        eq(outcome.status, 'FAILED');
+        eq(outcome.ok, false);
+        assert(outcome.errors != null && /0건이라는 뜻이 아닙니다/.test(outcome.errors));
+      });
+    }
+    for (const [label, rows] of [
+      ['empty', []], ['one row', [projection === 'LEGACY' ? rowLegacy() : rowWithIdentity()]],
+    ] as [string, any[]][]) {
+      test(`★ ${projection}: a real ${label} list keeps its projection and rows`, async () => {
+        const q = fallbackQuery(rows);
+        const r = await loadLifecycleRows(q.fn);
+        eq(r.projection, projection);
+        eq(r.error, null);
+        eq(r.rows, rows);
+        eq(q.calls.join('|'), expectedSelects.join('|'));
+        const outcome = exitRunOutcome({ results: [],
+          lifecycleFailed: collectLifecycleFailures({ error: r.error, results: [] }) });
+        eq(outcome.status, 'OK');
+        eq(outcome.ok, true);
+      });
+    }
+  }
 
   // ① 칸이 있으면 한 번에 읽는다
   test('★ 091까지 있으면 위험 스냅숏까지 한 번에 읽는다', () => {
