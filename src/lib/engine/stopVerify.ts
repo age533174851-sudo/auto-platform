@@ -76,6 +76,26 @@ function isStopType(t: any): boolean {
 }
 
 /**
+ * 거래소가 **이 주문은 포지션을 줄이지 않는다**고 명시했는가 (#494).
+ *
+ * `reduceOnly:false` 이면서 `closePosition:false`인 STOP은 손절이 아니라
+ * 반대 방향 신규 진입 예약이다 — 포지션이 사라진 뒤나 수량이 더 크면
+ * 반대 포지션을 연다. 같은 심볼·방향·발동가라도 보호로 세지 않는다.
+ *
+ * 둘 중 하나라도 **값이 없으면**(null·undefined — 게이트식 응답 등)
+ * 여기서 거짓으로 읽지 않는다. 모르는 것을 '보호 아님'으로 단정하면
+ * 멀쩡한 손절을 없다고 적게 된다.
+ */
+function isExplicitlyNonReducing(o: OpenOrderLike): boolean {
+  return o.reduceOnly === false && o.closePosition === false;
+}
+
+/** 보호 아닌 STOP만 맞았을 때의 사유. 두 판정이 같은 문장을 쓴다. */
+const NON_REDUCING_REASON =
+  '같은 자리에 STOP 주문이 있지만 reduceOnly·closePosition이 모두 false라 '
+  + '포지션을 줄이는 손절이 아닙니다 — 보호로 세지 않고, 없음으로 단정해 청산하지도 않습니다';
+
+/**
  * 되읽은 주문 목록에서 이 손절을 찾는다.
  *
  * 순수 함수다 — 네트워크를 타지 않는다.
@@ -107,6 +127,7 @@ export function verifyStopAttached(
   const side = String(want?.side || '').toUpperCase();
 
   const tol = Math.abs(wantPx) * (Math.max(0, tolPct) / 100);
+  let sawNonReducing = false;
 
   for (const o of orders) {
     if (!o) continue;
@@ -118,6 +139,9 @@ export function verifyStopAttached(
     const px = num(o.stopPrice) ?? num(o.triggerPrice) ?? num(o.price);
     if (px == null) continue;
     if (Math.abs(px - wantPx) > tol) continue;
+    // 자리는 맞는데 포지션을 줄이지 않는 주문이다. 보호로 세지 않고
+    // 계속 찾는다 — 옆에 진짜 손절이 있을 수 있다.
+    if (isExplicitlyNonReducing(o)) { sawNonReducing = true; continue; }
 
     return {
       status: 'attached',
@@ -126,6 +150,10 @@ export function verifyStopAttached(
       foundStopPrice: px,
     };
   }
+
+  // 자리에 맞는 STOP은 있었지만 전부 보호가 아니었다. 이것을 '없음'으로
+  // 바꾸면 되돌리기(청산)·새 손절 전송으로 번진다 — 확인 불가로 남긴다.
+  if (sawNonReducing) return none('unknown', NON_REDUCING_REASON);
 
   // 목록은 읽었는데 없다. 이건 확인된 '없음'이다.
   return none('missing',
@@ -181,12 +209,14 @@ export function findAnyStop(
   const sym = String(want?.symbol || '').toUpperCase();
   // 포지션을 닫는 방향. 이걸 안 보면 반대 방향 진입 예약이 손절로 잡힌다.
   const closeSide = want?.positionSide === 'LONG' ? 'SELL' : 'BUY';
+  let sawNonReducing = false;
 
   for (const o of orders) {
     if (!o) continue;
     if (sym && String(o.symbol || '').toUpperCase() !== sym) continue;
     if (String(o.side || '').toUpperCase() !== closeSide) continue;
     if (!isStopType(o.type)) continue;
+    if (isExplicitlyNonReducing(o)) { sawNonReducing = true; continue; }
 
     const px = num(o.stopPrice) ?? num(o.triggerPrice) ?? num(o.price);
 
@@ -216,6 +246,7 @@ export function findAnyStop(
     };
   }
 
+  if (sawNonReducing) return none('unknown', NON_REDUCING_REASON);
   return none('missing', '이 포지션에 걸린 손절 주문이 없습니다');
 }
 

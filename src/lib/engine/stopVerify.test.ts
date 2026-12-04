@@ -141,6 +141,54 @@ export function runStopVerifyTests() {
     eq(verifyStopAttached([stop({ stopPrice: 100 })], WANT, -5).status, 'attached');
   });
 
+  // ── 포지션을 줄이지 않는 STOP은 보호가 아니다 (#494) ─────
+  //
+  // 같은 심볼·방향·발동가의 STOP_MARKET이라도 거래소가 reduceOnly:false
+  // 이면서 closePosition:false라고 말하면, 그 주문은 포지션을 닫는 주문이
+  // 아니라 **반대 방향 신규 진입 예약**이다. 손절이 조용히 사라진 자리에
+  // 그런 주문이 같은 가격에 있으면 예전에는 그것을 '손절 걸림'으로 읽었다.
+  test('reduceOnly·closePosition 둘 다 false인 STOP은 손절로 치지 않는다', () => {
+    const r = verifyStopAttached(
+      [stop({ reduceOnly: false, closePosition: false, orderId: 9 })], WANT);
+    assert(r.status !== 'attached', `보호 아닌 주문을 attached로 봤다: ${r.status}`);
+    eq(r.orderId, null);
+  });
+
+  test('보호 아닌 STOP만 있으면 확인 불가로 남긴다 — 없음으로 바꿔 청산하지 않는다', () => {
+    const r = verifyStopAttached(
+      [stop({ reduceOnly: false, closePosition: false })], WANT);
+    eq(r.status, 'unknown');
+    eq(shouldUnwind(r), false);
+  });
+
+  test('보호 아닌 STOP 옆에 진짜 손절이 있으면 진짜 쪽을 찾는다', () => {
+    const r = verifyStopAttached([
+      stop({ reduceOnly: false, closePosition: false, orderId: 1 }),
+      stop({ reduceOnly: false, closePosition: true, orderId: 2 }),
+    ], WANT);
+    eq(r.status, 'attached');
+    eq(r.orderId, '2');
+  });
+
+  test('reduceOnly 또는 closePosition 하나만 true여도 보호다', () => {
+    eq(verifyStopAttached([stop({ reduceOnly: true, closePosition: false })], WANT).status, 'attached');
+    eq(verifyStopAttached([stop({ reduceOnly: false, closePosition: true })], WANT).status, 'attached');
+  });
+
+  test('플래그를 안 준 주문(게이트식)은 예전처럼 본다 — 모르는 것을 거짓으로 읽지 않는다', () => {
+    eq(verifyStopAttached([stop()], WANT).status, 'attached');
+    eq(verifyStopAttached([stop({ reduceOnly: null, closePosition: null })], WANT).status, 'attached');
+    eq(verifyStopAttached([stop({ reduceOnly: false })], WANT).status, 'attached');
+  });
+
+  test('findAnyStop도 같은 규칙이다 — 판정이 두 벌로 갈리지 않게', () => {
+    const L = { symbol: 'BTCUSDT', positionSide: 'LONG' as const };
+    const r = findAnyStop([stop({ reduceOnly: false, closePosition: false })], L);
+    eq(r.status, 'unknown');
+    eq(r.orderId, null);
+    eq(findAnyStop([stop({ reduceOnly: true, closePosition: false })], L).status, 'attached');
+  });
+
   // ── 화면이 묻는 질문: 이 포지션, 손절 있나 ──────────────
   //
   // 실제로 테스트넷에 5배 포지션이 열렸는데 거래소에는 Open Orders(0)이었다.
