@@ -4,7 +4,7 @@
 // 청산 규칙만 밖에서 가져온다(lib/engine/exitRules) — 데모 자동매매와
 // **같은 함수**를 써야 두 성적표를 비교할 수 있기 때문이다. 규칙을 두 벌
 // 두면 한쪽만 고쳐지고, 그때 백테스트는 실전과 다른 기계의 성적이 된다.
-import { exitOnBar, DEFAULT_EXIT } from '../engine/exitRules';
+import { exitOnBar, barPrice, DEFAULT_EXIT } from '../engine/exitRules';
 
 export type Strategy = 'ema-cross' | 'rsi' | 'macd' | 'bollinger' | 'dca';
 
@@ -147,6 +147,27 @@ export interface BacktestResult {
   /** 걸어 둔 가격에 못 받고 갭으로 밀린 청산 수 */
   gapExits?: number;
   /**
+   * **고가·저가를 읽지 못한 봉의 수.**
+   *
+   * `exitOnBar` 는 봉의 범위를 못 읽으면 `null` 을 돌려주고, 호출부는
+   * 그것을 "이 봉에서 청산 없음" 으로 읽는다. 그래서 그런 봉이 섞이면
+   * `stopExits` 는 **"손절 0건" 이 아니라 "0건인지 모른다"** 가 된다.
+   *
+   * 0 이 아니면 그 구간의 손절·익절 판정이 빠진 성적이다. 세어서
+   * 적지 않으면 사용자는 그 사실을 알 수 없다 — 실측으로 같은 입력에서
+   * 한 봉의 고가·저가만 못 읽어도 수익률이 −2.00% 에서 −1.00% 로
+   * 좋아졌고 경고는 한 줄도 없었다.
+   */
+  rangeUnreadableBars?: number;
+  /**
+   * **시가를 읽지 못해 갭 여부를 확인하지 못한 청산 수.**
+   *
+   * `gapExits`와 더하지 않는다 — 앞은 "갭이었다"는 관측이고 이것은
+   * "모른다"다. 이 수가 크면 그 성적표의 손절 손실은 **낙관일 수 있다**
+   * (갭은 손절에서 가장 비싸다). 0으로 적지 않기 위해 따로 센다.
+   */
+  unverifiedFillExits?: number;
+  /**
    * **이 백테스트가 데모와 같은 규칙으로 돌았는가.**
    *
    * 손절 없이 돌린 결과를 손절 있는 실전과 비교하면 안 된다. 숫자만
@@ -265,8 +286,26 @@ export function bollinger(values: number[], period = 20, std = 2) {
 /* ─── Backtest runner ───────────────────────────────────── */
 export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestResult {
   const safeCandles = Array.isArray(candles) ? candles.filter(c => c && Number.isFinite(c.c)) : [];
+  // **범위를 못 읽은 봉을 버리지 않고 센다.** 버리면 종가 신호까지 사라지고,
+  // 그냥 두면 손절 판정이 조용히 빠진다. 그래서 남기되 **몇 개인지 적는다.**
+  // 술어는 **`exitOnBar` 가 쓰는 것을 그대로 가져온다**(`barPrice`).
+  // "같은 영역" 을 손으로 다시 적으면 사본이 둘이 되고, 언젠가 한쪽만
+  // 고쳐진다 — 이 자리에서 실제로 한 번 갈렸다(검수 r89). 그래서
+  // `exitRules` 가 거부에 쓰는 함수를 **그대로 세는 데도 쓴다.**
+  const rangeUnreadableBars = safeCandles.reduce(
+    (n, c) => n + (barPrice(c.h) !== null && barPrice(c.l) !== null ? 0 : 1), 0);
+  const rangeNote = rangeUnreadableBars > 0
+    ? `봉 ${rangeUnreadableBars}개의 고가·저가를 읽지 못했습니다 — `
+      + '그 구간에서 손절·익절이 걸렸는지 확인하지 못했습니다 (손절 0건이 아니라 모릅니다)'
+    : null;
   if (safeCandles.length < 30) {
-    return emptyResult(cfg);
+    const empty = emptyResult(cfg);
+    return {
+      ...empty, rangeUnreadableBars,
+      sanityWarning: rangeNote
+        ? [empty.sanityWarning, rangeNote].filter(Boolean).join(' · ')
+        : empty.sanityWarning,
+    };
   }
 
   const closes = safeCandles.map(c => c.c);
@@ -320,7 +359,7 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
   const tpPct = Math.max(0, cfg.takeProfitPct ?? DEFAULT_EXIT.takeProfitPct);
   const maxHoldHours = Math.max(0, cfg.maxHoldHours ?? DEFAULT_EXIT.maxHoldHours);
   /** 손절·청산으로 닫힌 횟수. 성적표에 같이 적는다 */
-  let stopExits = 0, liqExits = 0, gapExits = 0, shortTrades = 0;
+  let stopExits = 0, liqExits = 0, gapExits = 0, shortTrades = 0, unverifiedFillExits = 0;
 
   // 숏은 선물·마진에서만 된다. 명시하지 않으면 배율로 판단한다.
   const allowShort = cfg.strategy === 'dca'
@@ -422,6 +461,8 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
         if (hit.reason === 'SL') stopExits++;
         if (hit.reason === 'LIQUIDATION') liqExits++;
         if (hit.gapped) gapExits++;
+        // 확인 못 한 체결을 깨끗한 체결로 세지 않는다.
+        if (hit.openUnknown) unverifiedFillExits++;
         closeAt(hit.price, candle.t, hit.note);
       }
     }
@@ -561,6 +602,10 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
   if (!isFinite(finalEquity) || finalEquity <= 0) sanityWarning = '자산 계산 오류 (비정상 값)';
   else if (Math.abs(totalReturnPct) > 1000) sanityWarning = `비현실적 수익률 (${totalReturnPct.toFixed(0)}%) — 계산 오류 또는 과최적화 의심`;
   else if (finalEquity > cfg.initialCash * 50) sanityWarning = '최종 자산이 초기 대비 50배 초과 — 계산 오류 의심';
+  // 위의 셋과 **겹칠 수 있다.** 덮어쓰지 않고 이어 붙인다 — 둘 다 사실이다.
+  if (rangeNote) {
+    sanityWarning = sanityWarning ? `${sanityWarning} · ${rangeNote}` : rangeNote;
+  }
 
   // 손절을 안 걸고 돌렸으면 그 사실이 성적표에 붙어 있어야 한다.
   // 데모는 손절을 걸고 도는데 백테스트만 안 걸면, 두 성적은 **다른 기계의
@@ -601,7 +646,8 @@ export function runBacktest(candles: Candle[], cfg: BacktestConfig): BacktestRes
     sharpe,
     avgTradePct,
     sanityWarning,
-    stopExits, liqExits, gapExits, shortTrades, rulesNote,
+    stopExits, liqExits, gapExits, unverifiedFillExits, shortTrades, rulesNote,
+    rangeUnreadableBars,
     slippageCost, fundingPaid, costNote,
   };
 }
