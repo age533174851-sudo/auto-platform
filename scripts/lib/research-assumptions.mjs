@@ -44,3 +44,113 @@ export const EXECUTION_ROOTS = [
   'src/lib/risk/',
   'worker/src/',
 ];
+
+// ── 연구에 **닿는가** — 한 걸음 건너까지 본다 ─────────────────────
+//
+// ★ `check-research-isolation.mjs` 는 import 명세의 **글자**를 줄 단위로
+//   봤다. 두 가지를 놓쳤다. 실제 실행 파일에 넣고 검사기를 돌려서 얻은
+//   값이다 (대조 rc=0 · **삭제 대조(직접 import) rc=1** 로 탐침 유효):
+//
+//     import … from '@/lib/strategies/simModel'       rc=1  옳다
+//     import … from '@/lib/strategies/costAnalysis'   rc=0  구멍
+//     import … from '@/lib/strategies/simModel.js'    rc=0  구멍
+//
+//   첫 구멍이 **한 걸음 건너**다. `costAnalysis.ts` 는 `./simModel` 을
+//   불러온다(오늘 저장소에 있는 간선이다). 실행 경로가 `costAnalysis` 를
+//   불러오면 연구 코드가 실행 런타임에 들어온다 — 이 검사가 막으려는
+//   "연구가 깨지면 실제 매매까지 같이 멈춘다" 그 상태인데, 검사기는
+//   통과라고 적었다.
+//
+//   둘째는 **확장자**다. 예전 정규식은 모듈 이름이 닫는 따옴표 바로 앞에
+//   있어야 맞았다. `'…/simModel.js'` 는 끝이 `.js` 라서 한 글자도 맞지
+//   않는다. 지금 저장소의 실행 경로에는 확장자 import 가 0곳이라 아직
+//   쓰이지 않은 모양이지만, 쓰이는 순간 조용히 통과한다.
+//
+// 거짓 RED 위험을 먼저 쟀다: 실행 경로 **233개 중 연구에 닿는 것 0개**.
+// 그래서 이 강화로 main 이 빨강이 되지 않는다.
+//
+// 판정을 여기 두는 이유는 이 파일의 머리말 그대로다 — 두 검사기가 같은
+// 목록을 쓰는데 판정이 각자 있으면 언젠가 갈린다.
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, normalize } from 'node:path';
+
+/** 한 파일이 가리키는 import·export 명세 (정적 · 부수효과 · 동적) */
+export function importSpecs(src) {
+  const out = [];
+  for (const re of [
+    /(?:^|\n)\s*(?:import|export)\s[^;]*?from\s*['"]([^'"]+)['"]/g,
+    /(?:^|\n)\s*import\s*['"]([^'"]+)['"]/g,
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+  ]) {
+    for (const m of String(src).matchAll(re)) out.push(m[1]);
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * `@/…` · 상대 경로 → 저장소 경로. **확장자가 붙어 있어도 찾는다.**
+ * 외부 패키지와 찾지 못한 것은 null (이 판정의 대상이 아니다).
+ */
+export function resolveSpec(fromFile, spec) {
+  let base;
+  if (spec.startsWith('@/')) base = `src/${spec.slice(2)}`;
+  else if (spec.startsWith('.')) base = normalize(join(dirname(fromFile), spec)).replaceAll('\\', '/');
+  else return null;
+  const bare = base.replace(/\.(m?[jt]sx?)$/, '');
+  for (const c of [base, `${base}.ts`, `${base}.tsx`, `${bare}.ts`, `${bare}.tsx`,
+                   join(base, 'index.ts'), join(base, 'index.tsx')]) {
+    if (existsSync(c)) return String(c).replaceAll('\\', '/');
+  }
+  return null;
+}
+
+/** 이 경로가 연구 모듈 자신인가 */
+export function isResearchFile(file) {
+  const f = String(file).replaceAll('\\', '/');
+  return RESEARCH_MODULES.some(m => f.endsWith(`/${m}.ts`) || f.endsWith(`/${m}.tsx`));
+}
+
+/**
+ * `file` 에서 연구 모듈까지 가는 경로. 없으면 null.
+ *
+ * 돌려주는 것은 `[시작, …, 연구모듈]` 이다 — 길이 2면 직접 import 고,
+ * 3 이상이면 한 걸음 건너다. **무엇을 거쳐 닿았는지 적어야** 고칠 자리를
+ * 안다.
+ *
+ * 시험이 바꿔 넣을 수 있게 `read` · `exists` 를 받는다.
+ */
+export function researchPathFrom(file, {
+  memo = new Map(),
+  read = (p) => readFileSync(p, 'utf8'),
+  exists = existsSync,
+  skip = (p) => p.includes('.test.'),
+} = {}) {
+  const walk = (cur, stack) => {
+    const key = cur;
+    if (memo.has(key)) return memo.get(key);
+    if (stack.has(cur)) return null;              // 순환 — 이 갈래로는 못 닿는다
+    if (isResearchFile(cur)) { memo.set(key, [cur]); return [cur]; }
+    let src;
+    try { src = read(cur); } catch { memo.set(key, null); return null; }
+    stack.add(cur);
+    for (const spec of importSpecs(src)) {
+      let next;
+      if (spec.startsWith('@/')) next = `src/${spec.slice(2)}`;
+      else if (spec.startsWith('.')) next = normalize(join(dirname(cur), spec)).replaceAll('\\', '/');
+      else continue;
+      const bare = next.replace(/\.(m?[jt]sx?)$/, '');
+      let hit = null;
+      for (const c of [next, `${next}.ts`, `${next}.tsx`, `${bare}.ts`, `${bare}.tsx`,
+                       join(next, 'index.ts'), join(next, 'index.tsx')]) {
+        if (exists(c)) { hit = String(c).replaceAll('\\', '/'); break; }
+      }
+      if (!hit || skip(hit)) continue;
+      const rest = walk(hit, stack);
+      if (rest) { stack.delete(cur); const r = [cur, ...rest]; memo.set(key, r); return r; }
+    }
+    stack.delete(cur);
+    memo.set(key, null);
+    return null;
+  };
+  return walk(String(file).replaceAll('\\', '/'), new Set());
+}
