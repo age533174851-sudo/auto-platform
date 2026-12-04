@@ -164,3 +164,19 @@ test('microsecond write during signed fixture reads discards complete receipts',
  assert.equal(x.calls.length,5);assert.equal(x.rechecks,1);
  assert.equal(x.calls.every(c=>c.path.startsWith('/fapi/v1/')),true);
 });
+
+// PostgREST readback normalizes ISO Z to +00:00 and fractional widths. This
+// formatting change is not a different persisted claim or intent write.
+for (const field of ['created_at','updated_at','settle_claimed_at','hold_until']) {
+ for (const style of ['UTC offset','nonzero offset','fraction width']) {
+  test('same precise timestamp remains current: '+field+' / '+style,()=>{
+   const r=row('CLOSING'),base=field==='created_at'?100000:200000;
+   r[field]=iso(base).replace('.000Z',style==='fraction width'?'.100Z':'.000001Z');
+   const s={...scope(),startedAtMs:Date.parse(r.created_at)};
+   const p=plan(s,r,A);assert.equal(p.code,'INSPECT_ONLY');
+   r[field]=style==='fraction width'?iso(base).replace('.000Z','.100000+00:00')
+    :iso(base+(style==='nonzero offset'?3600000:0)).replace('.000Z',style==='nonzero offset'?'.000001+01:00':'.000001+00:00');
+   assert.equal(current(p,r),true);
+  });
+ }
+}

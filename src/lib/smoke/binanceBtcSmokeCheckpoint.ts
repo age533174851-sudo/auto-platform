@@ -18,17 +18,26 @@ function canonical(v: unknown): unknown {
   const r = object(v);
   return r ? Object.fromEntries(Object.keys(r).sort().map(k => [k, canonical(r[k])])) : v;
 }
+// Compare instants at PostgreSQL precision while accepting the equivalent
+// timezone/fraction formatting returned by PostgREST after a CAS write.
+function snapshotTime(v: unknown): unknown {
+  const ms = timestamp(v);
+  const fraction = typeof v === 'string'
+    ? v.match(/\.(\d+)(?:Z|[+-]\d{2}(?::?\d{2})?)$/i)?.[1] ?? '' : '';
+  return Number.isSafeInteger(ms) && fraction.length <= 6
+    ? { epochMicroseconds: (BigInt(ms) * BigInt(1000)
+        + BigInt(fraction.padEnd(6, '0').slice(3) || '0')).toString() }
+    : { unparsed: v };
+}
 export function btcSmokeCheckpointVersion(row: Row): string | null {
   try {
     return JSON.stringify(canonical([row.id, row.user_id, row.connection_id, row.mode, row.symbol, row.side,
-      // Snapshot equality must retain PostgreSQL microseconds. Date.parse is
-      // for lease arithmetic below; it collapses distinct persisted writes.
-      row.state, row.client_order_id, row.entry_order_id ?? null, row.created_at, row.updated_at,
-      row.settle_claimed_at ?? null, row.closed_at ?? null,
+      row.state, row.client_order_id, row.entry_order_id ?? null, snapshotTime(row.created_at), snapshotTime(row.updated_at),
+      row.settle_claimed_at == null ? null : snapshotTime(row.settle_claimed_at), row.closed_at ?? null,
       row.entry_qty ?? null, row.entry_avg_price ?? null, row.margin_usd ?? null, row.leverage ?? null,
       row.sl_order_id ?? null, row.tp_order_id ?? null, row.sl_trigger ?? null, row.tp_trigger ?? null,
       row.verdict ?? null, row.reason ?? null,
-      row.hold_min ?? null, row.hold_until ?? null, row.steps]));
+      row.hold_min ?? null, row.hold_until == null ? null : snapshotTime(row.hold_until), row.steps]));
   } catch { return null; }
 }
 export function btcSmokeEntryIntentVersion(value: unknown): string | null {

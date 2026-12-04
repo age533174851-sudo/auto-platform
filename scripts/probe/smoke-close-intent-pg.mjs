@@ -52,6 +52,19 @@ try{
  for(let i=0;i<100;i++){try{const ready=await local.from('smoke_tests').select('id').limit(1);assert.equal(ready.error,null);break;}catch{if(i===99)throw Error('local PostgREST unavailable');await new Promise(r=>setTimeout(r,50));}}
  let x=await reset();let pair=await Promise.all([record(local,x.row,x.at,payload(),x.row.steps),record(local,x.row,x.at,payload(),x.row.steps)]);
  assert.equal(pair.filter(r=>r.ok).length,1);assert.equal((await read()).steps._btcSmokeCloseIntent.quantity,'0.002');pass('two concurrent intents commit once');
+ for(const field of ['settle_claimed_at','updated_at']){
+  const micro=await reset();
+  q(`UPDATE smoke_tests SET ${field}=date_trunc('milliseconds',${field}) WHERE id='${id}'`);
+  const original=await read();
+  q(`UPDATE smoke_tests SET ${field}=${field}+interval '1 microsecond' WHERE id='${id}'`);
+  const changed=await record(local,original,micro.at,payload(),original.steps);
+  assert.equal(changed.code,'CLOSE_CLAIM_CHANGED');
+  assert.equal((await read()).steps._btcSmokeCloseIntent,undefined);
+  pass('one-microsecond '+field+' write rejects stale close intent');
+ }
+ // Restore the successful first journal used by the receipt/restart checks.
+ x=await reset();pair=await Promise.all([record(local,x.row,x.at,payload(),x.row.steps),record(local,x.row,x.at,payload(),x.row.steps)]);
+ assert.equal(pair.filter(r=>r.ok).length,1);
  const currentJournal=await read();
  const receiptScope={mode:'TESTNET',isTestnetRaw:true,symbol:'BTCUSDT',userId:uid,connectionId:cid,runId:id,entryClientOrderId:currentJournal.client_order_id,entrySide:'BUY',expectedQuantity:currentJournal.entry_qty,startedAtMs:Date.parse(currentJournal.created_at),observedAtMs:Date.now()};
  assert.deepEqual(btcSmokeSavedExitTarget(receiptScope,currentJournal.steps,{kind:'EXIT',clientOrderId:client}),{kind:'EXIT',clientOrderId:client});
