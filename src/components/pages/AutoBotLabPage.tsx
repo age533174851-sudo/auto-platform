@@ -294,19 +294,30 @@ export default function AutoBotLabPage() {
               fontSize: 12, fontWeight: 700, marginBottom: 6 }}>
               {pullbackResult.hit ? '✅ 진입 시그널' : '❌ 진입 조건 외'}
             </div>
+            {/*
+              **못 쟀으면 숫자를 그리지 않는다.** 예전에는 종가를 비우면
+              `detectPullback` 이 0 · 0 · 1 을 돌려줬고, 이 칸이
+              "현재가 0.00 · MA 0.00 · 이격도 100.00%" 로 그렸다 —
+              이격도 100% 는 "MA에 정확히 붙어 있다"는 **판정**이다.
+            */}
             <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap: 6, fontSize: 11 }}>
               <div>
                 <span style={{ color: T.muted }}>현재가: </span>
-                <span style={{ color: T.txt, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>{pullbackResult.currentPrice.toFixed(2)}</span>
+                <span style={{ color: T.txt, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
+                  {pullbackResult.currentPrice == null ? '—' : pullbackResult.currentPrice.toFixed(2)}
+                </span>
               </div>
               <div>
                 <span style={{ color: T.muted }}>MA: </span>
-                <span style={{ color: T.txt, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>{pullbackResult.ma.toFixed(2)}</span>
+                <span style={{ color: T.txt, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
+                  {pullbackResult.ma == null ? '—' : pullbackResult.ma.toFixed(2)}
+                </span>
               </div>
               <div style={{ gridColumn:'1/-1' }}>
                 <span style={{ color: T.muted }}>이격도: </span>
-                <span style={{ color: T.acl, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums', fontWeight: 700 }}>
-                  {(pullbackResult.deviation * 100).toFixed(2)}%
+                <span style={{ color: pullbackResult.deviation == null ? T.muted : T.acl,
+                  fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums', fontWeight: 700 }}>
+                  {pullbackResult.deviation == null ? '—' : `${(pullbackResult.deviation * 100).toFixed(2)}%`}
                 </span>
               </div>
             </div>
