@@ -299,6 +299,56 @@ export function runWalletTests() {
     eq(r.unreadable, 4);
   });
 
+  // ── 자체 검수 (2026-12-05) — #961 에서 지적받은 모양이 여기에도 있었다 ──
+  //
+  // 지적을 받고 **이 함수에도 있는지 실제로 돌려 확인했다.** 세 건이 있었다.
+  // 하나(읽을 수 있는 다른 자산의 수량을 못 읽은 경우)는 결함이 아니어서
+  // 고치지 않았고, 그 경계도 아래에 고정한다.
+
+  test('★ 자체검수① 종목을 못 읽은 행이 있으면 "보유 0"을 확인하지 못했다고 적는다', () => {
+    // 그 행이 질문한 자산일 수 있다.
+    const r = readSpotHeld([{ currency: null, free: 2, locked: 0 }], 'BTC');
+    eq(r.qty, null);                       // 예전엔 0 이었다
+    eq(r.listOk, true);
+    assert(r.reason.includes('종목을 읽지 못한'), r.reason);
+    assert(r.reason.includes('BTC'), r.reason);
+  });
+
+  test('★ 자체검수② 행이 객체가 아니어도 같다 (셈에 들어간다)', () => {
+    const r = readSpotHeld([null, 7, { currency: 'ETH', free: 1, locked: 0 }], 'BTC');
+    eq(r.qty, null);
+    assert(r.reason.includes('2건'), r.reason);
+  });
+
+  test('★ 자체검수③ 찾았더라도 종목 미상 행이 있으면 합계를 확인한 것이 아니다', () => {
+    // 그 미상 행이 같은 자산의 다른 줄일 수 있다.
+    const r = readSpotHeld([{ currency: 'BTC', free: 0.4, locked: 0 }, { currency: '', free: 2, locked: 0 }], 'BTC');
+    eq(r.qty, null);
+    assert(r.reason.includes('합계를 확인하지 못했습니다'), r.reason);
+  });
+
+  test('★ 자체검수④ free + locked 의 합이 유한을 벗어나면 수량으로 쓰지 않는다', () => {
+    const r = readSpotHeld(
+      [{ currency: 'BTC', free: Number.MAX_VALUE, locked: Number.MAX_VALUE }], 'BTC');
+    eq(r.qty, null);                       // 예전엔 Infinity 였다
+    assert(r.reason.includes('유한하지 않습니다'), r.reason);
+    // freeOnly 는 한 칸만 쓰므로 넘치지 않는다
+    eq(readSpotHeld([{ currency: 'BTC', free: Number.MAX_VALUE, locked: Number.MAX_VALUE }],
+      'BTC', { freeOnly: true }).qty, Number.MAX_VALUE);
+  });
+
+  test('★ 자체검수 경계 — 읽을 수 있는 다른 자산은 세지 않는다 (관문을 넓히지 않는다)', () => {
+    // `'ETH'` 는 읽혔고 BTC 가 아니다. 그 수량을 못 읽은 것이 **BTC 의
+    // 부재를 흐리지 않는다.** 관문을 필요 이상으로 넓히면 멀쩡한 조회가
+    // 전부 "모름" 이 된다 — 그것도 거짓이다.
+    const r = readSpotHeld([{ currency: 'ETH', free: NaN, locked: NaN }], 'BTC');
+    eq(r.qty, 0);
+    eq(r.listOk, true);
+    eq(r.reason, '');
+    // 다 읽힌 목록에서 없는 자산도 그대로 0 이다
+    eq(readSpotHeld([{ currency: 'ETH', free: 1, locked: 0 }], 'BTC').qty, 0);
+  });
+
   test('★ 배선 — 세 라우트가 제 나름의 보유 판정으로 되돌아가지 않는다', () => {
     const ROUTES = [
       'src/app/api/strategies/spot/route.ts',

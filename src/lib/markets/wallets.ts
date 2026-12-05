@@ -201,10 +201,40 @@ export function readSpotHeld(
   if (!want) {
     return { qty: null, listOk: true, reason: '종목 이름이 비어 있어 보유를 찾을 수 없습니다' };
   }
+
+  // ★ **종목을 알 수 없는 행을 센다** (2026-12-05 자체 검수)
+  // ────────────────────────────────────────────────────────
+  // `#961` 검수에서 같은 모양을 지적받고, 이 함수에도 있는지 실제로 돌려
+  // 확인했다. 있었다:
+  //
+  //     readSpotHeld([{ currency: null, free: 2, locked: 0 }], 'BTC')
+  //       → { qty: 0, listOk: true }        ← "보유 0" 을 사실로 적는다
+  //
+  // `find` 가 못 찾은 것을 "없다"로 읽었는데, **그 행이 BTC 일 수 있다.**
+  // 행이 객체가 아닌 경우(`null`·`7`)도 같다.
+  //
+  // ★ 종목을 **읽을 수 있는** 다른 자산은 세지 않는다. `'ETH'` 의 수량을
+  //   못 읽은 것은 BTC 의 부재를 흐리지 않는다 — ETH 는 BTC 가 아니다.
+  //   관문을 필요 이상으로 넓히면 멀쩡한 조회가 전부 "모름" 이 된다.
+  let unknownSymbolRows = 0;
+  for (const r of rows) {
+    if (r == null || typeof r !== 'object') { unknownSymbolRows++; continue; }
+    const cur = (r as Record<string, unknown>).currency;
+    if (typeof cur !== 'string' || cur.trim() === '') unknownSymbolRows++;
+  }
+
   const hit = rows.find(r => r != null && typeof r === 'object'
     && String((r as Record<string, unknown>).currency ?? '').trim().toUpperCase() === want);
-  // 목록을 읽었고 그 종목이 없다 — **이건 진짜 0 이다.**
-  if (!hit) return { qty: 0, listOk: true, reason: '' };
+
+  if (!hit) {
+    // 종목을 모르는 행이 있으면 **"없다"를 증명하지 못한다.**
+    if (unknownSymbolRows > 0) {
+      return { qty: null, listOk: true,
+        reason: `종목을 읽지 못한 잔고 행이 ${unknownSymbolRows}건 있어 ${want} 보유 0 을 확인하지 못했습니다` };
+    }
+    // 목록을 다 읽었고 그 종목이 없다 — **이건 진짜 0 이다.**
+    return { qty: 0, listOk: true, reason: '' };
+  }
 
   const h = hit as Record<string, unknown>;
   const free = amt(h.free);
@@ -214,7 +244,21 @@ export function readSpotHeld(
     return { qty: null, listOk: true,
       reason: `${want} 보유 수량이 숫자가 아닙니다 — 0 으로 세지 않습니다` };
   }
-  return { qty: free + locked, listOk: true, reason: '' };
+  // 찾았더라도 종목을 모르는 행이 **같은 자산의 다른 줄**일 수 있다.
+  // 그러면 합계를 확인한 근거가 없다.
+  if (unknownSymbolRows > 0) {
+    return { qty: null, listOk: true,
+      reason: `종목을 읽지 못한 잔고 행이 ${unknownSymbolRows}건 있어 ${want} 합계를 확인하지 못했습니다` };
+  }
+  // 각 칸은 유한한데 **합이 유한을 벗어날 수 있다**(`MAX_VALUE` 두 칸).
+  // 그 값을 수량으로 돌려주면 응답의 숫자 칸이 JSON 에서 null 이 되는데
+  // 화면은 "읽었다"로 읽는다.
+  const qty = free + locked;
+  if (!Number.isFinite(qty)) {
+    return { qty: null, listOk: true,
+      reason: `${want} 보유 수량의 합이 유한하지 않습니다 — 수량으로 쓰지 않습니다` };
+  }
+  return { qty, listOk: true, reason: '' };
 }
 
 /**
