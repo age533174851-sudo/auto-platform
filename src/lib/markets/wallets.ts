@@ -223,10 +223,10 @@ export function readSpotHeld(
     if (typeof cur !== 'string' || cur.trim() === '') unknownSymbolRows++;
   }
 
-  const hit = rows.find(r => r != null && typeof r === 'object'
+  const hits = rows.filter(r => r != null && typeof r === 'object'
     && String((r as Record<string, unknown>).currency ?? '').trim().toUpperCase() === want);
 
-  if (!hit) {
+  if (hits.length === 0) {
     // 종목을 모르는 행이 있으면 **"없다"를 증명하지 못한다.**
     if (unknownSymbolRows > 0) {
       return { qty: null, listOk: true,
@@ -236,7 +236,12 @@ export function readSpotHeld(
     return { qty: 0, listOk: true, reason: '' };
   }
 
-  const h = hit as Record<string, unknown>;
+  // 같은 자산 행이 중복된 이유를 확인할 수 없으므로 첫 행이나 합계를 쓰지 않는다.
+  if (hits.length !== 1) {
+    return { qty: null, listOk: true,
+      reason: `${want} 잔고 행이 중복되어 보유 수량을 확인하지 못했습니다` };
+  }
+  const h = hits[0] as Record<string, unknown>;
   const free = amt(h.free);
   const freeOnly = opts?.freeOnly === true;
   const locked = freeOnly ? 0 : amt(h.locked);
@@ -286,13 +291,20 @@ export function readSpotAmounts(rows: unknown): SpotAmountsRead {
   if (!Array.isArray(rows)) return { assets: [], unreadable: null };
   const assets: { asset: string; free: number; locked: number }[] = [];
   let unreadable = 0;
+  const counts = new Map<string, number>();
+  for (const r of rows) {
+    const cur = r != null && typeof r === 'object' ? r.currency : null;
+    if (typeof cur !== 'string' || !cur.trim()) continue;
+    const asset = cur.trim().toUpperCase();
+    counts.set(asset, (counts.get(asset) ?? 0) + 1);
+  }
   for (const r of rows) {
     if (r == null || typeof r !== 'object') { unreadable++; continue; }
     const o = r as Record<string, unknown>;
-    const asset = String(o.currency ?? '').trim();
+    const asset = typeof o.currency === 'string' ? o.currency.trim().toUpperCase() : '';
     const free = amt(o.free);
     const locked = amt(o.locked);
-    if (!asset || free == null || locked == null) { unreadable++; continue; }
+    if (!asset || counts.get(asset) !== 1 || free == null || locked == null) { unreadable++; continue; }
     assets.push({ asset, free, locked });
   }
   return { assets, unreadable };
@@ -314,23 +326,26 @@ export function buildWalletTree(spot: SpotWallet, futures: FuturesWallet): Walle
   if (spot.ok) {
     let sum = 0;
     for (const a of spot.assets) {
-      if (a.valueUsd == null) { unpriced.push(a.asset); continue; }
+      if (a.valueUsd == null || !Number.isFinite(a.valueUsd)) { unpriced.push(a.asset); continue; }
       sum += a.valueUsd;
     }
-    spotKnownValueUsd = Number(sum.toFixed(8));
+    spotKnownValueUsd = Number.isFinite(sum) ? Number(sum.toFixed(8)) : null;
   }
   const spotValueUsd = spot.ok && unpriced.length === 0 ? spotKnownValueUsd : null;
 
   // 미실현손익을 못 읽었으면 순자산도 모른다. 0으로 두면 포지션이
   // 열려 있는 계좌의 순자산이 지갑잔고와 같아진다.
-  const futuresEquity = futures.ok && futures.unrealizedPnl != null
-    ? Number((futures.walletBalance + futures.unrealizedPnl).toFixed(8))
+  const futuresEquitySum = futures.ok && futures.unrealizedPnl != null
+    ? futures.walletBalance + futures.unrealizedPnl
     : null;
+  const futuresEquity = futuresEquitySum != null && Number.isFinite(futuresEquitySum)
+    ? Number(futuresEquitySum.toFixed(8)) : null;
 
   // 한쪽이라도 모르면 합계를 내지 않는다. 반쪽 합계는 틀린 합계다.
-  const totalUsd = spotValueUsd != null && futuresEquity != null
+  const totalSum = spotValueUsd != null && futuresEquity != null
     ? spotValueUsd + futuresEquity
     : null;
+  const totalUsd = totalSum != null && Number.isFinite(totalSum) ? totalSum : null;
 
   return {
     spot, futures,
@@ -403,9 +418,9 @@ export function canOpenFutures(tree: WalletTree, requiredMarginUsd: number): Mar
  */
 export function spotAllocation(spot: SpotWallet): { asset: string; valueUsd: number; pct: number }[] {
   if (!spot.ok) return [];
-  const priced = spot.assets.filter(a => a.valueUsd != null) as (SpotAsset & { valueUsd: number })[];
+  const priced = spot.assets.filter(a => a.valueUsd != null && Number.isFinite(a.valueUsd)) as (SpotAsset & { valueUsd: number })[];
   const total = priced.reduce((s, a) => s + a.valueUsd, 0);
-  if (total <= 0) return [];
+  if (!Number.isFinite(total) || total <= 0) return [];
   return priced
     .map(a => ({ asset: a.asset, valueUsd: a.valueUsd, pct: (a.valueUsd / total) * 100 }))
     .sort((a, b) => b.valueUsd - a.valueUsd);

@@ -349,6 +349,98 @@ export function runWalletTests() {
     eq(readSpotHeld([{ currency: 'ETH', free: 1, locked: 0 }], 'BTC').qty, 0);
   });
 
+  test('같은 자산의 두 잔고 행은 첫 행만 보유라고 단정하지 않는다', () => {
+    const rows = [{ currency: 'BTC', free: 0.4, locked: 0 },
+      { currency: ' btc ', free: 0.6, locked: 0 }];
+    eq(readSpotHeld(rows, 'BTC').qty, null);
+  });
+
+  test('뒤의 같은 자산 수량이 깨져도 첫 행으로 조회 성공을 만들지 않는다', () => {
+    eq(readSpotHeld([{ currency: 'BTC', free: 0.4, locked: 0 },
+      { currency: 'BTC', free: NaN, locked: 0 }], 'BTC').qty, null);
+  });
+
+  test('매도 계획의 freeOnly도 중복 자산 첫 행을 가용량으로 쓰지 않는다', () => {
+    eq(readSpotHeld([{ currency: 'BTC', free: 0.4 },
+      { currency: 'BTC', free: 0.6 }], 'BTC', { freeOnly: true }).qty, null);
+  });
+
+  test('boolean 통화 이름을 평가 가능한 자산으로 만들지 않는다', () => {
+    const r = readSpotAmounts([{ currency: true, free: 1, locked: 0 }]);
+    eq(spotTotalKnown(r), false);
+    eq(r.assets.length, 0);
+    eq(r.unreadable, 1);
+  });
+
+  test('객체 통화 이름을 문자열 자산으로 만들지 않는다', () => {
+    const r = readSpotAmounts([{ currency: {}, free: 1, locked: 0 }]);
+    eq(spotTotalKnown(r), false);
+    eq(r.assets.length, 0);
+  });
+
+  test('잔고 행 판독과 평가액 합산의 유한성은 별도 계약이다', () => {
+    const r = readSpotAmounts([{ currency: 'BTC',
+      free: Number.MAX_VALUE, locked: Number.MAX_VALUE }]);
+    eq(spotTotalKnown(r), true);
+    eq(r.assets.length, 1);
+  });
+
+  test('같은 자산 중복 행을 합산하거나 첫 행만 남겨 총액을 단정하지 않는다', () => {
+    const r = readSpotAmounts([{ currency: 'BTC', free: 0.4, locked: 0 },
+      { currency: ' btc ', free: 0.6, locked: 0 },
+      { currency: 'ETH', free: 2, locked: 0 }]);
+    eq(spotTotalKnown(r), false);
+    eq(r.unreadable, 2);
+    eq(r.assets.length, 1);
+    eq(r.assets[0].asset, 'ETH');
+  });
+
+  test('현물 평가액 합계 overflow를 알려진 부분합계나 총액으로 쓰지 않는다', () => {
+    const t = buildWalletTree(spot({ assets: [
+      { asset: 'BTC', free: 1, locked: 0, valueUsd: Number.MAX_VALUE },
+      { asset: 'ETH', free: 1, locked: 0, valueUsd: Number.MAX_VALUE },
+    ] }), fut());
+    eq(t.spotKnownValueUsd, null);
+    eq(t.spotValueUsd, null);
+    eq(t.totalUsd, null);
+  });
+
+  test('비유한 개별 평가액은 미평가 자산으로 남기고 유한한 부분합계만 표시한다', () => {
+    for (const valueUsd of [NaN, Infinity, -Infinity]) {
+      const t = buildWalletTree(spot({ assets: [
+        { asset: 'BTC', free: 1, locked: 0, valueUsd: 10 },
+        { asset: 'ETH', free: 1, locked: 0, valueUsd },
+      ] }), fut());
+      eq(t.spotKnownValueUsd, 10);
+      eq(t.spotValueUsd, null);
+      eq(t.spotUnpriced[0], 'ETH');
+    }
+  });
+
+  test('선물 지갑과 미실현손익의 합계 overflow도 순자산 미확인이다', () => {
+    const t = buildWalletTree(spot(), fut({
+      walletBalance: Number.MAX_VALUE, unrealizedPnl: Number.MAX_VALUE,
+    }));
+    eq(t.futuresEquity, null);
+    eq(t.totalUsd, null);
+  });
+
+  test('각 지갑의 값이 유한해도 통합 합계가 넘치면 총자산은 미확인이다', () => {
+    const t = buildWalletTree(spot({ assets: [
+      { asset: 'BTC', free: 1, locked: 0, valueUsd: Number.MAX_VALUE },
+    ] }), fut({ walletBalance: Number.MAX_VALUE, unrealizedPnl: 0 }));
+    eq(t.spotValueUsd, Number.MAX_VALUE);
+    eq(t.futuresEquity, Number.MAX_VALUE);
+    eq(t.totalUsd, null);
+  });
+
+  test('비중 분모의 합계가 넘치면 모든 자산을 0퍼센트로 표시하지 않는다', () => {
+    eq(spotAllocation(spot({ assets: [
+      { asset: 'BTC', free: 1, locked: 0, valueUsd: Number.MAX_VALUE },
+      { asset: 'ETH', free: 1, locked: 0, valueUsd: Number.MAX_VALUE },
+    ] })).length, 0);
+  });
+
   test('★ 배선 — 세 라우트가 제 나름의 보유 판정으로 되돌아가지 않는다', () => {
     const ROUTES = [
       'src/app/api/strategies/spot/route.ts',
