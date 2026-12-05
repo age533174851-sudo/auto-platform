@@ -117,6 +117,32 @@ export const barPrice = (v: unknown): number | null =>
   typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
 
 /**
+ * **시각을 읽는다** (봉의 `t` · 포지션의 `openedAt`).
+ *
+ * 이 파일은 가격을 `barPrice`로 엄격하게 읽으면서 **시각은 날것으로 뺐다.**
+ * 같은 객체 안에서 한쪽만 고친 것이고, `bar.t - p.openedAt`은 뺄셈이라
+ * `Number()`와 같은 변환을 **연산자가 대신 해 준다.** 2026-12-04 실측
+ * (`maxHoldHours: 72`, `bar.t = 1775000000000`):
+ *
+ *     openedAt: null   → bar.t - null  === bar.t  → MAX_HOLD 즉시 체결
+ *     openedAt: true   → bar.t - true  === bar.t-1 → 같다
+ *     openedAt: []     → Number([])===0          → 같다
+ *     openedAt: ''     → Number('')===0          → 같다
+ *     openedAt: '   '  → Number('   ')===0       → 같다
+ *
+ * 다섯 가지 모두 **일어나지 않은 「최대 보유 72시간 초과」를 적는다.**
+ * 반대쪽도 있다 — `'2026-03-01T00:00:00Z'`(DB가 주는 문자열 시각)은
+ * `NaN`이 되어 **시간 청산이 조용히 영원히 안 걸린다.** 둘 다 보이지 않는다.
+ *
+ * `barPrice`와 같은 이유로 **숫자 타입인 것만** 받는다. 봉과 포지션은
+ * 리더가 이미 숫자로 정규화해서 넘기므로, 숫자가 아닌 값이 왔다는 것은
+ * 그 자체로 "못 읽음"이다. `0`도 거부한다 — 1970년 진입은 없고,
+ * `backtest/engine.ts`도 `entryTs > 0`으로 같은 판단을 이미 한다(`:397`).
+ */
+export const barTime = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+
+/**
  * 이 봉에서 나가는가.
  *
  * 나가지 않으면 null.
@@ -176,8 +202,15 @@ export function exitOnBar(
 
   // ── 4) 보유 시간 ───────────────────────────────────────────
   if (cfg.maxHoldHours > 0) {
-    const held = bar.t - p.openedAt;
-    if (Number.isFinite(held) && held >= cfg.maxHoldHours * 3_600_000) {
+    // **시각을 못 읽으면 보유 시간을 세지 않는다** — 가격을 못 읽을 때와
+    // 같다(위 `high`·`low`·`close`). 세지 않는 쪽이 fail-closed다: 안 닫은
+    // 포지션은 다음 회차가 다시 보지만, 지어낸 「보유 초과」는 장부에
+    // 남고 그 뒤의 모든 수치가 그 위에 쌓인다. 백테스트에서는 그 성적이
+    // strategyScore → allocation 으로 흘러 **실제 자금 크기**를 정한다.
+    const barAt = barTime(bar.t);
+    const openedAt = barTime(p.openedAt);
+    const held = barAt != null && openedAt != null ? barAt - openedAt : null;
+    if (held != null && held >= cfg.maxHoldHours * 3_600_000) {
       // 시간 청산은 시장가다 — 종가로 나간다.
       //
       // **종가를 못 읽으면 닫지 않는다.** 검증이 없을 때 실측된 결과는
