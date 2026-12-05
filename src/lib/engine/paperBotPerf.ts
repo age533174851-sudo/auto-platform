@@ -48,6 +48,35 @@ export interface BotPerf {
   roiPct: number | null;
   /** 청산됐는데 손익이 안 적힌 행 수. 0이 아니면 합이 불완전하다 */
   pnlMissing: number;
+  /**
+   * 청산됐는데 **증거금을 못 읽은** 행 수.
+   *
+   * 0이 아니면 분모가 불완전하므로 `roiPct`는 `null`이다. 부분 분모로
+   * 나누면 **수익률이 부풀려진다** — 손익은 5건을 다 더하고 증거금은
+   * 3건만 더하면 "+33.3%"가 나오는데 사실은 "+20.0%"다. 머리말 ③이
+   * 금지하는 "분모를 만들어 내는 것"이 이 모양으로 새 나갔다.
+   */
+  marginMissing?: number;
+  /**
+   * 상태를 못 읽어 **청산도 보유도 아닌 것으로 빠진** 행 수.
+   *
+   * `isClosedStatus`도 `isOpenStatus`도 문자열만 상태로 보므로, 상태가
+   * `null`·`''`·숫자인 행은 둘 다에 안 걸려 조용히 사라졌다. 그러면
+   * "청산 5건"이 "청산 1건"으로 적힌다. 읽을 수 있는 다른 상태
+   * (`PENDING` 같은 것)는 여기 세지 않는다 — 그건 읽은 뒤 뺀 것이다.
+   */
+  statusMissing?: number;
+  /**
+   * `strategy_id`를 못 읽어 **누구 체결인지 모르는** 행 수.
+   *
+   * 모르는 봇의 행(`bot2`)을 빼는 것은 옳다 — 남의 장부다. 그러나
+   * 소유자를 **못 읽은** 행은 이 봇의 것일 수도 있어서, 빼면 그만큼 적게
+   * 센다. 어느 봇인지 모르므로 **모든 봇에 같이** 적어 둔다.
+   *
+   * 위 세 칸은 모두 선택이다 — `undefined`는 "세어 보지 않았다"이고 `0`은
+   * "세어 봤고 없다"다. 이 모듈이 만든 값에는 항상 숫자가 들어간다.
+   */
+  ownerMissing?: number;
   /** 행 상한에 걸렸다 — 이 값은 총계가 아니다 */
   partial: boolean;
   /** 조회 자체가 실패했다. **"거래 없음"과 다르다** */
@@ -56,7 +85,8 @@ export interface BotPerf {
 
 const UNREADABLE: BotPerf = {
   closed: 0, open: 0, realizedPnl: null, marginSum: null, roiPct: null,
-  pnlMissing: 0, partial: false, unreadable: true,
+  pnlMissing: 0, marginMissing: 0, statusMissing: 0, ownerMissing: 0,
+  partial: false, unreadable: true,
 };
 
 /** 숫자로 읽히는 것만 숫자다. 문자열 '12.3'은 Supabase NUMERIC이 흔히 주는 모양이다 */
@@ -98,15 +128,26 @@ export function summarizeBotPerf(input: {
   const partial = rows.length >= PERF_ROW_CAP;
   for (const id of botIds) {
     out[id] = { closed: 0, open: 0, realizedPnl: null, marginSum: null,
-      roiPct: null, pnlMissing: 0, partial, unreadable: false };
+      roiPct: null, pnlMissing: 0, marginMissing: 0, statusMissing: 0,
+      ownerMissing: 0, partial, unreadable: false };
   }
   // 합은 봇별로 따로 든다. **셋을 절대 섞지 않는다**는 규칙이 여기서는
   // "봇의 장부를 섞지 않는다"로 나타난다.
   const pnl: Record<string, number> = {};
   const mgn: Record<string, number> = {};
   for (const r of rows) {
-    const id = typeof r?.strategy_id === 'string' ? r.strategy_id : null;
-    if (id == null || out[id] == null) continue;   // 모르는 봇의 행은 아무 봇에도 더하지 않는다
+    // **소유자를 못 읽은 행과 남의 봇의 행은 다르다.**
+    //
+    // 예전에는 둘 다 `continue`였다. 남의 행을 빼는 것은 옳지만, 소유자를
+    // 읽지 못한 행은 **이 봇의 것일 수도 있다** — 빼면 그만큼 적게 센다.
+    // 어느 봇인지 모르므로 모든 봇에 같이 적어 둔다.
+    const rawId = (r == null || typeof r !== 'object') ? null : r.strategy_id;
+    const id = (typeof rawId === 'string' && rawId !== '') ? rawId : null;
+    if (id == null) {
+      for (const bid of botIds) out[bid].ownerMissing = (out[bid].ownerMissing ?? 0) + 1;
+      continue;
+    }
+    if (out[id] == null) continue;   // 모르는 봇의 행은 아무 봇에도 더하지 않는다
     const b = out[id];
     if (isClosedStatus(r.status)) {
       b.closed += 1;
@@ -114,9 +155,16 @@ export function summarizeBotPerf(input: {
       if (p == null) { b.pnlMissing += 1; }
       else { pnl[id] = (pnl[id] ?? 0) + p; }
       const m = num(r.margin);
-      if (m != null && m > 0) mgn[id] = (mgn[id] ?? 0) + m;
+      // **분모를 일부만 더해 놓고 수익률을 적지 않는다.** 증거금을 읽지
+      // 못한 청산 건이 있으면 분모가 불완전하다는 것을 기록한다.
+      if (m == null) b.marginMissing = (b.marginMissing ?? 0) + 1;
+      else if (m > 0) mgn[id] = (mgn[id] ?? 0) + m;
     } else if (isOpenStatus(r.status)) {
       b.open += 1;
+    } else if (typeof r.status !== 'string' || r.status === '') {
+      // 상태를 **못 읽은** 행이다. 읽을 수 있는 다른 상태는 세지 않는다 —
+      // 그건 읽고 나서 빼기로 한 것이고, 이것은 판단하지 못한 것이다.
+      b.statusMissing = (b.statusMissing ?? 0) + 1;
     }
   }
   for (const id of botIds) {
@@ -124,7 +172,11 @@ export function summarizeBotPerf(input: {
     // 더한 행이 하나도 없으면 **0이 아니라 없음**이다.
     b.realizedPnl = pnl[id] == null ? null : pnl[id];
     b.marginSum = mgn[id] == null ? null : mgn[id];
-    b.roiPct = (b.realizedPnl != null && b.marginSum != null && b.marginSum > 0)
+    // 분모가 불완전하면 비율 자체가 **틀린 값**이다 — 합이 불완전한 것과
+    // 다르다. 합은 더한 것이 전부 사실이지만, 분자와 분모의 범위가 다른
+    // 비율은 어떤 범위의 수익률도 아니다. 그래서 적지 않는다.
+    b.roiPct = (b.realizedPnl != null && b.marginSum != null && b.marginSum > 0
+                && (b.marginMissing ?? 0) === 0)
       ? (b.realizedPnl / b.marginSum) * 100
       : null;
   }
@@ -180,8 +232,17 @@ export function perfView(p: BotPerf | null | undefined): PerfView {
   }
   if (p.open > 0) notes.push(`미결제 ${p.open}건`);
   if (p.pnlMissing > 0) notes.push(`손익 미기록 ${p.pnlMissing}건`);
+  const mMiss = p.marginMissing ?? 0;
+  const sMiss = p.statusMissing ?? 0;
+  const oMiss = p.ownerMissing ?? 0;
+  if (mMiss > 0) notes.push(`증거금 미기록 ${mMiss}건`);
+  if (sMiss > 0) notes.push(`상태 미기록 ${sMiss}건`);
+  if (oMiss > 0) notes.push(`소유 봇 미기록 ${oMiss}건`);
   if (p.partial) notes.push('최근 분만 집계');
   const note = notes.length ? notes.join(' · ') : null;
+  // 읽지 못해 빠진 행이 있으면 이 합계는 전부가 아니다. `open`은 넣지
+  // 않는다 — 들고 있는 포지션은 **실현** 손익의 일부가 아니다.
+  const dropped = mMiss > 0 || sMiss > 0 || oMiss > 0;
   // **청산이 없으면 0이 아니라 없음이다.**
   if (p.realizedPnl == null) {
     return { amount: '성과 데이터 없음', rate: null, measured: false, sign: null,
@@ -196,12 +257,15 @@ export function perfView(p: BotPerf | null | undefined): PerfView {
     rate: p.roiPct == null ? null : `${fmt(p.roiPct, 1)}%`,
     note,
     // 상한에 걸렸거나 손익이 안 적힌 행이 있으면 **이 합계는 전부가 아니다.**
-    incomplete: p.partial || p.pnlMissing > 0,
-    mark: (p.partial || p.pnlMissing > 0) ? '일부' : null,
+    incomplete: p.partial || p.pnlMissing > 0 || dropped,
+    mark: (p.partial || p.pnlMissing > 0 || dropped) ? '일부' : null,
     measured: true,
     sign: v > 0 ? 'up' : v < 0 ? 'down' : 'flat',
     detailTitle: `청산 ${p.closed}건 · 실현 ${fmt(v)} USDT`
-      + (p.roiPct == null ? ' · 투입 증거금을 못 읽어 수익률 없음'
-                          : ` · 투입 증거금 대비 ${fmt(p.roiPct, 1)}%`),
+      + (p.roiPct == null
+          ? (mMiss > 0
+              ? ` · 청산 ${mMiss}건의 투입 증거금을 못 읽어 수익률을 적지 않습니다`
+              : ' · 투입 증거금을 못 읽어 수익률 없음')
+          : ` · 투입 증거금 대비 ${fmt(p.roiPct, 1)}%`),
   };
 }
