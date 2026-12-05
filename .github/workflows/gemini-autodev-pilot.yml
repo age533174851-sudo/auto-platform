@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: '22'
       - name: Verify offline fixture and request boundaries
-        run: node --test scripts/gemini-autodev-pilot.test.mjs
+        run: node --test scripts/test-gemini-autodev-pilot.mjs
       - name: Request one synthetic recipe and verify it
         env:
           GEMINI_AUTODEV_FREE_PILOT_KEY: ${{ secrets.GEMINI_AUTODEV_FREE_PILOT_KEY }}
