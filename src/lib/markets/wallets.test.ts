@@ -3,11 +3,14 @@
 // 막으려는 것: **현물 잔고가 선물 증거금으로 새는 것.**
 // 현물 USDT 1,000이 있어도 선물 지갑이 비어 있으면 포지션은 못 연다.
 // 그 사실이 계산 어디에서도 흐려지면 안 된다.
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { test, assert, eq } from '../../test/harness';
 import {
   buildWalletTree, canOpenFutures, spotAllocation, usdtFromFuturesBalances,
   SPOT_UNAVAILABLE, FUTURES_UNAVAILABLE,
   type SpotWallet, type FuturesWallet,
+  readSpotHeld, readSpotAmounts, spotTotalKnown,
 } from './wallets';
 
 const spot = (over: Partial<SpotWallet> = {}): SpotWallet => ({
@@ -194,5 +197,125 @@ export function runWalletTests() {
   test('숫자가 아닌 잔고는 0이 아니라 실패다', () => {
     const r = usdtFromFuturesBalances(okRes([{ asset: 'USDT', balance: 'x', availableBalance: null }]));
     eq(r.ok, false);
+  });
+
+  console.log('[현물 보유 — 못 읽은 잔고를 0으로 적지 않는다]');
+
+  // 2026-12-05 실측 RED 5건. 세 라우트가 각자 이렇게 적고 있었다:
+  //   const hit = (Array.isArray(balances) ? balances : [])
+  //     .find(b => String(b.currency).toUpperCase() === base);
+  //   heldQty = hit ? (Number(hit.free) || 0) + (Number(hit.locked) || 0) : 0;
+  //   holdingsReadable = true;
+  // 바로 위 `usdtFromFuturesBalances` 가 **선물** 쪽에서 같은 일을 올바르게
+  // 하고 있었다 — 현물 쪽에만 그 짝이 없었다.
+
+  test('★ 잔고 목록을 못 읽은 것을 "보유 0 · 읽었음"으로 적지 않는다', () => {
+    for (const bad of [undefined, null, { code: -1021, msg: 'recvWindow' }, '응답', 0, true]) {
+      const r = readSpotHeld(bad, 'BTC');
+      eq(r.qty, null, `입력 ${JSON.stringify(bad)}`);
+      eq(r.listOk, false, `입력 ${JSON.stringify(bad)}`);
+      assert(r.reason.includes('보유 0 이라는 뜻이 아닙니다'), r.reason);
+    }
+  });
+
+  test('★ 목록은 읽었고 그 종목이 없으면 0 이다 — 이건 사실이다 (대조군)', () => {
+    // 위 선물 함수가 세운 규칙: "없는 자산은 0이다, 모르는 게 아니다."
+    const r = readSpotHeld([{ currency: 'ETH', free: 1, locked: 0 }], 'BTC');
+    eq(r.qty, 0);
+    eq(r.listOk, true);
+    eq(r.reason, '');
+  });
+
+  test('★ 수량이 숫자가 아니면 모름이다 (API 필드명 변경이 이 모양이다)', () => {
+    for (const bad of [undefined, null, '', '  ', '1.5', '0x10', true, [], {}, NaN, Infinity]) {
+      const r = readSpotHeld([{ currency: 'BTC', free: bad, locked: 0 }], 'BTC');
+      eq(r.qty, null, `free ${JSON.stringify(bad)}`);
+      eq(r.listOk, true, `free ${JSON.stringify(bad)}`);
+      assert(r.reason.includes('0 으로 세지 않습니다'), r.reason);
+    }
+    // locked 쪽도 같다
+    eq(readSpotHeld([{ currency: 'BTC', free: 1 }], 'BTC').qty, null);
+  });
+
+  test('★ 읽히면 free + locked 다 (관문을 더한 것이 기능을 없앤 것이 아니다)', () => {
+    eq(readSpotHeld([{ currency: 'btc', free: 0.4, locked: 0.1 }], 'BTC').qty, 0.5);
+    eq(readSpotHeld([{ currency: ' BTC ', free: 2, locked: 0 }], 'btc').qty, 2);
+    eq(readSpotHeld([{ currency: 'BTC', free: 0, locked: 0 }], 'BTC').qty, 0);
+  });
+
+  test('★ freeOnly 는 팔 수 있는 수량만 센다 — 잠긴 물량을 팔려 하지 않는다', () => {
+    eq(readSpotHeld([{ currency: 'BTC', free: 0.4, locked: 9 }], 'BTC', { freeOnly: true }).qty, 0.4);
+    // locked 를 못 읽어도 free 만 쓰므로 막지 않는다
+    eq(readSpotHeld([{ currency: 'BTC', free: 0.4 }], 'BTC', { freeOnly: true }).qty, 0.4);
+    // 그래도 free 를 못 읽으면 모름이다
+    eq(readSpotHeld([{ currency: 'BTC', locked: 1 }], 'BTC', { freeOnly: true }).qty, null);
+  });
+
+  test('★ 종목 이름이 비어 있으면 0 이라고 하지 않는다', () => {
+    const r = readSpotHeld([{ currency: 'BTC', free: 1, locked: 0 }], '   ');
+    eq(r.qty, null);
+    assert(r.reason.includes('종목 이름'), r.reason);
+  });
+
+  console.log('[현물 총 평가액 — 못 읽은 잔고가 있으면 총액은 모름]');
+
+  test('★ 못 읽은 잔고를 0 으로 접어 총액을 단정하지 않는다', () => {
+    // 실측 RED: BTC 0.5 와 free:NaN 인 ETH 를 넣으면 총액이 $50,000 으로
+    // 단정됐다 — BTC 비중이 100% 로 보이고, pricing.ts 주석대로
+    // "리밸런싱이 그 비중을 근거로 팔아버린다".
+    const r = readSpotAmounts([
+      { currency: 'BTC', free: 0.5, locked: 0 },
+      { currency: 'ETH', free: NaN, locked: NaN },
+    ]);
+    eq(r.assets.length, 1);
+    eq(r.assets[0].asset, 'BTC');
+    eq(r.unreadable, 1);
+    eq(spotTotalKnown(r), false);     // → 호출부가 총액을 null 로 둔다
+  });
+
+  test('★ 목록 자체를 못 읽으면 "못 읽은 행 0건"이 아니라 모름이다', () => {
+    for (const bad of [undefined, null, '응답', {}, 0]) {
+      const r = readSpotAmounts(bad);
+      eq(r.assets.length, 0, `입력 ${JSON.stringify(bad)}`);
+      eq(r.unreadable, null, `입력 ${JSON.stringify(bad)}`);
+      eq(spotTotalKnown(r), false);
+    }
+    eq(spotTotalKnown(null), false);
+  });
+
+  test('★ 전부 읽히면 총액을 낼 수 있다 (대조군)', () => {
+    const r = readSpotAmounts([
+      { currency: 'BTC', free: 0.5, locked: 0 },
+      { currency: 'ETH', free: 2, locked: 1 },
+    ]);
+    eq(r.assets.length, 2);
+    eq(r.unreadable, 0);
+    eq(spotTotalKnown(r), true);
+  });
+
+  test('★ 이름이 비거나 행이 객체가 아니면 빼고 센다', () => {
+    const r = readSpotAmounts([{ currency: '  ', free: 1, locked: 0 }, null, 7, { free: 1, locked: 0 }]);
+    eq(r.assets.length, 0);
+    eq(r.unreadable, 4);
+  });
+
+  test('★ 배선 — 세 라우트가 제 나름의 보유 판정으로 되돌아가지 않는다', () => {
+    const ROUTES = [
+      'src/app/api/strategies/spot/route.ts',
+      'src/app/api/strategies/spot/plan/route.ts',
+      'src/app/api/strategies/combined/route.ts',
+    ];
+    for (const rel of ROUTES) {
+      const src = readFileSync(join(process.cwd(), rel), 'utf8');
+      assert(src.includes("from '@/lib/markets/wallets'"), `${rel}: 정본을 import 하지 않는다`);
+      assert(src.includes('readSpotHeld('), `${rel}: 정본을 부르지 않는다`);
+      // 못 읽은 수량을 0 으로 접던 그 식
+      assert(!src.includes('Number(hit.free)'), `${rel}: 다시 수량을 접는다`);
+      assert(!src.includes('Number(hit.locked)'), `${rel}: 다시 수량을 접는다`);
+    }
+    // 총 평가액 경로는 spot/route.ts 하나다
+    const spot = readFileSync(join(process.cwd(), ROUTES[0]), 'utf8');
+    assert(spot.includes('spotTotalKnown('), '총액 관문을 쓰지 않는다');
+    assert(spot.includes('readSpotAmounts('), '잔고 목록 판정을 쓰지 않는다');
   });
 }

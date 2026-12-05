@@ -143,6 +143,123 @@ export function usdtFromFuturesBalances(
   return { ok: true, walletBalance: w, availableMargin: a };
 }
 
+/**
+ * **현물 잔고 목록에서 한 종목의 보유 수량을 읽는다.**
+ *
+ * 왜 이 판정이 여기 있어야 하나 — 2026-12-05 실측
+ * ────────────────────────────────────────────────
+ * 바로 위 `usdtFromFuturesBalances` 가 **선물** 잔고에 대해 이 일을
+ * 하고 있다. 그 머리말이 기록한 사고가 "가용 증거금이 언제나 0.00" 이었고,
+ * 고친 방법이 "이름이 안 맞는 것은 타입이 잡아 주지 않으니 여기로 빼고
+ * 테스트를 붙인다" 였다.
+ *
+ * **현물 쪽에는 그 짝이 없었다.** 세 라우트가 각자 이렇게 적고 있었다:
+ *
+ *     const hit = (Array.isArray(balances) ? balances : [])
+ *       .find(b => String(b.currency).toUpperCase() === base);
+ *     heldQty = hit ? (Number(hit.free) || 0) + (Number(hit.locked) || 0) : 0;
+ *     holdingsReadable = true;
+ *
+ * 실측 결과 네 가지가 다 "보유 0 · 읽었음" 이 됐다:
+ *
+ *  · 목록이 배열이 아니다(`{code:-1021,…}`) → `holdingsReadable: true` ·
+ *    보유 0. 라우트는 `holdingsReadable ? heldQty : null` 로 막으려 했는데
+ *    그 깃발이 **거짓으로 참**이라 관문이 열려 있었다
+ *  · 목록이 `null` → 같다
+ *  · 행은 찾았는데 `free` 가 없다(API 필드명 변경이 이 모양이다) → 보유 0
+ *  · `free: ''` → 보유 0
+ *
+ * **없는 자산은 0이다, 모르는 게 아니다** — 위 선물 함수가 세운 그 규칙을
+ * 그대로 쓴다. 목록을 읽었고 그 종목이 없으면 그건 진짜 0 이다.
+ */
+export interface SpotHeldRead {
+  /** 보유 수량(`free + locked`). **모르면 `null`** — 0 이 아니다 */
+  qty: number | null;
+  /** 목록 자체를 읽었는가. 배열이 아니면 `false` */
+  listOk: boolean;
+  /** 못 읽은 이유. 읽었으면 빈 문자열 */
+  reason: string;
+}
+
+/** 유한한 `number` 만 수량이다. 경계가 `parseFloat` 으로 숫자를 만들어 주므로 여기서 다시 파싱하지 않는다 */
+const amt = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null;
+
+/**
+ * `freeOnly` 는 **팔 수 있는 수량만** 센다. 매도 계획 경로가 그것을 쓴다 —
+ * 잠긴(locked) 수량은 팔 수 없으므로 더하면 팔 수 없는 양을 팔려고 한다.
+ * 그때도 `free` 를 못 읽으면 `null` 이다.
+ */
+export function readSpotHeld(
+  rows: unknown, base: string, opts?: { freeOnly?: boolean },
+): SpotHeldRead {
+  if (!Array.isArray(rows)) {
+    return { qty: null, listOk: false,
+      reason: '현물 잔고 목록을 읽지 못했습니다 — 보유 0 이라는 뜻이 아닙니다' };
+  }
+  const want = String(base ?? '').trim().toUpperCase();
+  if (!want) {
+    return { qty: null, listOk: true, reason: '종목 이름이 비어 있어 보유를 찾을 수 없습니다' };
+  }
+  const hit = rows.find(r => r != null && typeof r === 'object'
+    && String((r as Record<string, unknown>).currency ?? '').trim().toUpperCase() === want);
+  // 목록을 읽었고 그 종목이 없다 — **이건 진짜 0 이다.**
+  if (!hit) return { qty: 0, listOk: true, reason: '' };
+
+  const h = hit as Record<string, unknown>;
+  const free = amt(h.free);
+  const freeOnly = opts?.freeOnly === true;
+  const locked = freeOnly ? 0 : amt(h.locked);
+  if (free == null || locked == null) {
+    return { qty: null, listOk: true,
+      reason: `${want} 보유 수량이 숫자가 아닙니다 — 0 으로 세지 않습니다` };
+  }
+  return { qty: free + locked, listOk: true, reason: '' };
+}
+
+/**
+ * **평가액을 낼 수 있는 현물 잔고만 골라 낸다.**
+ *
+ * `pricing.totalValueUsd` 는 "값을 못 구한 자산이 하나라도 있으면 null" 을
+ * 지키는데, 호출부가 **수량을 0 으로 접어 넣으면 그 보호가 무력화된다** —
+ * 0 × 가격 = 0 은 유한한 숫자이므로 총액이 그대로 나온다.
+ *
+ * 실측: BTC 0.5 와 `free: NaN` 인 ETH 를 넣으면 총 평가액이 **$50,000**
+ * 으로 단정됐다. 그러면 BTC 비중이 100% 로 보이고, `pricing.ts` 주석이
+ * 적어 둔 대로 "리밸런싱이 그 비중을 근거로 팔아버린다."
+ *
+ * 그래서 못 읽은 행은 **빼고 세기만 한다.** 하나라도 있으면 호출부가
+ * 총액을 `null` 로 둬야 한다 — `unreadable` 이 그 신호다.
+ */
+export interface SpotAmountsRead {
+  /** 수량을 읽은 자산만. `pricing.RawAsset` 과 구조가 같다 */
+  assets: { asset: string; free: number; locked: number }[];
+  /** 수량을 못 읽은 행 수. **목록 자체를 못 읽었으면 `null`**(0 이 아니다) */
+  unreadable: number | null;
+}
+
+export function readSpotAmounts(rows: unknown): SpotAmountsRead {
+  if (!Array.isArray(rows)) return { assets: [], unreadable: null };
+  const assets: { asset: string; free: number; locked: number }[] = [];
+  let unreadable = 0;
+  for (const r of rows) {
+    if (r == null || typeof r !== 'object') { unreadable++; continue; }
+    const o = r as Record<string, unknown>;
+    const asset = String(o.currency ?? '').trim();
+    const free = amt(o.free);
+    const locked = amt(o.locked);
+    if (!asset || free == null || locked == null) { unreadable++; continue; }
+    assets.push({ asset, free, locked });
+  }
+  return { assets, unreadable };
+}
+
+/** 못 읽은 잔고가 하나라도 있으면 총 평가액은 **모름**이다 */
+export function spotTotalKnown(read: SpotAmountsRead | null | undefined): boolean {
+  if (read == null) return false;
+  return read.unreadable === 0;
+}
+
 export function buildWalletTree(spot: SpotWallet, futures: FuturesWallet): WalletTree {
   // ── 현물 평가액 ──
   // 가격을 못 매긴 자산이 있으면 **총액을 만들지 않는다.** 이름만 남기고

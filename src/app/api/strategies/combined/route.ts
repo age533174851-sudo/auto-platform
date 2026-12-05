@@ -10,6 +10,7 @@
 // 대신 여기서는 **순서와 실패 시 상태**를 정해 준다. 그게 결합 전략에서
 // 가장 중요한 정보다.
 import { NextRequest, NextResponse } from 'next/server';
+import { readSpotHeld } from '@/lib/markets/wallets';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/server';
 import {
   planCombined, checkHedgeHealth, estimateFundingCost,
@@ -80,9 +81,9 @@ export async function GET(req: NextRequest) {
       try {
         const bn = await import('@/lib/exchanges/binance');
         const balances = await bn.getBalancesBinance(apiKey, secret, testnet);
-        const hit = (Array.isArray(balances) ? balances : [])
-          .find(b => String(b.currency).toUpperCase() === base);
-        spotQty = hit ? (Number(hit.free) || 0) + (Number(hit.locked) || 0) : 0;
+        // 같은 판정을 복제하지 않는다 — `wallets.readSpotHeld` 가 정본이다.
+        // 못 읽으면 `null` 이고, 아래 `positionsReadable` 이 그것을 본다.
+        spotQty = readSpotHeld(balances, base).qty;
 
         const raw = await bn.getSpotTrades(apiKey, secret, symbol, 500, testnet);
         spotAvgPrice = computeCostBasis(
