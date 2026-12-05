@@ -291,4 +291,53 @@ export function runLossStreakTests() {
     eq(scopeOf(null), 'TESTNET');
     eq(scopeOf(undefined), 'TESTNET');
   });
+
+  // ── 거래소가 준 금액을 `Number()` 가 숫자로 만들던 자리 ──────────
+  //
+  // 이 파일 머리말과 모듈 머리말이 같은 것을 적어 뒀다: "모르는 것은
+  // 통과가 아니다". 그런데 가드가 `!Number.isFinite(Number(v))` 라서
+  // **변환이 성공하는 것들**은 그대로 금액이 됐다. 기준 SHA a8786a70 에서
+  // 한도 5% / $500 · 주 시작 자산 10000 으로 직접 재면:
+  //
+  //   weekNetUsd []·' '·'\t'·'0x1f4'·true → status **ok** "주간 여유 500.00"
+  //                                           = 신규 진입이 통과한다
+  //   weekNetUsd [-900]                    → 읽지도 않은 900 손실로 locked
+  //   equity [10000]·'0x2710'              → 지어낸 자산으로 비율 한도 계산
+  //
+  // 이 판정은 주문 라우트 여섯 곳이 신규 진입 앞에서 부른다.
+
+  test('★ 주간 손익을 못 읽으면 신규 진입을 막는다 (변환으로 통과시키지 않는다)', () => {
+    for (const bad of [[], ' ', '\t', '0x1f4', true, [-900], {}, '1,000'] as any[]) {
+      const v = judgeWeeklyLoss({ weekNetUsd: bad, weekStartEquityUsd: 10000,
+        cfg: { maxLossPct: 5, maxLossUsd: 500 } });
+      eq(v.status, 'unknown', `weekNetUsd=${JSON.stringify(bad)} 에서 ${v.status} 가 됐다`);
+      assert(/확인하지 못해/.test(v.reason), v.reason);
+    }
+  });
+
+  test('★ 주 시작 자산을 못 읽으면 비율 한도를 지어내지 않는다', () => {
+    for (const bad of [[10000], '0x2710', ' ', [], true, {}] as any[]) {
+      const v = judgeWeeklyLoss({ weekNetUsd: -400, weekStartEquityUsd: bad,
+        cfg: { maxLossPct: 5, maxLossUsd: null } });
+      eq(v.status, 'unknown', `equity=${JSON.stringify(bad)} 에서 ${v.status} 가 됐다`);
+    }
+  });
+
+  test('대조군: 정상 금액과 10진 문자열은 전과 같이 판정한다', () => {
+    const CFG = { maxLossPct: 5, maxLossUsd: 500 };
+    eq(judgeWeeklyLoss({ weekNetUsd: -400, weekStartEquityUsd: 10000, cfg: CFG }).status, 'ok');
+    eq(judgeWeeklyLoss({ weekNetUsd: -600, weekStartEquityUsd: 10000, cfg: CFG }).status, 'locked');
+    eq(judgeWeeklyLoss({ weekNetUsd: 0, weekStartEquityUsd: 10000, cfg: CFG }).status, 'ok');
+    // 이익도 그대로
+    eq(judgeWeeklyLoss({ weekNetUsd: 1200, weekStartEquityUsd: 10000, cfg: CFG }).status, 'ok');
+    // 문자열 숫자는 기존 계약이다
+    eq(judgeWeeklyLoss({ weekNetUsd: '-600' as any, weekStartEquityUsd: '10000' as any, cfg: CFG }).status, 'locked');
+    eq(judgeWeeklyLoss({ weekNetUsd: ' -400.5 ' as any, weekStartEquityUsd: 10000, cfg: CFG }).status, 'ok');
+  });
+
+  test('대조군: 한도가 없으면 전과 같이 통과한다 (모름보다 먼저다)', () => {
+    // 한도를 안 걸었으면 못 읽은 것도 막을 근거가 없다.
+    eq(judgeWeeklyLoss({ weekNetUsd: [] as any, weekStartEquityUsd: 10000,
+      cfg: { maxLossPct: null, maxLossUsd: null } }).status, 'ok');
+  });
 }
