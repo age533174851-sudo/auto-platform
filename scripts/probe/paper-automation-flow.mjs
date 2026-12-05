@@ -24,7 +24,22 @@ const ids=[10,25,33,71,72,74,75,81,82,83,84,85,86,87,88,99,102,103,104];
 const db=createScratchDb(target,'paper_flow',ids.map(id=>join(root,'supabase/migrations',names.find(n=>n.startsWith(String(id).padStart(3,'0')+'_')))));
 const q=sql=>psql(target,db,sql);
 const session=probeSession(),uid=session.user.id;
-q(`GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
+// The quote fixture advances the app clock to expire caches. Keep this scratch
+// ledger's event timestamps on that clock too, including across UTC midnight.
+q(`CREATE TABLE paper_flow_clock(offset_ms bigint NOT NULL);
+   INSERT INTO paper_flow_clock VALUES(0);
+   CREATE FUNCTION paper_flow_position_clock() RETURNS trigger LANGUAGE plpgsql AS $$
+   DECLARE stamp timestamptz;
+   BEGIN
+     SELECT clock_timestamp()+offset_ms*interval '1 millisecond' INTO stamp FROM paper_flow_clock;
+     IF TG_OP='INSERT' THEN NEW.opened_at=stamp; NEW.created_at=stamp;
+     ELSIF NEW.status='closed' AND OLD.status IS DISTINCT FROM 'closed' THEN NEW.closed_at=stamp;
+     END IF;
+     RETURN NEW;
+   END $$;
+   CREATE TRIGGER paper_flow_position_clock BEFORE INSERT OR UPDATE ON paper_positions
+     FOR EACH ROW EXECUTE FUNCTION paper_flow_position_clock();
+   GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
    GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO service_role;
    INSERT INTO paper_accounts(user_id,is_default,balance,initial_balance,started_at) VALUES('${uid}',true,10000,10000,now())`);
 const freePort=()=>new Promise(resolve=>{const s=createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>resolve(p));});});
@@ -44,7 +59,7 @@ server-port = ${restPort}
 // Preload changes only this offline child process. Unexpected network is denied.
 const quoteFile=join(tmp,'quotes.json');
 let offset=0;
-const quote=(mark=3000,trend='up',unavailableSymbol=null)=>{offset+=46000;writeFileSync(quoteFile+'.next',JSON.stringify({mark,trend,offset,unavailableSymbol}));renameSync(quoteFile+'.next',quoteFile);};quote();
+const quote=(mark=3000,trend='up',unavailableSymbol=null)=>{offset+=46000;q(`UPDATE paper_flow_clock SET offset_ms=${offset}`);writeFileSync(quoteFile+'.next',JSON.stringify({mark,trend,offset,unavailableSymbol}));renameSync(quoteFile+'.next',quoteFile);};quote();
 const preload=join(tmp,'fixture.cjs');
 writeFileSync(preload,`const fs=require('node:fs');const original=globalThis.fetch;const now=Date.now;
 Date.now=()=>now()+JSON.parse(fs.readFileSync(process.env.PAPER_FLOW_QUOTES,'utf8')).offset;
@@ -291,6 +306,12 @@ try {
      VALUES('${swingUid}',true,10000,10000,now());
      SELECT paper_auto_control('${swingUid}','${swingBot}',true,'BTCUSDT',60,
        '{"signal":"swing-reclaim","timeframe":"1d","leverage":1}'::jsonb);`);
+  const swingClockShift = Number(process.env.PAPER_FLOW_SWING_CLOCK_SHIFT_MS || 0);
+  assert.ok(Number.isSafeInteger(swingClockShift) && swingClockShift >= 0 && swingClockShift <= 2*86400000);
+  // This case means SAME day. Pick a future noon (monotonic for caches) so
+  // three quote advances cannot accidentally turn it into a next-day test.
+  const swingDay = (Math.floor((Date.now()+offset+swingClockShift)/86400000)+1)*86400000;
+  offset = swingDay+12*3600000-Date.now();
   quote(100,'swing');
   const swingEntry = await wake();
   assert.equal(swingEntry.body.automation.code,'ENTERED',JSON.stringify(swingEntry));
@@ -304,9 +325,18 @@ try {
     AND status='closed' AND exit_reason='TP'`)[0],'1');
   quote(100,'swing');
   q(`UPDATE paper_automation_settings SET next_run_at=now() WHERE user_id='${swingUid}'`);
-  assert.equal((await wake()).body.automation.code,'WAIT');
+  const swingRetry = await wake();
+  assert.equal(swingRetry.body.automation.code,'WAIT',JSON.stringify({
+    result:swingRetry.body.automation,appNow:new Date(Date.now()+offset).toISOString(),
+    opened:q(`SELECT opened_at::text FROM paper_positions WHERE user_id='${swingUid}' ORDER BY opened_at`),
+  }));
   assert.equal(q(`SELECT count(*) FROM paper_positions WHERE user_id='${swingUid}'`)[0],'1');
-  console.log('PASS PAPER swing: 1d / 1x mobile selection, isolated LONG, TP, no same-day re-entry');
+  offset+=86400000;quote(100,'swing');
+  q(`UPDATE paper_automation_settings SET next_run_at=now() WHERE user_id='${swingUid}'`);
+  const nextDaySwing=await wake();
+  assert.equal(nextDaySwing.body.automation.code,'ENTERED',JSON.stringify(nextDaySwing));
+  assert.equal(q(`SELECT count(*) FROM paper_positions WHERE user_id='${swingUid}'`)[0],'2');
+  console.log('PASS PAPER swing: 1d / 1x mobile selection, isolated LONG, TP, no same-day re-entry, next-day entry allowed');
   // Ten independently registered bots must ALL evaluate in one server wakeup.
   // This exercises the app evaluator and money ledger, not ten unrelated campaigns.
   await call('/api/paper/automation',{action:'stop'});

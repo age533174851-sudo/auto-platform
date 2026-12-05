@@ -5,6 +5,7 @@
 // ⚠️ 출금 권한 없는 키만. 서버에서만 호출. 프론트 노출 금지.
 // ─────────────────────────────────────────────────────────────
 import { createHmac, createHash } from 'crypto';
+import type { BtcReceiptScope } from '../smoke/binanceBtcSmokeReceipt';
 import {
   readPositionRiskWithProvenance,
   type PositionRiskProvenance, type SymbolPositionRisk,
@@ -2247,3 +2248,28 @@ export const FUTURES_HOSTS = {
   /** 바이낸스가 데모로 옮기기 전의 선물 테스트넷. 아직 사는지 확인용 */
   oldTestnet: 'https://testnet.binancefuture.com',
 } as const;
+
+// Explicit opt-in boundary for the BTCUSDT smoke candidate. No live fallback,
+// no generic placement override, no regular/Algo ID crossover.
+export async function createBinanceBtcSmokeAlgo(
+  key: string, secret: string, isTestnetRaw: unknown, symbol: string,
+) {
+  if (isTestnetRaw !== true || symbol !== 'BTCUSDT') return null;
+  const { binanceBtcSmokeAlgo } = await import('./binanceBtcSmokeAlgo');
+  return binanceBtcSmokeAlgo({
+    send: args => fapiSigned('POST', '/fapi/v1/algoOrder', key, secret, true, args),
+    list: () => getFuturesOpenAlgoOrders(key, secret, true, 'BTCUSDT'),
+    cancel: algoId => fapiSigned('DELETE', '/fapi/v1/algoOrder', key, secret, true, { algoId }),
+  });
+}
+
+/** Read-only BTC smoke evidence; called by the owner-authenticated receipts GET. */
+export async function createBinanceBtcSmokeReadback(
+  key: string, secret: string, scope: BtcReceiptScope,
+) {
+  if (scope?.mode !== 'TESTNET' || scope?.isTestnetRaw !== true || scope?.symbol !== 'BTCUSDT'
+      || typeof key !== 'string' || !key.trim() || typeof secret !== 'string' || !secret.trim()) return null;
+  const { binanceBtcSmokeReadback } = await import('./binanceBtcSmokeReadback');
+  return binanceBtcSmokeReadback(scope, (path, params) =>
+    fapiSigned('GET', path, key, secret, true, params));
+}
