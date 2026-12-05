@@ -206,12 +206,41 @@ export async function saveKillSwitch(sb: any, userId: string, connectionId: stri
   } catch { return false; }
 }
 
-export async function logKillEvent(sb: any, userId: string, connectionId: string, ev: { reason: string; equity: number; drawdownPct: number; action: string; mode: string }) {
+/**
+ * 감사 기록에 쓸 숫자. **모르는 것은 `null` 이다.**
+ *
+ * `kill_switch_log.equity` · `drawdown_pct` 는 `001_kill_switch_bootstrap.sql`
+ * 에서 `numeric`(**nullable**)이다 — DB 는 처음부터 "모름"을 담을 수 있었고,
+ * 거부하고 있던 것은 코드뿐이다.
+ *
+ * 2026-12-04 실측(기준 main `e75974e0`, 가짜 `sb` 로 insert 본문을 받음):
+ *
+ *     모름(수동 발동이 넘기는 값)  → equity=0  drawdown_pct=0
+ *     진짜 0 (계좌가 비었다)       → equity=0  drawdown_pct=0   ← 구별 불가
+ *     '12345' (문자열)            → "12345" 를 numeric 칸에 적는다
+ *     NaN · ±Infinity             → null (JSON 직렬화가 우연히 맞춘 것)
+ *
+ * 즉 **"자산을 못 읽었다"와 "자산이 0이다"가 같은 행으로 남았다.**
+ * 급할 때 누른 킬이 남기는 유일한 기록이 그것이다.
+ */
+const auditNum = (v: unknown): number | null =>
+  (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+/**
+ * 킬 사건을 장부에 남긴다.
+ *
+ * **기록은 절대 거르지 않는다.** 모르는 칸이 있어도 사건은 남겨야 한다 —
+ * 발동 판단(fail-closed)과 감사 기록(반드시 남김)은 다른 층위다. 모르는
+ * 칸만 `null` 로 적고, 사건 자체는 그대로 쓴다.
+ */
+export async function logKillEvent(sb: any, userId: string, connectionId: string, ev: { reason: string; equity: number | null; drawdownPct: number | null; action: string; mode: string }) {
   try {
     await sb.from('kill_switch_log').insert({
       user_id: userId, connection_id: connectionId,
       at: new Date().toISOString(),
-      reason: ev.reason, equity: ev.equity, drawdown_pct: ev.drawdownPct, action: ev.action, mode: ev.mode,
+      reason: ev.reason,
+      equity: auditNum(ev.equity), drawdown_pct: auditNum(ev.drawdownPct),
+      action: ev.action, mode: ev.mode,
     });
   } catch { /* 로그 테이블 없어도 무시 */ }
 }
@@ -553,7 +582,10 @@ export async function executeKillActions(
       reason: run.code === 'CLOSED_VERIFIED'
         ? '전체 포지션 종료 성공 (모드 확인 · 대상 주문만 취소)'
         : `${run.code} — ${run.reason}`,
-      equity: 0, drawdownPct: 0, action: 'CLOSE_ALL', mode: modeLbl });
+      // **이 함수는 자산을 읽지 않는다.** 닫고 취소하는 일만 한다 —
+      // 그래서 `0`이 아니라 `null`(모름)이 사실이다. `0`을 적으면
+      // "계좌가 비었다"로 읽힌다.
+      equity: null, drawdownPct: null, action: 'CLOSE_ALL', mode: modeLbl });
     return out;
   }
 
