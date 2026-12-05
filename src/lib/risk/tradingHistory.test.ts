@@ -14,7 +14,7 @@
 //     "두 번"으로 세어져 하루 상한이 그만큼 열렸다
 import { test, assert, eq } from '../../test/harness';
 import {
-  historyFromOrders, overtradingPolicyOf, utcDayStart, timeOf,
+  collectTradingHistory, historyFromOrders, overtradingPolicyOf, utcDayStart, timeOf,
 } from './tradingHistory';
 import { overtradingGate } from './conviction';
 
@@ -282,5 +282,59 @@ export function runTradingHistoryTests() {
       { maxConsecutiveLosses: 3, maxEntriesPerDay: 1 },
       { nowMs: NOW, consecutiveLosses: 5, entriesToday: null, unreadableRows: 4 });
     eq(v.blocked, 'LOSS_STREAK');
+  });
+
+  const historySource = (data: unknown) => {
+    const filters: [string, unknown][] = [];
+    const query: any = {
+      select: () => query,
+      eq: (key: string, value: unknown) => { filters.push([key, value]); return query; },
+      gte: () => query,
+      order: () => query,
+      limit: () => query,
+      then: (resolve: any, reject: any) => Promise.resolve({ data, error: null }).then(resolve, reject),
+    };
+    return { sb: { from: () => query }, filters };
+  };
+  const readArgs = { userId: 'fixture-owner', connectionId: 'fixture-connection',
+    symbol: 'BTCUSDT', nowMs: NOW };
+
+  test('성공 응답이어도 주문 목록을 못 받으면 확인된 진입 0회가 아니다', async () => {
+    for (const data of [null, undefined, {}, '[]', false, 0]) {
+      const fixture = historySource(data);
+      const read = await collectTradingHistory(fixture.sb, readArgs);
+      eq(read.known, false, `목록이 아닌 응답: ${String(data)}`);
+      assert(read.reason.length > 0, '조회 미확인 사유가 필요하다');
+      // 실제 호출부처럼 known:false를 먼저 막는다. placeholder의 0은
+      // 사실로 확인된 0이 아니므로 그 값으로 상한을 통과시키지 않는다.
+      const allowed = read.known
+        ? overtradingGate({ maxEntriesPerDay: 3 }, read.history).allowed : false;
+      eq(allowed, false);
+    }
+  });
+
+  test('확인된 빈 주문 배열은 0회이며 사용자와 연결 필터를 유지한다', async () => {
+    const fixture = historySource([]);
+    const read = await collectTradingHistory(fixture.sb, readArgs);
+    eq(read.known, true);
+    eq(read.history.entriesToday, 0);
+    eq(read.history.unreadableRows, 0);
+    eq(overtradingGate({ maxEntriesPerDay: 3 }, read.history).allowed, true);
+    assert(fixture.filters.some(([k, v]) => k === 'user_id' && v === readArgs.userId));
+    assert(fixture.filters.some(([k, v]) => k === 'connection_id' && v === readArgs.connectionId));
+  });
+
+  test('목록을 받았으면 정상 집계와 기존 행별 미확인 관문을 유지한다', async () => {
+    const valid = await collectTradingHistory(historySource([order()]).sb, readArgs);
+    eq(valid.known, true);
+    eq(valid.history.entriesToday, 1);
+    eq(valid.history.unreadableRows, 0);
+    eq(overtradingGate({ maxEntriesPerDay: 1 }, valid.history).blocked, 'DAILY_CAP');
+    const partial = await collectTradingHistory(
+      historySource([order(), order({ created_at: 'broken' })]).sb, readArgs);
+    eq(partial.known, true);
+    eq(partial.history.entriesToday, 1);
+    eq(partial.history.unreadableRows, 1);
+    eq(overtradingGate({ maxEntriesPerDay: 3 }, partial.history).blocked, 'UNREADABLE');
   });
 }

@@ -201,6 +201,10 @@ export async function collectTradingHistory(
     if (error) {
       return { known: false, history: empty, reason: `주문 이력을 읽지 못했습니다 (${error.message})` };
     }
+    if (!Array.isArray(data)) {
+      return { known: false, history: empty,
+        reason: '주문 이력 목록을 확인하지 못했습니다 — 진입 0회로 판단하지 않습니다' };
+    }
     return {
       known: true,
       history: historyFromOrders(data, { nowMs: now, symbol: args.symbol }),
