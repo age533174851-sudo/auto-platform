@@ -1043,6 +1043,73 @@ export function runFuturesExecTests() {
     eq(sent[0], '3.477979');
   });
 
+  // ── Gate 손절 이동: 새 손절을 못 거는데 기존 손절부터 지우던 것 ──
+  //
+  // 워커 SET_TPSL(트레일링·본전 이동)은 `replaceExisting: true`로 온다.
+  // 예전 Gate 갈래는 **계약의 조건부 주문을 먼저 전부 지우고**, 그 뒤에
+  // 새 손절 규격(`gateStopSpec`)을 검사했다. 잡이 도착했을 때 가격이 이미
+  // 새 손절 너머로 돌아가 있으면(LONG 본전 이동 직후 되밀림 등) 규격이
+  // "즉시 발동"으로 거부되는데, 그때 기존 손절은 **이미 지워진 뒤**다.
+  // 결과: 걸려 있던 정상 손절이 사라지고 새 손절도 없는 **무보호 포지션.**
+  console.log('[실행기 — Gate 손절 이동은 새 손절을 걸 수 있을 때만 기존 것을 지운다]');
+
+  const gateReplaceStub = (deleted: string[], placed: any[]) => (url: string, init?: any) => {
+    if (!url.startsWith(GATE_T)) return null;
+    const method = String(init?.method || 'GET').toUpperCase();
+    if (url.includes('/futures/usdt/contracts/')) {
+      return { body: { name: 'RPLC_USDT', quanto_multiplier: '0.001', order_price_round: '0.1' } };
+    }
+    if (url.includes('/futures/usdt/price_orders')) {
+      if (method === 'DELETE') { deleted.push(url); return { body: [{ id: 1 }] }; }
+      if (method === 'POST') { placed.push(JSON.parse(String(init?.body || '{}'))); return { body: { id: '555' } }; }
+      return { body: [] };
+    }
+    return { body: [] };
+  };
+
+  netTest('★ LONG 새 손절이 기준가 위(즉시 발동)면 기존 손절을 지우지 않는다', async () => {
+    const gf = await import('./gateFutures');
+    gf.__clearGateSpecCache();
+    const deleted: string[] = []; const placed: any[] = [];
+    await withFetch(gateReplaceStub(deleted, placed), async () => {
+      const r = await futuresSetTpsl(gateTarget, { symbol: 'RPLCUSDT', positionSide: 'LONG',
+        tpPrice: null, slPrice: 100.5, refPrice: 100.0, replaceExisting: true });
+      eq(r.ok, false, '걸 수 없는 손절을 성공으로 적었다');
+      eq(r.sl?.ok, false);
+    });
+    eq(deleted.length, 0, `새 손절을 못 거는데 기존 조건부 주문을 지웠다 — 무보호 포지션 (${deleted.join(' ')})`);
+    eq(placed.length, 0, '규격이 거부된 주문을 보냈다');
+  });
+
+  netTest('★ SHORT 새 손절이 기준가 아래면 기존 손절을 지우지 않는다 — 익절이 정상이어도', async () => {
+    const gf = await import('./gateFutures');
+    gf.__clearGateSpecCache();
+    const deleted: string[] = []; const placed: any[] = [];
+    await withFetch(gateReplaceStub(deleted, placed), async () => {
+      const r = await futuresSetTpsl(gateTarget, { symbol: 'RPLCUSDT', positionSide: 'SHORT',
+        tpPrice: 90, slPrice: 99.5, refPrice: 100.0, replaceExisting: true });
+      eq(r.ok, false);
+      eq(r.tp?.ok, false, '보내지 않은 익절을 성공으로 적었다');
+      assert(/그대로 둡니다/.test(r.message), r.message);
+    });
+    eq(deleted.length, 0, '새 손절을 못 거는데 기존 조건부 주문을 지웠다');
+    eq(placed.length, 0, '손절 없이 익절만 새로 걸었다 — 기존 손절은 남겨야 한다');
+  });
+
+  netTest('새 손절이 정상이면 예전처럼 지우고 다시 건다', async () => {
+    const gf = await import('./gateFutures');
+    gf.__clearGateSpecCache();
+    const deleted: string[] = []; const placed: any[] = [];
+    await withFetch(gateReplaceStub(deleted, placed), async () => {
+      const r = await futuresSetTpsl(gateTarget, { symbol: 'RPLCUSDT', positionSide: 'LONG',
+        tpPrice: 110, slPrice: 99.5, refPrice: 100.0, replaceExisting: true });
+      eq(r.ok, true, r.message);
+    });
+    eq(deleted.length, 1, '쌓이지 않게 기존 조건부 주문을 지워야 한다');
+    assert(deleted[0].includes('contract=RPLC_USDT'), deleted[0]);
+    eq(placed.length, 2);
+  });
+
   // ── 상태 대조: Gate 포지션 수량이 깨졌을 때 ──
   //
   // `getPositionsGateFutures`는 `Number(size) !== 0`으로 거른다. 'NaN'은
