@@ -433,6 +433,18 @@ export function runLedgerTests() {
     eq(exchangeQtyFor(r, true, K), null);
   });
 
+  // 같은 경계를 상대 차선(77cbedcf)도 같은 회차에 잡았다. 지우지 않고
+  // 남긴다 — 이 시험은 `attribute` 까지 닿는 것을 더 본다.
+  test('선물 조회의 빈 목록은 현물이나 다른 선물 시장의 수량 0 근거가 아니다', () => {
+    const r = readOf([]);
+    eq(exchangeQtyFor(r, true, K), 0);
+    for (const market of ['SPOT', 'COIN_FUTURES']) {
+      const qty = exchangeQtyFor(r, true, `${market}|BTCUSDT`);
+      eq(qty, null, market);
+      eq(attribute([], 'BTCUSDT', market as any, qty).matched, false);
+    }
+  });
+
   test('★ 배선 — 라우트가 제 나름의 수량 판정으로 되돌아가지 않는다', () => {
     const src = readFileSync(
       join(process.cwd(), 'src/app/api/strategies/ledger/route.ts'), 'utf8');

@@ -168,7 +168,8 @@ export interface ExchangeQtyRead {
   /** 수량을 못 읽은 행 수. **목록 자체를 못 읽었으면 `null`**(0이 아니다) */
   unreadableRows: number | null;
   /**
-   * **이 읽기가 덮는 시장.** 다른 시장의 키는 이 읽기로 답할 수 없다.
+   * **이 읽기가 덮는 시장.** 조회한 시장만 수량 없음(0)을 증명할 수 있고,
+   * 다른 시장의 키는 이 읽기로 답할 수 없다.
    *
    * 검수에서 실측으로 잡힌 자리다(2026-12-05): USDⓈ-M 포지션만 읽고
    * `SPOT|BTCUSDT` 를 물으면 `0` 이 나왔고, 빈 장부와 **"일치합니다"** 가
@@ -189,7 +190,7 @@ export function readExchangeQty(
   const mkt = String(market);
   // 목록이 아니면 **빈 목록이 아니라 모름이다.** 경계가 이미 `success:false`로
   // 막지만, 여기서도 0으로 세지 않는다.
-  if (!Array.isArray(positions)) return { byPair, unreadableRows: null, market: mkt };
+  if (!Array.isArray(positions)) return { market: mkt, byPair, unreadableRows: null };
 
   let unreadableRows = 0;
   for (const raw of positions) {
@@ -198,7 +199,9 @@ export function readExchangeQty(
     const sym = typeof p.symbol === 'string' ? p.symbol.trim() : '';
     // 종목을 모르면 **어느 칸에도 적을 수 없다.** 셈에만 남긴다.
     if (!sym) { unreadableRows++; continue; }
-    const key = `${market}|${sym}`;
+    // ★ 관문(`exchangeQtyFor`)이 비교하는 값과 **같은 값으로** 키를 만든다.
+    //   `market` 과 `mkt` 로 갈라 두면 둘이 어긋나는 날 모든 키가 막힌다.
+    const key = `${mkt}|${sym}`;
     const n = typeof p.amount === 'number' && Number.isFinite(p.amount) ? p.amount : null;
     if (n == null) unreadableRows++;
 
@@ -218,7 +221,7 @@ export function readExchangeQty(
     if (!Number.isFinite(sum)) { byPair.set(key, null); unreadableRows++; continue; }
     byPair.set(key, sum);
   }
-  return { byPair, unreadableRows, market: mkt };
+  return { market: mkt, byPair, unreadableRows };
 }
 
 /**
@@ -254,9 +257,10 @@ export function exchangeQtyFor(
   // 목록을 못 읽었거나(null) 못 읽은 행이 섞였으면 **0 을 사실로 적지 않는다.**
   if (read.unreadableRows !== 0) return null;
   // **이 읽기가 덮지 않는 시장은 답할 수 없다.** USDⓈ-M 만 읽고 SPOT 의
-  // "0" 을 답하면, 조회한 적 없는 시장에 대해 사실을 적는 것이다.
-  const sep = pairKey.indexOf('|');
-  if (sep < 0 || pairKey.slice(0, sep) !== read.market) return null;
+  // "0" 을 답하면, 조회한 적 없는 시장에 대해 사실을 적는 것이다. 시장
+  // 이름이 없는 키(`'BTCUSDT'`·`''`)도 `"<market>|"` 로 시작하지 않으니
+  // 같은 관문에 걸린다 — 어느 시장을 물었는지 모르는 질문에 0 은 없다.
+  if (!pairKey.startsWith(`${read.market}|`)) return null;
   if (!read.byPair.has(pairKey)) return 0;
   return read.byPair.get(pairKey) ?? null;
 }
