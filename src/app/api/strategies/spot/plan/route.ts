@@ -12,6 +12,7 @@
 // 그래서 여기서는 "이런 주문들을 이렇게 내면 된다"까지만 만들고,
 // 호출자가 그 목록을 하나씩 기존 주문 라우트로 보낸다.
 import { NextRequest, NextResponse } from 'next/server';
+import { readSpotHeld } from '@/lib/markets/wallets';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/server';
 import {
   planSplit, planBracket, summarizeGuards,
@@ -84,10 +85,11 @@ export async function POST(req: NextRequest) {
         const base = symbol.replace(/USDT$|BUSD$|USDC$/, '');
 
         const balances = await bn.getBalancesBinance(conn.api_key || '', secret, conn.is_testnet === true);
-        const hit = (Array.isArray(balances) ? balances : [])
-          .find(b => String(b.currency).toUpperCase() === base);
         // 미체결에 묶인 물량은 팔 수 없다. free만 센다.
-        heldQty = hit ? Number(hit.free) || 0 : 0;
+        // 같은 판정을 복제하지 않는다 — `wallets.readSpotHeld` 가 정본이다.
+        // 이 경로는 **팔 수 있는 수량만** 센다(잠긴 수량은 팔 수 없다).
+        // 못 읽으면 `null` 이고, 아래 `heldQty == null` 분기가 그것을 막는다.
+        heldQty = readSpotHeld(balances, base, { freeOnly: true }).qty;
 
         const raw = await bn.getSpotTrades(conn.api_key || '', secret, symbol, 500, conn.is_testnet === true);
         avgPrice = computeCostBasis(

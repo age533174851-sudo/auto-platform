@@ -268,6 +268,69 @@ export function runCloseEvidenceTests() {
     eq(v.code, 'STILL_OPEN');
   });
 
+  test('빈 값과 비숫자 수량을 0으로 변환해 닫힘으로 적지 않는다', () => {
+    const bad = ['', '   ', false, true, [], [0], ['0'], {}, null,
+      undefined, NaN, Infinity, -Infinity, '0x0', '0b0', '0o0', '0junk'];
+    for (const field of ['amount', 'size']) {
+      for (const value of bad) {
+        const r = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', [field]: value }] }, 'BTCUSDT');
+        eq(r.ok, true);
+        eq(r.found, true, `${field}=${String(value)}`);
+        eq(r.amount, null, `${field}=${String(value)}`);
+        eq(closeVerdict({ before: r }).closed, false);
+      }
+    }
+  });
+
+  test('청산 ACK 뒤 수량이 깨져도 닫힘을 확정하거나 재시도를 멈추지 않는다', () => {
+    const before = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: 1 }] }, 'BTCUSDT');
+    for (const value of ['', false, [], '0x0']) {
+      const after = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: value }] }, 'BTCUSDT');
+      const v = closeVerdict({ before, order: { attempted: true, ok: true }, after });
+      eq(v.closed, false);
+      eq(v.code, 'STILL_OPEN');
+      eq(v.retry, true);
+    }
+  });
+
+  test('확인된 숫자 0과 십진 문자열 0은 계속 포지션 부재로 읽는다', () => {
+    // 노출 0 관측 대조군이며 매도 체결 영수증을 뜻하지 않는다.
+    for (const value of [0, -0, '0', '-0.00', ' 0.0 ', '0e-8']) {
+      const r = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: value }] }, 'BTCUSDT');
+      eq(r.ok, true);
+      eq(r.found, false);
+      eq(closeVerdict({ before: r }).closed, true);
+    }
+  });
+
+  test('부호 있는 정상 십진 수량은 절대값을 유지한다', () => {
+    for (const [value, expected] of [[-0.5, 0.5], [' -0.5 ', 0.5], ['1e-3', 0.001], ['.25', 0.25]] as const) {
+      const r = readPositions({ success: true, positions: [{ symbol: 'BTCUSDT', amount: value }] }, 'BTCUSDT');
+      eq(r.found, true);
+      eq(r.amount, expected);
+      eq(closeVerdict({ before: r }).closed, false);
+    }
+  });
+
+  test('contract/size 별칭도 깨진 수량을 닫힘으로 적지 않는다', () => {
+    const r = readPositions({ ok: true, positions: [{ contract: 'BTC_USDT', size: false }] }, 'BTCUSDT');
+    eq(r.found, true);
+    eq(r.amount, null);
+    eq(closeVerdict({ before: r }).closed, false);
+  });
+
+  test('0이 아닌 십진 문자열이 수치 변환에서 0으로 사라져도 닫힘이 아니다', () => {
+    for (const amount of ['1e-999', '-1e-999', '.1e-999']) {
+      const r = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount }] }, 'BTCUSDT');
+      eq(r.found, true);
+      eq(r.amount, null);
+      eq(closeVerdict({ before: r }).closed, false);
+    }
+    const tiny = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: Number.MIN_VALUE }] }, 'BTCUSDT');
+    eq(tiny.found, true);
+    eq(tiny.amount, Number.MIN_VALUE);
+  });
+
   test('★ 대조군 — 수량만 못 읽은 줄은 전처럼 「있다·모른다」다', () => {
     const r = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: NaN }] }, 'BTCUSDT');
     eq(r.ok, true);

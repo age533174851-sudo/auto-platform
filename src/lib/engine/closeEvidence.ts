@@ -134,10 +134,10 @@ export function readPositions(
     // 오면(API 필드형 변경이 이 모양이다) 어느 종목인지 모르는 줄이다.
     if (typeof raw !== 'string' || norm(raw) === '') { unreadableRows++; continue; }
     if (norm(raw) !== want) continue;
-    const a = Number((p as any).amount ?? (p as any).size);
+    const a = positionAmountOrNull((p as any).amount ?? (p as any).size);
     // **수량을 못 읽은 것을 0으로 보지 않는다.** 줄이 있다는 것 자체가
     // 포지션이 있다는 뜻이다.
-    if (!Number.isFinite(a)) { found = true; amount = null; break; }
+    if (a == null) { found = true; amount = null; break; }
     if (Math.abs(a) > 0) { found = true; amount = Math.abs(a); break; }
   }
 
@@ -167,6 +167,18 @@ export function readPositions(
     };
   }
   return { ok: true, found, amount, unreadableRows, error: null };
+}
+
+/** 빈 값·boolean·배열을 0으로 접지 않고 부호 있는 십진 수량만 읽는다. */
+function positionAmountOrNull(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return null;
+  const value = Number(text);
+  // 표현 범위 아래의 양수/음수를 확인된 0으로 바꾸지 않는다.
+  if (!Number.isFinite(value) || (value === 0 && /[1-9]/.test(text.split(/[eE]/)[0]))) return null;
+  return value;
 }
 
 /** `BTC_USDT` · `BTC/USDT` · `btcusdt` 를 한 모양으로 */
