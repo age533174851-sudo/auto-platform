@@ -188,4 +188,51 @@ export function runCloseQtyTests() {
         `${JSON.stringify(bad)}의 사유가 "모른다"가 아니다: ${r.reason}`);
     }
   });
+
+  // ── 전량 청산이 한 칸 덜 닫히던 것 ──
+  //
+  // `0.3 / 0.1`은 JS에서 `2.9999999999999996`이다. 예전 `roundToStep`은
+  // 여유 없이 `Math.floor`를 해서 **0.3 보유를 100% 닫으라는데 0.2를
+  // 보냈다** — reduceOnly MARKET이 성공으로 돌아오고 0.1이 손절 없이
+  // 남는다. 단위 0.1·0.01·0.001에서 1~1000칸 중 599개가 이렇게 틀렸다.
+  // 진입 쪽 `floorToStep`(kernel/quantize)은 이미 이 여유를 두고 있었다.
+  test('★★ 100%는 보유량 전부다 — 부동소수 경계에서 한 칸 덜 닫지 않는다', () => {
+    const cases: Array<[number, number]> = [
+      [0.3, 0.1], [0.6, 0.1], [0.7, 0.1], [1.2, 0.1],
+      [0.29, 0.01], [0.57, 0.01], [0.009, 0.001], [0.035, 0.001],
+    ];
+    for (const [total, step] of cases) {
+      const r = closeQuantityFor(total, 100, step, step);
+      eq(r.qty, total, `${total} 보유(단위 ${step})를 전량 닫는데 ${r.qty}를 보낸다`);
+      eq(r.fullClose, true, `${total} 전량 청산이 fullClose가 아니다`);
+    }
+    // 숏도 같다 — 부호만 다르다
+    eq(closeQuantityFor(-0.3, 100, 0.1, 0.1).qty, 0.3, '숏 0.3 전량이 0.3이 아니다');
+  });
+
+  test('★ 전 범위: 단위 0.1·0.01·0.001에서 1~1000칸 전량 청산이 정확하다', () => {
+    const wrong: string[] = [];
+    for (const step of [0.1, 0.01, 0.001]) {
+      const d = Math.round(-Math.log10(step));
+      for (let k = 1; k <= 1000; k++) {
+        const total = Number((k * step).toFixed(d));
+        const r = closeQuantityFor(total, 100, step, step);
+        if (r.qty !== total) wrong.push(`${total}@${step}→${r.qty}`);
+      }
+    }
+    eq(wrong.length, 0, `전량 청산 수량이 틀린 경우 ${wrong.length}건: ${wrong.slice(0, 5).join(' ')}`);
+  });
+
+  test('★ 부분 청산도 경계에서 한 칸 내려가지 않는다 — 그리고 보유량을 넘지 않는다', () => {
+    // 0.6의 50% = 0.3 → 예전에는 0.2
+    eq(closeQuantityFor(0.6, 50, 0.1, 0.1).qty, 0.3, '0.6의 50%가 0.3이 아니다');
+    // 내림은 그대로다 — 0.437의 50%는 0.2185 → 0.218
+    eq(closeQuantityFor(0.437, 50, 0.001, 0.001).qty, 0.218, '내림이 올림으로 바뀌었다');
+    for (const [total, step] of [[0.3, 0.1], [0.009, 0.001], [1.9, 0.1]] as Array<[number, number]>) {
+      for (const pct of [1, 33, 50, 99, 100]) {
+        const r = closeQuantityFor(total, pct, step, step);
+        assert(r.qty <= total, `${total}의 ${pct}%가 보유량을 넘었다: ${r.qty}`);
+      }
+    }
+  });
 }
