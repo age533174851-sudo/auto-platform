@@ -416,9 +416,26 @@ if (mon) {
   }
   if (!/stillOpen: 0/.test(mon)) err(`${MON}: 합산 초기값에 stillOpen이 없습니다`);
 }
+// `AutotradeControl`은 대조 응답 문장을 `lib/ui/reconcileResult.ts` 한 곳에
+// 맡긴다(두 버튼이 같은 응답을 각자 읽다가 둘 다 `needsAttention`을
+// 빠뜨렸다). 맡겼으면 **맡은 쪽에 같은 요구를 건다** — 그리고 두 버튼이
+// 모두 그 함수를 부르는지 센다. 한쪽만 부르면 경로가 다시 둘이 된다.
+const RR = 'src/lib/ui/reconcileResult.ts';
 for (const p of ['src/components/terminal/OrderPane.tsx', 'src/components/AutotradeControl.tsx']) {
-  const src = read(p);
+  let src = read(p);
   if (!src) continue;
+  if (/from '@\/lib\/ui\/reconcileResult'/.test(src)) {
+    const calls = (src.match(/reconcileResultView\(/g) || []).length;
+    if (calls < 2) {
+      err(`${p}: reconcileResultView를 ${calls}곳에서만 부릅니다 — 대조 버튼 두 곳이 같은 함수로 읽어야 합니다`);
+    }
+    const rr = read(RR);
+    if (!rr) continue;
+    if (!/needsAttention/.test(rr)) {
+      err(`${RR}: needsAttention을 적지 않습니다 — 자동 판단 불가 주문이 화면에서 사라집니다`);
+    }
+    src = rr;
+  }
   if (!/stillOpen/.test(src)) {
     err(`${p}: stillOpen을 보여주지 않습니다 — 거래소에 열려 있는 주문이 화면에서 사라집니다`);
   }

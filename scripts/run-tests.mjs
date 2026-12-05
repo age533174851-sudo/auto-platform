@@ -102,6 +102,7 @@ import { runOpsCommandTests } from './src/lib/ops/opsCommand.test';
 import { runOpsQueueTests } from './src/lib/ops/opsQueue.test';
 import { runSelfHealTests } from './src/lib/ops/selfHeal.test';
 import { runOpsViewTests } from './src/lib/ui/opsView.test';
+import { runReconcileResultTests } from './src/lib/ui/reconcileResult.test';
 import { runAutoVerifyTests } from './src/lib/ops/autoVerify.test';
 import { runSecretSyncTests } from './src/lib/ops/secretSync.test';
 import { runWorkerAliveTests } from './src/lib/ops/workerAlive.test';
@@ -536,7 +537,7 @@ runMigrationStatusTests(); runWalletTruthTests(); runSmokePlanTests(); runSmokeR
 runCachedReadTests(); runFeedbackContextTests(); runProtectiveOrderSupportTests(); runRunSummaryTests(); runExposureAttestationTests(); runExitPolicyTests(); runRunRequestTests(); runBacktestVerdictTests();
 runAiResultSourceTests(); runReconcilePlanTests(); runPersistentRuntimeTests(); runWorkerPlanTests(); runWorkerIdentityTests(); runRuntimeHealthTests(); runSchedulerReportTests(); runDataLocationTests();
 runWalletScreenTests(); runStrategySyncTests(); runKillSwitchGateTests(); runEquityCurveTests(); runWalletDetailTests(); runWalletOverviewTests(); runPerformanceTests(); runExitMonitorTests();
-runExitMonitorScheduleTests(); runExitMonitorLeaseTests(); runOpsCommandTests(); runOpsQueueTests(); runOpsViewTests(); runSelfHealTests(); runAutoVerifyTests(); runSecretParityTests();
+runExitMonitorScheduleTests(); runExitMonitorLeaseTests(); runOpsCommandTests(); runOpsQueueTests(); runOpsViewTests(); runReconcileResultTests(); runSelfHealTests(); runAutoVerifyTests(); runSecretParityTests();
 runIncomeIngestTests(); runStrategyConflictGateTests(); runLeverageMathTests(); runLiveTradingGateTests(); runLadderGateTests(); runEntryEvidenceTests(); runEdgeTypesTests(); runWalletTruthViewTests(); runSnapshotBucketTests();
 runFxRateTests(); runCoverageSetTests(); runExecutionRuntimeTests(); runRecoveryCenterTests(); runSecretSyncTests(); runWorkerAliveTests(); runHeartbeatVerifyTests(); runExecutorEvidenceTests();
 runVercelEnvTests(); runKillSwitchTruthTests(); runKillTargetsTests(); runKillClosePlanTests(); runKillCloseRunTests(); runKillAlertTests(); runManagedPositionTests(); runLifecycleActionTests();
