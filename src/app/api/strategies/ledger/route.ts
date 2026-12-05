@@ -124,8 +124,8 @@ export async function GET(req: NextRequest) {
         const secret = decryptSecret(conn.api_secret_enc || conn.encrypted_secret || '');
         const pos: any = await bf.getFuturesPositions(conn.api_key || '', secret, conn.is_testnet === true);
         if (pos?.success) {
-          exchangeReadable = true;
           exRead = readExchangeQty(pos.positions, 'USDT_FUTURES');
+          exchangeReadable = exRead.unreadableRows !== null;
         }
       }
     } catch { /* 못 읽으면 exchangeReadable=false */ }
@@ -175,8 +175,8 @@ export async function GET(req: NextRequest) {
       ? '장부는 앱이 붙인 귀속입니다. 거래소가 사실이고, 차이는 미귀속으로 표시됩니다.'
       : '거래소 수량을 읽지 못해 대조하지 못했습니다 — 일치한다는 뜻이 아닙니다.',
     exchangeUnreadableNote: exchangeReadable && (exRead?.unreadableRows ?? 0) > 0
-      ? `거래소가 들고 있는데 수량을 못 읽은 종목이 ${exRead!.unreadableRows}건 있습니다`
-        + ' — 그 줄은 일치도 불일치도 아니라 모름입니다'
+      ? `거래소 포지션 응답 ${exRead!.unreadableRows}개 행을 완전히 읽지 못했습니다`
+        + ' — 확인할 수 없는 수량은 일치도 불일치도 아니라 모름입니다'
       : null,
     assumedNote: assumedFills > 0
       ? `체결 수량을 확인하지 못해 요청 수량으로 대신한 주문 ${assumedFills}건이 섞여 있습니다`

@@ -406,6 +406,16 @@ export function runLedgerTests() {
     eq(attribute([], 'BTCUSDT', 'USDT_FUTURES', exchangeQtyFor(ok, true, K)).matched, true);
   });
 
+  test('선물 조회의 빈 목록은 현물이나 다른 선물 시장의 수량 0 근거가 아니다', () => {
+    const r = readOf([]);
+    eq(exchangeQtyFor(r, true, K), 0);
+    for (const market of ['SPOT', 'COIN_FUTURES']) {
+      const qty = exchangeQtyFor(r, true, `${market}|BTCUSDT`);
+      eq(qty, null, market);
+      eq(attribute([], 'BTCUSDT', market as any, qty).matched, false);
+    }
+  });
+
   test('★ 배선 — 라우트가 제 나름의 수량 판정으로 되돌아가지 않는다', () => {
     const src = readFileSync(
       join(process.cwd(), 'src/app/api/strategies/ledger/route.ts'), 'utf8');

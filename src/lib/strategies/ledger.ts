@@ -163,6 +163,8 @@ export function attribute(
  *   **"유한한 number 만 수량"** 이다 — 그 밖은 전부 모름이다.
  */
 export interface ExchangeQtyRead {
+  /** 조회한 시장만 수량 없음(0)을 증명할 수 있다. */
+  market: string;
   /** `"<market>|<symbol>"` → 수량. **값이 `null`이면 "그 종목은 있는데 수량을 못 읽었다"** */
   byPair: Map<string, number | null>;
   /** 수량을 못 읽은 행 수. **목록 자체를 못 읽었으면 `null`**(0이 아니다) */
@@ -175,7 +177,7 @@ export function readExchangeQty(
   const byPair = new Map<string, number | null>();
   // 목록이 아니면 **빈 목록이 아니라 모름이다.** 경계가 이미 `success:false`로
   // 막지만, 여기서도 0으로 세지 않는다.
-  if (!Array.isArray(positions)) return { byPair, unreadableRows: null };
+  if (!Array.isArray(positions)) return { market, byPair, unreadableRows: null };
 
   let unreadableRows = 0;
   for (const raw of positions) {
@@ -204,7 +206,7 @@ export function readExchangeQty(
     if (!Number.isFinite(sum)) { byPair.set(key, null); unreadableRows++; continue; }
     byPair.set(key, sum);
   }
-  return { byPair, unreadableRows };
+  return { market, byPair, unreadableRows };
 }
 
 /**
@@ -239,6 +241,7 @@ export function exchangeQtyFor(
   if (!exchangeReadable || read == null) return null;
   // 목록을 못 읽었거나(null) 못 읽은 행이 섞였으면 **0 을 사실로 적지 않는다.**
   if (read.unreadableRows !== 0) return null;
+  if (!pairKey.startsWith(`${read.market}|`)) return null;
   if (!read.byPair.has(pairKey)) return 0;
   return read.byPair.get(pairKey) ?? null;
 }
