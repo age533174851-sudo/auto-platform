@@ -8,6 +8,10 @@
 //  3. 아무도 정하지 않은 규율을 기본값으로 켜서, 어느 날 갑자기
 //     "오늘 진입 5/5회를 다 썼습니다"로 막는 것
 //  4. 손익을 모르면서 연패 0회로 단정하는 것
+//  5. **조회는 됐는데 어떤 줄을 못 읽은 경우.** 2번은 조회가 아예
+//     실패한 경우를 막았지만, 조회가 성공하고 일부 줄의 `created_at`·
+//     `status`만 못 읽히면 그 줄은 조용히 빠졌다 — 다섯 번 나간 날이
+//     "두 번"으로 세어져 하루 상한이 그만큼 열렸다
 import { test, assert, eq } from '../../test/harness';
 import {
   historyFromOrders, overtradingPolicyOf, utcDayStart, timeOf,
@@ -172,5 +176,111 @@ export function runTradingHistoryTests() {
     const hist = historyFromOrders([order(), order(), order()], { nowMs: NOW });
     eq(overtradingGate(null, hist).allowed, true);
     eq(overtradingGate({}, hist).allowed, true);
+  });
+
+  console.log('[못 읽은 줄 — 빼기로 정한 것과 다르다]');
+
+  test('시각을 못 읽은 줄을 진입으로 지어내지 않고, 세어서 보고한다', () => {
+    // 못 읽은 줄을 "진입했다"로 세는 것도 사실을 지어내는 것이다.
+    // 확인된 것만 세고, 못 읽은 수를 따로 말한다.
+    const h = historyFromOrders([
+      order(),
+      order({ created_at: null }),
+      order({ created_at: 'not-a-date' }),
+      order({ created_at: {} }),
+    ], { nowMs: NOW });
+    eq(h.entriesToday, 1, '확인된 진입만');
+    eq(h.unreadableRows, 3, '못 읽은 줄 수');
+  });
+
+  test('상태를 못 읽은 줄을 "거부"로 치지 않는다', () => {
+    // 예전에는 String(null ?? '')가 빈 문자열이 되어 목록에 없는 상태처럼
+    // 보였고, 거래소로 나간 주문이 안 나간 것으로 세어졌다.
+    const h = historyFromOrders([
+      order({ status: null }),
+      order({ status: undefined }),
+      order({ status: '   ' }),
+      order({ status: {} }),
+    ], { nowMs: NOW });
+    eq(h.entriesToday, 0);
+    eq(h.unreadableRows, 4);
+  });
+
+  test('줄 자체가 객체가 아니어도 세어진다', () => {
+    const h = historyFromOrders([null, 'x', 7, order()] as any, { nowMs: NOW });
+    eq(h.unreadableRows, 3);
+    eq(h.entriesToday, 1);
+  });
+
+  test('읽은 뒤 빼기로 정한 줄은 못 읽은 줄이 아니다', () => {
+    // 청산과 거부는 **읽고 나서** 세지 않기로 한 것이다. 이것까지
+    // "못 읽었다"로 세면 정상 거래가 전부 막힌다.
+    const h = historyFromOrders([
+      order(),
+      order({ reduce_only: true }),
+      order({ status: 'REJECTED' }),
+      order({ status: 'INTENT' }),
+    ], { nowMs: NOW });
+    eq(h.entriesToday, 1);
+    eq(h.unreadableRows, 0);
+  });
+
+  test('못 읽은 줄이 있으면 하루 상한을 열린 채 통과시키지 않는다', () => {
+    const h = historyFromOrders([order(), order({ created_at: null })], { nowMs: NOW });
+    const v = overtradingGate({ maxEntriesPerDay: 3 }, h);
+    eq(v.allowed, false);
+    eq(v.blocked, 'UNREADABLE');
+    assert(v.reason.includes('읽지 못'), v.reason);
+  });
+
+  test('못 읽은 줄이 있으면 종목 쿨다운도 통과가 아니다', () => {
+    // 가장 최근 줄의 시각을 못 읽으면 "마지막 진입은 11시간 전"이 되어
+    // 30분 쿨다운이 지나 있는 것처럼 보였다.
+    const h = historyFromOrders([
+      order({ created_at: 'broken' }),
+      order({ created_at: new Date(NOW - 11 * 3_600_000).toISOString() }),
+    ], { nowMs: NOW, symbol: 'BTCUSDT' });
+    eq(overtradingGate({ sameSymbolCooldownMin: 30 }, h).allowed, false);
+  });
+
+  test('세는 상한이 꺼져 있으면 못 읽은 줄도 막지 않는다', () => {
+    // **아무도 정하지 않은 규율을 강제하지 않는다.** 상한을 켜지 않은
+    // 사용자가 조회 한 줄 때문에 막히면 그건 규율이 아니라 고장이다.
+    const h = historyFromOrders([order({ created_at: null })], { nowMs: NOW });
+    eq(overtradingGate(null, h).allowed, true);
+    eq(overtradingGate({}, h).allowed, true);
+    eq(overtradingGate({ maxEntriesPerDay: 0 }, h).allowed, true);
+    // 손절 쿨다운은 줄을 세어 만든 값이 아니다 — 여기서 막지 않는다.
+    eq(overtradingGate({ afterLossCooldownMin: 30 }, h).allowed, true);
+  });
+
+  test('지금 시각을 못 읽으면 1970년으로 계산하지 않는다', () => {
+    // 예전에는 0이 되어 "28818720분 남았습니다"가 나오거나 쿨다운이
+    // 늘 지나 있었다.
+    const v = overtradingGate({ sameSymbolCooldownMin: 30 },
+      { nowMs: null, lastEntryOnSymbolMs: NOW - 5 * 60_000, unreadableRows: 0 });
+    eq(v.allowed, false);
+    eq(v.blocked, 'UNREADABLE');
+    assert(!/\d{7,}분/.test(v.reason), v.reason);
+  });
+
+  test('오늘 진입 수를 아예 못 읽으면 0으로 눕히지 않는다', () => {
+    const v = overtradingGate({ maxEntriesPerDay: 3 },
+      { nowMs: NOW, entriesToday: null, unreadableRows: 0 });
+    eq(v.allowed, false);
+    eq(v.blocked, 'UNREADABLE');
+  });
+
+  test('unreadableRows 를 안 넘긴 예전 호출은 그대로 동작한다', () => {
+    // 하위 호환. 세어 보지 않은 것(undefined)과 0건(확인)은 다르다.
+    eq(overtradingGate({ maxEntriesPerDay: 3 }, { nowMs: NOW, entriesToday: 1 }).allowed, true);
+  });
+
+  test('연패 자동중지가 못 읽음보다 먼저 걸린다', () => {
+    // 여러 개가 동시에 걸리면 제일 심각한 것을 말해야 한다.
+    const v = overtradingGate(
+      { maxConsecutiveLosses: 3, maxEntriesPerDay: 1 },
+      { nowMs: NOW, consecutiveLosses: 5, entriesToday: null, unreadableRows: 4 });
+    eq(v.blocked, 'LOSS_STREAK');
   });
 }

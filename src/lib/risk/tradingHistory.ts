@@ -82,22 +82,42 @@ export function historyFromOrders(
 
   let entriesToday = 0;
   let lastEntryOnSymbolMs: number | null = null;
+  // **빼기로 정한 줄과 읽지 못한 줄은 다르다.**
+  //
+  // 이 파일 머리말은 "못 읽은 것을 '진입 0회'로 만들지 않는다"고 적어
+  // 두었는데, 그 보장이 **조회 수준에만** 있었다. 조회는 성공했지만 어떤
+  // 줄의 `created_at`이나 `status`를 읽지 못하면 그 줄은 조용히 빠졌고,
+  // 그만큼 하루 상한이 열렸다 — 다섯 번 나간 날이 "두 번"으로 세어졌다.
+  //
+  // 청산(`reduce_only`)과 거부(`REJECTED`)는 **읽은 뒤 빼기로 정한 것**이라
+  // 여기 세지 않는다. 세는 것은 읽지 못해서 판단할 수 없었던 줄뿐이다.
+  let unreadableRows = 0;
 
   for (const r of Array.isArray(rows) ? rows : []) {
+    if (r == null || typeof r !== 'object') { unreadableRows++; continue; }
     // **청산은 진입이 아니다.** 과매매는 들어가는 쪽의 문제다. 나가는
     // 것을 세면 손절을 걸 때마다 상한이 줄어든다.
-    if (r?.reduce_only === true) continue;
+    if (r.reduce_only === true) continue;
+
     // 기록만 하고 안 나간 것(INTENT)과 거부된 것(REJECTED·FAILED)은
     // 뺀다. 거부는 거래소가 이미 막은 것이라 사용자가 다시 시도할 수
     // 있어야 한다 — 여기서 또 세면 두 번 벌하는 것이 된다.
-    if (!WENT_OUT.has(String(r?.status ?? '').toUpperCase())) continue;
+    //
+    // 다만 **상태를 못 읽은 줄을 '거부'로 치지 않는다.** 예전에는
+    // `String(null ?? '')`가 빈 문자열이 되어 목록에 없는 상태처럼
+    // 보였고, 거래소로 나간 주문이 안 나간 것으로 세어졌다.
+    const rawStatus = r.status;
+    if (rawStatus == null
+        || (typeof rawStatus !== 'string' && typeof rawStatus !== 'number')
+        || String(rawStatus).trim() === '') { unreadableRows++; continue; }
+    if (!WENT_OUT.has(String(rawStatus).trim().toUpperCase())) continue;
 
-    const t = timeOf(r?.created_at);
-    if (t == null) continue;
+    const t = timeOf(r.created_at);
+    if (t == null) { unreadableRows++; continue; }
 
     if (t >= dayStart && t <= now) entriesToday++;
 
-    if (sym && String(r?.symbol ?? '').toUpperCase() === sym) {
+    if (sym && String(r.symbol ?? '').toUpperCase() === sym) {
       if (lastEntryOnSymbolMs == null || t > lastEntryOnSymbolMs) lastEntryOnSymbolMs = t;
     }
   }
@@ -106,6 +126,7 @@ export function historyFromOrders(
     nowMs: now,
     entriesToday,
     lastEntryOnSymbolMs,
+    unreadableRows,
     // 손익이 없으므로 모른다. **0으로 두지 않는다** — 0은 '연패 없음'이고
     // 그건 확인한 사실이 아니다. 연패는 lossStreakCheck가 본다.
     lastLossMs: null,
