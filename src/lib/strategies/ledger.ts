@@ -194,7 +194,15 @@ export function readExchangeQty(
     // 조용히 사라지는 것이고, 그건 이 대조표의 목적과 정반대다.
     const prev = byPair.get(key) as number | null;
     // 한쪽이라도 모르면 합계도 모른다. 아는 쪽만 더하면 과소 집계다.
-    byPair.set(key, prev == null || n == null ? null : prev + n);
+    if (prev == null || n == null) { byPair.set(key, null); continue; }
+    // ★ **합계가 유한을 벗어나면 그것도 모름이다.** 각 행은 유한한데
+    //   합이 `Infinity` 가 될 수 있다(`MAX_VALUE` 두 행). 그 값을 그대로
+    //   두면 응답의 숫자 칸은 `JSON.stringify(Infinity)` 로 **null** 이
+    //   되는데 문구에는 "Infinity 더 있습니다" 가 적힌다 — 숫자와 문장이
+    //   서로 다른 말을 한다. 검수에서 실측으로 잡힌 자리다.
+    const sum = prev + n;
+    if (!Number.isFinite(sum)) { byPair.set(key, null); unreadableRows++; continue; }
+    byPair.set(key, sum);
   }
   return { byPair, unreadableRows };
 }
@@ -202,15 +210,35 @@ export function readExchangeQty(
 /**
  * 대조표에 넣을 한 종목의 거래소 수량.
  *
- * 세 가지를 구분한다 — 섞으면 둘 중 하나는 거짓말이 된다:
- *   · 거래소를 아예 못 읽었다        → `null`
- *   · 읽었고 그 종목이 **없다**      → `0` (이건 사실이다)
- *   · 읽었는데 그 종목 수량을 못 읽었다 → `null`
+ * 네 가지를 구분한다 — 섞으면 둘 중 하나는 거짓말이 된다:
+ *   · 거래소를 아예 못 읽었다              → `null`
+ *   · 목록에 **못 읽은 행이 있다**          → `null` (아래 이유)
+ *   · 다 읽었고 그 종목이 **없다**          → `0` (이것만 사실이다)
+ *   · 다 읽었고 그 종목 수량을 못 읽었다    → `null`
+ *
+ * ★ 검수에서 실측으로 잡힌 세 자리 (2026-12-05)
+ * ────────────────────────────────────────────
+ * 처음 판은 `read == null` 만 막고 **읽기의 신뢰도를 보지 않았다.** 그래서
+ * 제가 고치려던 그 결함을 한 겹 위에 다시 만들었다:
+ *
+ *  ① `readExchangeQty(null)` → `unreadableRows: null`(목록 못 읽음) 인데
+ *     `byPair` 가 비어 있으니 `has()` 가 거짓 → **0** → 빈 장부와
+ *     `matched: true` → `"장부와 거래소가 일치합니다"`
+ *  ② `[{ amount: 2 }]`(종목 미상 한 행) → 지도는 비어 있고 → **0** → 같은 거짓
+ *  ③ `[{symbol:'BTCUSDT',amount:0.4}, {amount:2}]` → BTCUSDT 는 `0.4` 로
+ *     읽히지만 **그 미상 행이 BTCUSDT 일 수 있다.** 합계를 확인한 근거가
+ *     없는데 장부 0.4 와 `matched: true` 를 적었다
+ *
+ * ③ 이 왜 `unreadableRows > 0` 이면 **모든 키**를 `null` 로 돌려야 하는
+ * 이유다. 못 읽은 행의 종목을 모르므로 **어느 종목의 합계도 증명되지
+ * 않는다.** 종목별로 "이 키는 괜찮다"고 말할 방법이 없다.
  */
 export function exchangeQtyFor(
   read: ExchangeQtyRead | null | undefined, exchangeReadable: boolean, pairKey: string,
 ): number | null {
   if (!exchangeReadable || read == null) return null;
+  // 목록을 못 읽었거나(null) 못 읽은 행이 섞였으면 **0 을 사실로 적지 않는다.**
+  if (read.unreadableRows !== 0) return null;
   if (!read.byPair.has(pairKey)) return 0;
   return read.byPair.get(pairKey) ?? null;
 }

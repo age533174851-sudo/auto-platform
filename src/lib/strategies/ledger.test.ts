@@ -344,6 +344,68 @@ export function runLedgerTests() {
     eq(a.matched, true);
   });
 
+  // ── 검수 지적 4건 (2026-12-05, #961 코멘트) — 실측으로 전부 재현했다 ──
+  //
+  // 첫 판은 `read == null` 만 막고 **읽기의 신뢰도를 보지 않았다.** 그래서
+  // 고치려던 결함을 한 겹 위에 다시 만들었다. 네 건 모두 아래로 고정한다.
+
+  test('★ 검수① 목록을 못 읽은 뒤에도 "거래소 0"을 돌려주지 않는다', () => {
+    const r = readExchangeQty(null);
+    eq(r.unreadableRows, null);
+    eq(exchangeQtyFor(r, true, K), null);          // 예전엔 0 이었다
+    const a = attribute([], 'BTCUSDT', 'USDT_FUTURES', exchangeQtyFor(r, true, K));
+    eq(a.matched, false);
+    assert(!a.note.includes('일치합니다'), a.note);
+  });
+
+  test('★ 검수② 종목을 모르는 행만 있어도 "거래소 0"이 아니다', () => {
+    const r = readExchangeQty([{ amount: 2 }]);
+    eq(r.unreadableRows, 1);
+    eq(r.byPair.size, 0);
+    eq(exchangeQtyFor(r, true, K), null);
+    eq(attribute([], 'BTCUSDT', 'USDT_FUTURES', exchangeQtyFor(r, true, K)).matched, false);
+  });
+
+  test('★ 검수③ 못 읽은 행이 있으면 **어느 종목의 합계도** 증명되지 않는다', () => {
+    // 그 미상 행이 BTCUSDT 일 수 있다. 0.4 를 "거래소의 전부"라고 적을
+    // 근거가 없다 — 예전엔 장부 0.4 와 matched:true 였다.
+    const r = readExchangeQty([{ symbol: 'BTCUSDT', amount: 0.4 }, { amount: 2 }]);
+    eq(r.byPair.get(K), 0.4);                      // 지도에는 읽은 값이 남는다
+    eq(r.unreadableRows, 1);
+    eq(exchangeQtyFor(r, true, K), null);          // 그러나 대조에는 쓰지 않는다
+    const a = attribute([hold('s1', 0.4)], 'BTCUSDT', 'USDT_FUTURES',
+      exchangeQtyFor(r, true, K));
+    eq(a.matched, false);
+    assert(a.note.includes('확인하지 못해'), a.note);
+  });
+
+  test('★ 검수④ 유한한 행들의 합이 무한이 되면 그것도 모름이다', () => {
+    // 각 행은 유한한데 합이 Infinity 가 된다. 그대로 두면 응답의 숫자는
+    // JSON 직렬화에서 null 이 되는데 문구에는 "Infinity 더 있습니다" 가
+    // 적힌다 — 숫자와 문장이 서로 다른 말을 한다.
+    const r = readExchangeQty([
+      { symbol: 'BTCUSDT', amount: Number.MAX_VALUE },
+      { symbol: 'BTCUSDT', amount: Number.MAX_VALUE },
+    ]);
+    eq(r.byPair.get(K), null);
+    eq(r.unreadableRows, 1);
+    const a = attribute([hold('s1', 1)], 'BTCUSDT', 'USDT_FUTURES',
+      exchangeQtyFor(r, true, K));
+    assert(!a.note.includes('Infinity'), a.note);
+    eq(a.exchangeQty, null);
+  });
+
+  test('★ 검수 대조군 — 다 읽었고 그 종목이 없으면 0 이 사실이다', () => {
+    // 관문을 더한 것이 대조 기능을 없앤 것이 아니다.
+    const empty = readExchangeQty([]);
+    eq(empty.unreadableRows, 0);
+    eq(exchangeQtyFor(empty, true, K), 0);
+    const ok = readExchangeQty([{ symbol: 'ETHUSDT', amount: 3 }]);
+    eq(exchangeQtyFor(ok, true, K), 0);
+    eq(exchangeQtyFor(ok, true, 'USDT_FUTURES|ETHUSDT'), 3);
+    eq(attribute([], 'BTCUSDT', 'USDT_FUTURES', exchangeQtyFor(ok, true, K)).matched, true);
+  });
+
   test('★ 배선 — 라우트가 제 나름의 수량 판정으로 되돌아가지 않는다', () => {
     const src = readFileSync(
       join(process.cwd(), 'src/app/api/strategies/ledger/route.ts'), 'utf8');
