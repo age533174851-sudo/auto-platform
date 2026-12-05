@@ -406,6 +406,33 @@ export function runLedgerTests() {
     eq(attribute([], 'BTCUSDT', 'USDT_FUTURES', exchangeQtyFor(ok, true, K)).matched, true);
   });
 
+  test('★ 검수⑤ 조회한 적 없는 시장의 "0"을 답하지 않는다', () => {
+    // USDⓈ-M 포지션만 읽고 SPOT·COIN-M 을 물으면 예전엔 0 이 나왔고 빈
+    // 장부와 matched:true 였다. 잠복이 아니다 — 라우트는 장부의 모든
+    // 보유에서 `${market}|${symbol}` 로 키를 만들고 `marketTypeOf` 는
+    // SPOT·COIN_FUTURES·STOCK 을 돌려줄 수 있다.
+    const r = readExchangeQty([], 'USDT_FUTURES');
+    eq(r.market, 'USDT_FUTURES');
+    eq(r.unreadableRows, 0);
+    for (const k of ['SPOT|BTCUSDT', 'COIN_FUTURES|BTCUSDT', 'STOCK|AAPL', 'BTCUSDT', '']) {
+      eq(exchangeQtyFor(r, true, k), null, `키 ${JSON.stringify(k)}`);
+    }
+    // 그 시장은 실제로 읽었으므로 0 이 사실이다 (대조군)
+    eq(exchangeQtyFor(r, true, K), 0);
+    // 다른 시장으로 읽었으면 그 시장 키가 답된다
+    const spot = readExchangeQty([{ symbol: 'BTCUSDT', amount: 2 }], 'SPOT');
+    eq(spot.market, 'SPOT');
+    eq(exchangeQtyFor(spot, true, 'SPOT|BTCUSDT'), 2);
+    eq(exchangeQtyFor(spot, true, K), null);
+  });
+
+  test('★ 검수⑥ 목록을 못 읽었으면 market 칸도 남지만 어느 키도 답하지 않는다', () => {
+    const r = readExchangeQty(null, 'USDT_FUTURES');
+    eq(r.market, 'USDT_FUTURES');
+    eq(r.unreadableRows, null);
+    eq(exchangeQtyFor(r, true, K), null);
+  });
+
   test('★ 배선 — 라우트가 제 나름의 수량 판정으로 되돌아가지 않는다', () => {
     const src = readFileSync(
       join(process.cwd(), 'src/app/api/strategies/ledger/route.ts'), 'utf8');
@@ -414,5 +441,10 @@ export function runLedgerTests() {
     // 못 읽은 수량을 0 으로 접던 그 식
     assert(!src.includes('Number(p.amount)'), '라우트가 다시 수량을 Number() 로 접는다');
     assert(src.includes('exchangeUnreadableRows'), '못 읽은 행 수를 응답에 적지 않는다');
+    // `success: true` 만으로 "읽었다"를 적던 자리 — 목록 판독 결과로 정한다
+    assert(src.includes('exchangeReadable = exRead.unreadableRows !== null'),
+      '라우트가 목록 판독 결과를 보지 않고 readable 을 정한다');
+    assert(!src.includes('exchangeReadable = true;'), '라우트가 다시 무조건 readable 을 켠다');
+    assert(src.includes('exchangeMarket'), '어느 시장을 조회했는지 응답에 적지 않는다');
   });
 }

@@ -167,15 +167,29 @@ export interface ExchangeQtyRead {
   byPair: Map<string, number | null>;
   /** 수량을 못 읽은 행 수. **목록 자체를 못 읽었으면 `null`**(0이 아니다) */
   unreadableRows: number | null;
+  /**
+   * **이 읽기가 덮는 시장.** 다른 시장의 키는 이 읽기로 답할 수 없다.
+   *
+   * 검수에서 실측으로 잡힌 자리다(2026-12-05): USDⓈ-M 포지션만 읽고
+   * `SPOT|BTCUSDT` 를 물으면 `0` 이 나왔고, 빈 장부와 **"일치합니다"** 가
+   * 됐다. 그 시장을 **조회한 적이 없는데** 0 을 사실로 적은 것이다.
+   *
+   * 잠복이 아니다 — 라우트는 장부의 모든 보유에서 `${market}|${symbol}` 로
+   * 대조 키를 만들고, `marketTypeOf` 는 `SPOT`·`COIN_FUTURES`·`STOCK` 을
+   * 돌려줄 수 있다. 그 보유는 USDⓈ-M 조회 하나로 "강제 청산이나 수동
+   * 종료가 있었을 수 있습니다" 를 받게 된다.
+   */
+  market: string;
 }
 
 export function readExchangeQty(
   positions: unknown, market: MarketType | string = 'USDT_FUTURES',
 ): ExchangeQtyRead {
   const byPair = new Map<string, number | null>();
+  const mkt = String(market);
   // 목록이 아니면 **빈 목록이 아니라 모름이다.** 경계가 이미 `success:false`로
   // 막지만, 여기서도 0으로 세지 않는다.
-  if (!Array.isArray(positions)) return { byPair, unreadableRows: null };
+  if (!Array.isArray(positions)) return { byPair, unreadableRows: null, market: mkt };
 
   let unreadableRows = 0;
   for (const raw of positions) {
@@ -204,7 +218,7 @@ export function readExchangeQty(
     if (!Number.isFinite(sum)) { byPair.set(key, null); unreadableRows++; continue; }
     byPair.set(key, sum);
   }
-  return { byPair, unreadableRows };
+  return { byPair, unreadableRows, market: mkt };
 }
 
 /**
@@ -239,6 +253,10 @@ export function exchangeQtyFor(
   if (!exchangeReadable || read == null) return null;
   // 목록을 못 읽었거나(null) 못 읽은 행이 섞였으면 **0 을 사실로 적지 않는다.**
   if (read.unreadableRows !== 0) return null;
+  // **이 읽기가 덮지 않는 시장은 답할 수 없다.** USDⓈ-M 만 읽고 SPOT 의
+  // "0" 을 답하면, 조회한 적 없는 시장에 대해 사실을 적는 것이다.
+  const sep = pairKey.indexOf('|');
+  if (sep < 0 || pairKey.slice(0, sep) !== read.market) return null;
   if (!read.byPair.has(pairKey)) return 0;
   return read.byPair.get(pairKey) ?? null;
 }

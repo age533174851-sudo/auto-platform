@@ -124,8 +124,12 @@ export async function GET(req: NextRequest) {
         const secret = decryptSecret(conn.api_secret_enc || conn.encrypted_secret || '');
         const pos: any = await bf.getFuturesPositions(conn.api_key || '', secret, conn.is_testnet === true);
         if (pos?.success) {
-          exchangeReadable = true;
           exRead = readExchangeQty(pos.positions, 'USDT_FUTURES');
+          // **`success: true` 는 목록을 읽었다는 뜻이 아니다.** 합성으로
+          // `{ success: true, positions: null }` 을 주면 행별 판정은 null
+          // 인데 응답의 `exchangeReadable` 만 참으로 남았다(실측). 화면은
+          // 그 깃발을 "대조했다"로 읽는다 — 목록 판독 결과로 정한다.
+          exchangeReadable = exRead.unreadableRows !== null;
         }
       }
     } catch { /* 못 읽으면 exchangeReadable=false */ }
@@ -166,6 +170,11 @@ export async function GET(req: NextRequest) {
      * 목록 자체를 못 읽었으면 `null`이다 — 0으로 적지 않는다.
      */
     exchangeUnreadableRows: exchangeReadable ? (exRead?.unreadableRows ?? null) : null,
+    /**
+     * 이 대조가 **실제로 조회한 시장.** 장부에 다른 시장 보유가 있으면
+     * 그 줄은 대조되지 않았다 — `attribution` 의 그 줄은 `null` 이다.
+     */
+    exchangeMarket: exchangeReadable ? (exRead?.market ?? null) : null,
     unownedCount,
     // **확인하지 못한 것을 통과로 적지 않는다.** 체결 수량을 거래소가
     // 증명하지 않아 요청 수량으로 대신한 줄의 수다. 0이 아니면 이 장부의
