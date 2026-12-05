@@ -143,6 +143,179 @@ export function usdtFromFuturesBalances(
   return { ok: true, walletBalance: w, availableMargin: a };
 }
 
+/**
+ * **현물 잔고 목록에서 한 종목의 보유 수량을 읽는다.**
+ *
+ * 왜 이 판정이 여기 있어야 하나 — 2026-12-05 실측
+ * ────────────────────────────────────────────────
+ * 바로 위 `usdtFromFuturesBalances` 가 **선물** 잔고에 대해 이 일을
+ * 하고 있다. 그 머리말이 기록한 사고가 "가용 증거금이 언제나 0.00" 이었고,
+ * 고친 방법이 "이름이 안 맞는 것은 타입이 잡아 주지 않으니 여기로 빼고
+ * 테스트를 붙인다" 였다.
+ *
+ * **현물 쪽에는 그 짝이 없었다.** 세 라우트가 각자 이렇게 적고 있었다:
+ *
+ *     const hit = (Array.isArray(balances) ? balances : [])
+ *       .find(b => String(b.currency).toUpperCase() === base);
+ *     heldQty = hit ? (Number(hit.free) || 0) + (Number(hit.locked) || 0) : 0;
+ *     holdingsReadable = true;
+ *
+ * 실측 결과 네 가지가 다 "보유 0 · 읽었음" 이 됐다:
+ *
+ *  · 목록이 배열이 아니다(`{code:-1021,…}`) → `holdingsReadable: true` ·
+ *    보유 0. 라우트는 `holdingsReadable ? heldQty : null` 로 막으려 했는데
+ *    그 깃발이 **거짓으로 참**이라 관문이 열려 있었다
+ *  · 목록이 `null` → 같다
+ *  · 행은 찾았는데 `free` 가 없다(API 필드명 변경이 이 모양이다) → 보유 0
+ *  · `free: ''` → 보유 0
+ *
+ * **없는 자산은 0이다, 모르는 게 아니다** — 위 선물 함수가 세운 그 규칙을
+ * 그대로 쓴다. 목록을 읽었고 그 종목이 없으면 그건 진짜 0 이다.
+ */
+export interface SpotHeldRead {
+  /** 보유 수량(`free + locked`). **모르면 `null`** — 0 이 아니다 */
+  qty: number | null;
+  /** 목록 자체를 읽었는가. 배열이 아니면 `false` */
+  listOk: boolean;
+  /** 못 읽은 이유. 읽었으면 빈 문자열 */
+  reason: string;
+}
+
+/** 유한한 `number` 만 수량이다. 경계가 `parseFloat` 으로 숫자를 만들어 주므로 여기서 다시 파싱하지 않는다 */
+const amt = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null;
+
+/**
+ * `freeOnly` 는 **팔 수 있는 수량만** 센다. 매도 계획 경로가 그것을 쓴다 —
+ * 잠긴(locked) 수량은 팔 수 없으므로 더하면 팔 수 없는 양을 팔려고 한다.
+ * 그때도 `free` 를 못 읽으면 `null` 이다.
+ */
+export function readSpotHeld(
+  rows: unknown, base: string, opts?: { freeOnly?: boolean },
+): SpotHeldRead {
+  if (!Array.isArray(rows)) {
+    return { qty: null, listOk: false,
+      reason: '현물 잔고 목록을 읽지 못했습니다 — 보유 0 이라는 뜻이 아닙니다' };
+  }
+  const want = String(base ?? '').trim().toUpperCase();
+  if (!want) {
+    return { qty: null, listOk: true, reason: '종목 이름이 비어 있어 보유를 찾을 수 없습니다' };
+  }
+
+  // ★ **종목을 알 수 없는 행을 센다** (2026-12-05 자체 검수)
+  // ────────────────────────────────────────────────────────
+  // `#961` 검수에서 같은 모양을 지적받고, 이 함수에도 있는지 실제로 돌려
+  // 확인했다. 있었다:
+  //
+  //     readSpotHeld([{ currency: null, free: 2, locked: 0 }], 'BTC')
+  //       → { qty: 0, listOk: true }        ← "보유 0" 을 사실로 적는다
+  //
+  // `find` 가 못 찾은 것을 "없다"로 읽었는데, **그 행이 BTC 일 수 있다.**
+  // 행이 객체가 아닌 경우(`null`·`7`)도 같다.
+  //
+  // ★ 종목을 **읽을 수 있는** 다른 자산은 세지 않는다. `'ETH'` 의 수량을
+  //   못 읽은 것은 BTC 의 부재를 흐리지 않는다 — ETH 는 BTC 가 아니다.
+  //   관문을 필요 이상으로 넓히면 멀쩡한 조회가 전부 "모름" 이 된다.
+  let unknownSymbolRows = 0;
+  for (const r of rows) {
+    if (r == null || typeof r !== 'object') { unknownSymbolRows++; continue; }
+    const cur = (r as Record<string, unknown>).currency;
+    if (typeof cur !== 'string' || cur.trim() === '') unknownSymbolRows++;
+  }
+
+  const hits = rows.filter(r => r != null && typeof r === 'object'
+    && String((r as Record<string, unknown>).currency ?? '').trim().toUpperCase() === want);
+
+  if (hits.length === 0) {
+    // 종목을 모르는 행이 있으면 **"없다"를 증명하지 못한다.**
+    if (unknownSymbolRows > 0) {
+      return { qty: null, listOk: true,
+        reason: `종목을 읽지 못한 잔고 행이 ${unknownSymbolRows}건 있어 ${want} 보유 0 을 확인하지 못했습니다` };
+    }
+    // 목록을 다 읽었고 그 종목이 없다 — **이건 진짜 0 이다.**
+    return { qty: 0, listOk: true, reason: '' };
+  }
+
+  // 같은 자산 행이 중복된 이유를 확인할 수 없으므로 첫 행이나 합계를 쓰지 않는다.
+  if (hits.length !== 1) {
+    return { qty: null, listOk: true,
+      reason: `${want} 잔고 행이 중복되어 보유 수량을 확인하지 못했습니다` };
+  }
+  const h = hits[0] as Record<string, unknown>;
+  const free = amt(h.free);
+  const freeOnly = opts?.freeOnly === true;
+  const locked = freeOnly ? 0 : amt(h.locked);
+  if (free == null || locked == null) {
+    return { qty: null, listOk: true,
+      reason: `${want} 보유 수량이 숫자가 아닙니다 — 0 으로 세지 않습니다` };
+  }
+  // 찾았더라도 종목을 모르는 행이 **같은 자산의 다른 줄**일 수 있다.
+  // 그러면 합계를 확인한 근거가 없다.
+  if (unknownSymbolRows > 0) {
+    return { qty: null, listOk: true,
+      reason: `종목을 읽지 못한 잔고 행이 ${unknownSymbolRows}건 있어 ${want} 합계를 확인하지 못했습니다` };
+  }
+  // 각 칸은 유한한데 **합이 유한을 벗어날 수 있다**(`MAX_VALUE` 두 칸).
+  // 그 값을 수량으로 돌려주면 응답의 숫자 칸이 JSON 에서 null 이 되는데
+  // 화면은 "읽었다"로 읽는다.
+  const qty = free + locked;
+  if (!Number.isFinite(qty)) {
+    return { qty: null, listOk: true,
+      reason: `${want} 보유 수량의 합이 유한하지 않습니다 — 수량으로 쓰지 않습니다` };
+  }
+  return { qty, listOk: true, reason: '' };
+}
+
+/**
+ * **평가액을 낼 수 있는 현물 잔고만 골라 낸다.**
+ *
+ * `pricing.totalValueUsd` 는 "값을 못 구한 자산이 하나라도 있으면 null" 을
+ * 지키는데, 호출부가 **수량을 0 으로 접어 넣으면 그 보호가 무력화된다** —
+ * 0 × 가격 = 0 은 유한한 숫자이므로 총액이 그대로 나온다.
+ *
+ * 실측: BTC 0.5 와 `free: NaN` 인 ETH 를 넣으면 총 평가액이 **$50,000**
+ * 으로 단정됐다. 그러면 BTC 비중이 100% 로 보이고, `pricing.ts` 주석이
+ * 적어 둔 대로 "리밸런싱이 그 비중을 근거로 팔아버린다."
+ *
+ * 그래서 못 읽은 행은 **빼고 세기만 한다.** 하나라도 있으면 호출부가
+ * 총액을 `null` 로 둬야 한다 — `unreadable` 이 그 신호다.
+ */
+export interface SpotAmountsRead {
+  /** 수량을 읽은 자산만. `pricing.RawAsset` 과 구조가 같다 */
+  assets: { asset: string; free: number; locked: number }[];
+  /** 수량을 못 읽은 행 수. **목록 자체를 못 읽었으면 `null`**(0 이 아니다) */
+  unreadable: number | null;
+}
+
+export function readSpotAmounts(rows: unknown): SpotAmountsRead {
+  if (!Array.isArray(rows)) return { assets: [], unreadable: null };
+  const assets: { asset: string; free: number; locked: number }[] = [];
+  let unreadable = 0;
+  const counts = new Map<string, number>();
+  for (const r of rows) {
+    const cur = r != null && typeof r === 'object' ? r.currency : null;
+    if (typeof cur !== 'string' || !cur.trim()) continue;
+    const asset = cur.trim().toUpperCase();
+    counts.set(asset, (counts.get(asset) ?? 0) + 1);
+  }
+  for (const r of rows) {
+    if (r == null || typeof r !== 'object') { unreadable++; continue; }
+    const o = r as Record<string, unknown>;
+    const asset = typeof o.currency === 'string' ? o.currency.trim().toUpperCase() : '';
+    const free = amt(o.free);
+    const locked = amt(o.locked);
+    if (!asset || counts.get(asset) !== 1 || free == null || locked == null) { unreadable++; continue; }
+    assets.push({ asset, free, locked });
+  }
+  return { assets, unreadable };
+}
+
+/** 못 읽은 잔고가 하나라도 있으면 총 평가액은 **모름**이다 */
+export function spotTotalKnown(read: SpotAmountsRead | null | undefined): boolean {
+  if (read == null) return false;
+  return read.unreadable === 0;
+}
+
 export function buildWalletTree(spot: SpotWallet, futures: FuturesWallet): WalletTree {
   // ── 현물 평가액 ──
   // 가격을 못 매긴 자산이 있으면 **총액을 만들지 않는다.** 이름만 남기고
@@ -153,23 +326,26 @@ export function buildWalletTree(spot: SpotWallet, futures: FuturesWallet): Walle
   if (spot.ok) {
     let sum = 0;
     for (const a of spot.assets) {
-      if (a.valueUsd == null) { unpriced.push(a.asset); continue; }
+      if (a.valueUsd == null || !Number.isFinite(a.valueUsd)) { unpriced.push(a.asset); continue; }
       sum += a.valueUsd;
     }
-    spotKnownValueUsd = Number(sum.toFixed(8));
+    spotKnownValueUsd = Number.isFinite(sum) ? Number(sum.toFixed(8)) : null;
   }
   const spotValueUsd = spot.ok && unpriced.length === 0 ? spotKnownValueUsd : null;
 
   // 미실현손익을 못 읽었으면 순자산도 모른다. 0으로 두면 포지션이
   // 열려 있는 계좌의 순자산이 지갑잔고와 같아진다.
-  const futuresEquity = futures.ok && futures.unrealizedPnl != null
-    ? Number((futures.walletBalance + futures.unrealizedPnl).toFixed(8))
+  const futuresEquitySum = futures.ok && futures.unrealizedPnl != null
+    ? futures.walletBalance + futures.unrealizedPnl
     : null;
+  const futuresEquity = futuresEquitySum != null && Number.isFinite(futuresEquitySum)
+    ? Number(futuresEquitySum.toFixed(8)) : null;
 
   // 한쪽이라도 모르면 합계를 내지 않는다. 반쪽 합계는 틀린 합계다.
-  const totalUsd = spotValueUsd != null && futuresEquity != null
+  const totalSum = spotValueUsd != null && futuresEquity != null
     ? spotValueUsd + futuresEquity
     : null;
+  const totalUsd = totalSum != null && Number.isFinite(totalSum) ? totalSum : null;
 
   return {
     spot, futures,
@@ -242,9 +418,9 @@ export function canOpenFutures(tree: WalletTree, requiredMarginUsd: number): Mar
  */
 export function spotAllocation(spot: SpotWallet): { asset: string; valueUsd: number; pct: number }[] {
   if (!spot.ok) return [];
-  const priced = spot.assets.filter(a => a.valueUsd != null) as (SpotAsset & { valueUsd: number })[];
+  const priced = spot.assets.filter(a => a.valueUsd != null && Number.isFinite(a.valueUsd)) as (SpotAsset & { valueUsd: number })[];
   const total = priced.reduce((s, a) => s + a.valueUsd, 0);
-  if (total <= 0) return [];
+  if (!Number.isFinite(total) || total <= 0) return [];
   return priced
     .map(a => ({ asset: a.asset, valueUsd: a.valueUsd, pct: (a.valueUsd / total) * 100 }))
     .sort((a, b) => b.valueUsd - a.valueUsd);
