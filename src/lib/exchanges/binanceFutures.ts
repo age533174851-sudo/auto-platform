@@ -11,7 +11,7 @@ import {
 } from './positionRiskRead';
 export type { PositionRiskProvenance, SymbolPositionRisk };
 import { parseLossless, venueIdOf } from './losslessJson';
-import { quantizeOrder, qtyGridFor, type SymbolFilters } from './quantize';
+import { quantizeOrder, qtyGridFor, floorToStep, type SymbolFilters } from './quantize';
 
 const FUTURES_BASE         = 'https://fapi.binance.com';
 const TESTNET_FUTURES_BASE = 'https://demo-fapi.binance.com';
@@ -2034,12 +2034,17 @@ export async function getSymbolFilters(symbol: string, testnet = true): Promise<
   } catch { return null; }
 }
 
-// 수량을 stepSize에 맞게 내림 + 최소수량 보정
+// 수량을 stepSize에 맞게 내림
+//
+// **구현은 `kernel/quantize`의 `floorToStep` 하나다.** 예전에는 여기에
+// 따로 `Math.floor(qty / stepSize)`가 있었는데, `0.3 / 0.1`은
+// `2.9999999999999996`이라 **0.3 보유를 전량 청산하면 0.2가 나갔다** —
+// reduceOnly MARKET은 성공으로 돌아오고 0.1이 남는다. 진입 쪽
+// `floorToStep`은 이미 그 경계 여유를 두고 있었다(같은 판단이 두 곳에
+// 있으면 갈린다). 회귀: closeQty.test.ts「100%는 보유량 전부다」.
 export function roundToStep(qty: number, stepSize: number): number {
   if (stepSize <= 0) return qty;
-  const decimals = Math.max(0, Math.round(-Math.log10(stepSize)));
-  const rounded = Math.floor(qty / stepSize) * stepSize;
-  return parseFloat(rounded.toFixed(decimals));
+  return floorToStep(qty, stepSize);
 }
 
 // 가격을 tickSize에 맞게 반올림
