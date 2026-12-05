@@ -49,7 +49,7 @@ export interface BotPerf {
   /** 청산됐는데 손익이 안 적힌 행 수. 0이 아니면 합이 불완전하다 */
   pnlMissing: number;
   /**
-   * 청산됐는데 **증거금을 못 읽은** 행 수.
+   * 청산됐는데 **유효한 양수 증거금을 확인하지 못한** 행 수.
    *
    * 0이 아니면 분모가 불완전하므로 `roiPct`는 `null`이다. 부분 분모로
    * 나누면 **수익률이 부풀려진다** — 손익은 5건을 다 더하고 증거금은
@@ -91,7 +91,8 @@ const UNREADABLE: BotPerf = {
 
 /** 숫자로 읽히는 것만 숫자다. 문자열 '12.3'은 Supabase NUMERIC이 흔히 주는 모양이다 */
 function num(v: unknown): number | null {
-  if (v == null || v === '') return null;
+  if (typeof v !== 'number' && typeof v !== 'string') return null;
+  if (typeof v === 'string' && v.trim() === '') return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
@@ -157,8 +158,8 @@ export function summarizeBotPerf(input: {
       const m = num(r.margin);
       // **분모를 일부만 더해 놓고 수익률을 적지 않는다.** 증거금을 읽지
       // 못한 청산 건이 있으면 분모가 불완전하다는 것을 기록한다.
-      if (m == null) b.marginMissing = (b.marginMissing ?? 0) + 1;
-      else if (m > 0) mgn[id] = (mgn[id] ?? 0) + m;
+      if (m == null || m <= 0) b.marginMissing = (b.marginMissing ?? 0) + 1;
+      else mgn[id] = (mgn[id] ?? 0) + m;
     } else if (isOpenStatus(r.status)) {
       b.open += 1;
     } else if (typeof r.status !== 'string' || r.status === '') {
@@ -176,7 +177,7 @@ export function summarizeBotPerf(input: {
     // 다르다. 합은 더한 것이 전부 사실이지만, 분자와 분모의 범위가 다른
     // 비율은 어떤 범위의 수익률도 아니다. 그래서 적지 않는다.
     b.roiPct = (b.realizedPnl != null && b.marginSum != null && b.marginSum > 0
-                && (b.marginMissing ?? 0) === 0)
+                && (b.marginMissing ?? 0) === 0 && b.pnlMissing === 0)
       ? (b.realizedPnl / b.marginSum) * 100
       : null;
   }
@@ -265,7 +266,9 @@ export function perfView(p: BotPerf | null | undefined): PerfView {
       + (p.roiPct == null
           ? (mMiss > 0
               ? ` · 청산 ${mMiss}건의 투입 증거금을 못 읽어 수익률을 적지 않습니다`
-              : ' · 투입 증거금을 못 읽어 수익률 없음')
+              : p.pnlMissing > 0
+                ? ' · 청산 손익을 못 읽어 수익률 없음'
+                : ' · 투입 증거금을 못 읽어 수익률 없음')
           : ` · 투입 증거금 대비 ${fmt(p.roiPct, 1)}%`),
   };
 }

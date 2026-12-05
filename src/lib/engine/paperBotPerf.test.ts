@@ -337,6 +337,56 @@ export function runPaperBotPerfViewTests() {
     eq(v.mark, null);
   });
 
+  test('유효하지 않은 증거금이 정상 분모와 섞여도 완전한 수익률을 적지 않는다', () => {
+    for (const margin of [0, '0', -1, '-1', false, true, '  ', [], [100], {},
+      null, undefined, NaN, Infinity, 'abc']) {
+      const p = summarizeBotPerf({ rows: [closed({ realized_pnl: 20 }),
+        closed({ realized_pnl: 20, margin })], botIds: [BOT] })[BOT];
+      eq(p.realizedPnl, 40, '확인된 손익 합은 보존한다');
+      eq(p.marginSum, 100);
+      eq(p.marginMissing, 1, `유효하지 않은 증거금: ${String(margin)}`);
+      eq(p.roiPct, null);
+      eq(perfView(p).rate, null);
+      eq(perfView(p).incomplete, true);
+    }
+  });
+
+  test('손익을 못 읽은 행의 증거금을 읽어도 부분 분자로 수익률을 적지 않는다', () => {
+    for (const realized_pnl of [null, undefined, 'abc', false, true, '  ', [], [20], {},
+      NaN, Infinity]) {
+      const p = summarizeBotPerf({ rows: [closed({ realized_pnl: 20 }),
+        closed({ realized_pnl })], botIds: [BOT] })[BOT];
+      eq(p.realizedPnl, 20);
+      eq(p.pnlMissing, 1, `확인되지 않은 손익: ${String(realized_pnl)}`);
+      eq(p.marginSum, 200);
+      eq(p.roiPct, null);
+      const v = perfView(p);
+      eq(v.rate, null);
+      eq(v.incomplete, true);
+      assert(v.detailTitle.includes('손익을 못 읽어'), v.detailTitle);
+    }
+  });
+
+  test('실제 손익 0과 숫자 문자열 및 다른 봇 제외는 그대로 집계한다', () => {
+    const p = summarizeBotPerf({ rows: [
+      closed({ realized_pnl: 0 }), closed({ realized_pnl: '0', margin: '100' }),
+      closed({ realized_pnl: ' 20.5 ', margin: ' 100 ' }),
+      closed({ realized_pnl: -5.5, margin: '1e2' }),
+      closed({ strategy_id: OTHER, realized_pnl: true, margin: false }),
+    ], botIds: [BOT] })[BOT];
+    eq(p.closed, 4);
+    eq(p.realizedPnl, 15);
+    eq(p.marginSum, 400);
+    eq(p.pnlMissing, 0);
+    eq(p.marginMissing, 0);
+    eq(p.roiPct, 3.75);
+    eq(perfView(p).incomplete, false);
+    const zero = summarizeBotPerf({ rows: [closed({ realized_pnl: 20 }),
+      closed({ realized_pnl: 0 })], botIds: [BOT] })[BOT];
+    eq(zero.roiPct, 10);
+    eq(perfView(zero).rate, '+10.0%');
+  });
+
   test('조회 실패는 여전히 "확인 불가"이고 불완전 표식을 안 붙인다', () => {
     const p = summarizeBotPerf({ rows: null, botIds: [BOT], unreadable: true })[BOT];
     const v = perfView(p);
