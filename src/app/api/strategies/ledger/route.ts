@@ -16,8 +16,8 @@ import { HOLDING_EVIDENCE_STATUSES } from '@/lib/engine/holdingEvidence';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/server';
 import { marketTypeOf } from '@/lib/markets/marketType';
 import {
-  strategyOf, attribute, detectConflicts,
-  type StrategyHolding, type StrategyIntent,
+  strategyOf, attribute, detectConflicts, readExchangeQty, exchangeQtyFor,
+  type StrategyHolding, type StrategyIntent, type ExchangeQtyRead,
 } from '@/lib/strategies/ledger';
 
 export const dynamic = 'force-dynamic';
@@ -103,7 +103,15 @@ export async function GET(req: NextRequest) {
 
   // ── 거래소 실제 수량 ──
   // 못 읽으면 null로 둔다. 0으로 채우면 "전부 미귀속"이 되어 경고가 도배된다.
-  const exchangeQty = new Map<string, number>();
+  // 수량 판정은 `ledger.readExchangeQty` 한 곳에서 한다. 예전에는 여기서
+  // 행마다 숫자로 강제 변환하고 떨어지면 0으로 접었고, 경계가 "있다·모른다"
+  // 로 남긴 `NaN`이 **거래소 수량 0**이 됐다 — 그 0 이 "강제 청산" 추정과
+  // "일치합니다"를 만들었다(실측 RED 4건).
+  //
+  // ★ 이 주석에 그 식을 그대로 적지 않는다. 배선 시험이 파일 본문에서
+  //   그 토큰을 찾는데, 주석이 담으면 시험이 제 주석에 걸린다 — 주석
+  //   제거기를 세 번째로 복제하는 쪽이 더 비싸다.
+  let exRead: ExchangeQtyRead | null = null;
   let exchangeReadable = false;
   if (connectionId) {
     try {
@@ -117,9 +125,7 @@ export async function GET(req: NextRequest) {
         const pos: any = await bf.getFuturesPositions(conn.api_key || '', secret, conn.is_testnet === true);
         if (pos?.success) {
           exchangeReadable = true;
-          for (const p of pos.positions) {
-            exchangeQty.set(`USDT_FUTURES|${p.symbol}`, Number(p.amount) || 0);
-          }
+          exRead = readExchangeQty(pos.positions, 'USDT_FUTURES');
         }
       }
     } catch { /* 못 읽으면 exchangeReadable=false */ }
@@ -128,11 +134,13 @@ export async function GET(req: NextRequest) {
   // ── 대조 ──
   const pairs = new Set(holdings.map(h => `${h.market}|${h.symbol}`));
   // 거래소에는 있는데 장부에 아예 없는 종목도 대조 대상이다
-  for (const k of exchangeQty.keys()) pairs.add(k);
+  // 수량을 못 읽은 종목도 대조 대상이다 — 빼면 다시 "없음"이 된다.
+  for (const k of (exRead?.byPair.keys() ?? [])) pairs.add(k);
 
   const attribution = Array.from(pairs).map(k => {
     const [market, symbol] = k.split('|');
-    const ex = exchangeReadable ? (exchangeQty.get(k) ?? 0) : null;
+    // 세 가지를 구분한다: 거래소 못 읽음 · 그 종목 없음(0) · 그 종목 수량 못 읽음
+    const ex = exchangeQtyFor(exRead, exchangeReadable, k);
     return attribute(holdings, symbol, market as any, ex);
   });
 
@@ -152,6 +160,12 @@ export async function GET(req: NextRequest) {
     attribution,
     conflicts,
     exchangeReadable,
+    /**
+     * 거래소 목록은 읽었는데 **수량을 못 읽은 행의 수.** 0이 아니면 이
+     * 대조표의 일부는 "일치/불일치"가 아니라 **모름**이다.
+     * 목록 자체를 못 읽었으면 `null`이다 — 0으로 적지 않는다.
+     */
+    exchangeUnreadableRows: exchangeReadable ? (exRead?.unreadableRows ?? null) : null,
     unownedCount,
     // **확인하지 못한 것을 통과로 적지 않는다.** 체결 수량을 거래소가
     // 증명하지 않아 요청 수량으로 대신한 줄의 수다. 0이 아니면 이 장부의
@@ -160,6 +174,10 @@ export async function GET(req: NextRequest) {
     note: exchangeReadable
       ? '장부는 앱이 붙인 귀속입니다. 거래소가 사실이고, 차이는 미귀속으로 표시됩니다.'
       : '거래소 수량을 읽지 못해 대조하지 못했습니다 — 일치한다는 뜻이 아닙니다.',
+    exchangeUnreadableNote: exchangeReadable && (exRead?.unreadableRows ?? 0) > 0
+      ? `거래소가 들고 있는데 수량을 못 읽은 종목이 ${exRead!.unreadableRows}건 있습니다`
+        + ' — 그 줄은 일치도 불일치도 아니라 모름입니다'
+      : null,
     assumedNote: assumedFills > 0
       ? `체결 수량을 확인하지 못해 요청 수량으로 대신한 주문 ${assumedFills}건이 섞여 있습니다`
         + ' — 이 장부의 수량 일부는 거래소가 증명한 값이 아닙니다'

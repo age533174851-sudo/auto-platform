@@ -4,9 +4,12 @@
 //  1. 전략 A의 손절이 전략 B의 포지션까지 닫는 것
 //  2. 장부와 거래소가 어긋났을 때 차이를 전략들에 임의로 나눠 붙이는 것
 import { test, assert, eq } from '../../test/harness';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import {
   tagStrategy, strategyOf, attribute, canClose,
   canSpend, checkOverAllocation, detectConflicts, resolveConflict,
+  readExchangeQty, exchangeQtyFor,
   type StrategyHolding, type Allocation, type StrategyIntent,
 } from './ledger';
 
@@ -242,5 +245,112 @@ export function runLedgerTests() {
     eq(strategyOf({ signal_id: 'plain' }), null);
     eq(strategyOf({}), null);
     eq(strategyOf({ strategy_id: '  ' }), null);
+  });
+
+  console.log('[거래소 수량 — 못 읽은 것을 0으로 적지 않는다]');
+
+  // 2026-12-05 실측 RED 4건. `/api/strategies/ledger`가
+  //   exchangeQty.set(`USDT_FUTURES|${p.symbol}`, Number(p.amount) || 0)
+  // 로 접고 있었다. 경계(`getFuturesPositions`)는 읽을 수 없는 행을 버리지
+  // 않고 `amount: NaN`으로 남긴다 — 그 파일 주석이 "'있다·모른다'로 읽게
+  // 한다"고 적고 있다. 그 약속된 신호가 **거래소 수량 0**이 됐다.
+  const K = 'USDT_FUTURES|BTCUSDT';
+  const readOf = (rows: any) => readExchangeQty(rows, 'USDT_FUTURES');
+
+  test('★ 거래소가 들고 있는데 수량을 못 읽은 것을 0으로 적지 않는다', () => {
+    const r = readOf([{ symbol: 'BTCUSDT', amount: NaN }]);
+    eq(r.byPair.get(K), null);        // 0 이 아니다
+    eq(r.unreadableRows, 1);
+    // 그 null 이 `attribute`의 올바른 분기에 **닿는다**
+    const a = attribute([hold('s1', 0.5)], 'BTCUSDT', 'USDT_FUTURES',
+      exchangeQtyFor(r, true, K));
+    eq(a.matched, false);
+    eq(a.exchangeQty, null);
+    eq(a.unattributed, null);
+    assert(a.note.includes('확인하지 못해'), a.note);
+    // 못 읽은 것을 근거로 강제 청산을 추정하지 않는다
+    assert(!a.note.includes('강제 청산'), a.note);
+  });
+
+  test('★ 장부가 비어 있어도 못 읽은 행을 "일치합니다"로 적지 않는다', () => {
+    // 이것이 가장 나쁜 RED 였다 — 거래소 증거 없이 matched:true 가 나왔다.
+    const r = readOf([{ symbol: 'BTCUSDT', amount: NaN }]);
+    const a = attribute([], 'BTCUSDT', 'USDT_FUTURES', exchangeQtyFor(r, true, K));
+    eq(a.matched, false);
+    assert(!a.note.includes('일치합니다'), a.note);
+  });
+
+  test('★ 숫자가 아닌 수량은 전부 모름이다 (우연이 아니다)', () => {
+    for (const bad of [undefined, null, '', '  ', '0', '1.5', '0x10', true, false, [], {}, [1]]) {
+      const r = readOf([{ symbol: 'BTCUSDT', amount: bad }]);
+      eq(r.byPair.get(K), null, `수량 ${JSON.stringify(bad)}`);
+      eq(r.unreadableRows, 1, `셈 ${JSON.stringify(bad)}`);
+    }
+    // ★ 문자열 파서를 여기 두지 않는다 — 경계의 `qtyEvidence`가 정본이고
+    //   두 벌이 되면 갈린다. 그래서 '1.5' 도 여기서는 모름이다.
+  });
+
+  test('★ 수량 필드가 아예 없는 행도 모름이다 (API 필드명 변경이 이 모양이다)', () => {
+    const r = readOf([{ symbol: 'BTCUSDT' }]);
+    eq(r.byPair.get(K), null);
+    eq(r.unreadableRows, 1);
+  });
+
+  test('★ 종목을 모르는 행은 어느 칸에도 적지 않고 셈에만 남긴다', () => {
+    const r = readOf([{ symbol: '   ', amount: 1 }, { amount: 2 }, null, 7]);
+    eq(r.byPair.size, 0);
+    eq(r.unreadableRows, 4);
+  });
+
+  test('★ 목록 자체를 못 읽으면 "못 읽은 행 0건"이 아니라 모름이다', () => {
+    for (const bad of [undefined, null, '응답', 0, {}, true]) {
+      const r = readOf(bad);
+      eq(r.byPair.size, 0, `입력 ${JSON.stringify(bad)}`);
+      eq(r.unreadableRows, null, `입력 ${JSON.stringify(bad)}`);
+    }
+  });
+
+  test('★ 같은 종목이 두 줄이면 합한다 — 덮어써서 한 줄을 잃지 않는다', () => {
+    // 헤지 모드는 LONG·SHORT 두 줄을 준다. 예전 `set`은 뒤 줄로 덮어썼다.
+    const r = readOf([{ symbol: 'BTCUSDT', amount: 0.4 }, { symbol: 'BTCUSDT', amount: -0.1 }]);
+    const got = r.byPair.get(K) as number;
+    assert(typeof got === 'number' && Math.abs(got - 0.3) < 1e-9, `합계 ${got}`);
+    eq(r.unreadableRows, 0);
+    // 세 줄이면 셋 다 더한다
+    const r3 = readOf([
+      { symbol: 'BTCUSDT', amount: 1 }, { symbol: 'BTCUSDT', amount: 2 },
+      { symbol: 'BTCUSDT', amount: -0.5 },
+    ]);
+    eq(r3.byPair.get(K), 2.5);
+  });
+
+  test('★ 두 줄 중 하나를 못 읽으면 합계도 모름이다 (아는 쪽만 더하지 않는다)', () => {
+    const r = readOf([{ symbol: 'BTCUSDT', amount: 0.4 }, { symbol: 'BTCUSDT', amount: NaN }]);
+    eq(r.byPair.get(K), null);
+    eq(r.unreadableRows, 1);
+  });
+
+  test('★ 세 가지를 구분한다 — 못 읽음 · 그 종목 없음 · 수량 못 읽음 (대조군)', () => {
+    const r = readOf([{ symbol: 'BTCUSDT', amount: 0.4 }]);
+    // ① 거래소를 아예 못 읽었다
+    eq(exchangeQtyFor(r, false, K), null);
+    eq(exchangeQtyFor(null, true, K), null);
+    // ② 읽었고 그 종목이 **없다** — 0 은 여기서만 사실이다
+    eq(exchangeQtyFor(r, true, 'USDT_FUTURES|ETHUSDT'), 0);
+    // ③ 읽었고 그 종목이 있다
+    eq(exchangeQtyFor(r, true, K), 0.4);
+    // 관문을 더한 것이 대조 기능을 없앤 것이 아니다
+    const a = attribute([hold('s1', 0.4)], 'BTCUSDT', 'USDT_FUTURES', exchangeQtyFor(r, true, K));
+    eq(a.matched, true);
+  });
+
+  test('★ 배선 — 라우트가 제 나름의 수량 판정으로 되돌아가지 않는다', () => {
+    const src = readFileSync(
+      join(process.cwd(), 'src/app/api/strategies/ledger/route.ts'), 'utf8');
+    assert(src.includes('readExchangeQty(pos.positions'), '정본을 부르지 않는다');
+    assert(src.includes('exchangeQtyFor(exRead, exchangeReadable, k)'), '세 갈래 판정을 쓰지 않는다');
+    // 못 읽은 수량을 0 으로 접던 그 식
+    assert(!src.includes('Number(p.amount)'), '라우트가 다시 수량을 Number() 로 접는다');
+    assert(src.includes('exchangeUnreadableRows'), '못 읽은 행 수를 응답에 적지 않는다');
   });
 }
