@@ -51,6 +51,30 @@ export function runPerformanceTests() {
     eq(c.deposit, 500); eq(c.withdrawal, 200); eq(c.net, 300);
   });
 
+  test('시각을 못 읽은 기록의 입금도 입출금에서 빠뜨리지 않는다', () => {
+    // 시각을 못 읽은 행은 곡선에서 뺀다. 하지만 그 행의 입금 $900까지
+    // 버리면 순입출금이 0으로 "완전히" 계산되고, 그 $900이 통째로
+    // 매매 수익(+$1,000)으로 둔갑한다.
+    const p = equityPerformanceOf([
+      S({ takenAt: T0, totalEquity: 1000, deposit: 0, withdrawal: 0 }),
+      S({ takenAt: NaN, totalEquity: null, deposit: 900, withdrawal: 0 }),
+      S({ takenAt: T0 + DAY, totalEquity: 2000, deposit: 0, withdrawal: 0 }),
+    ]);
+    eq(p.cashFlow.deposit, 900, '시각을 못 읽은 행의 입금을 버렸다');
+    eq(p.cashFlow.net, 900);
+    eq(p.tradingPnl, 100, '버린 입금이 매매 수익으로 둔갑했다');
+  });
+
+  test('시각을 못 읽은 기록의 입출금을 모르면 매매 손익도 모른다', () => {
+    const p = equityPerformanceOf([
+      S({ takenAt: T0, totalEquity: 1000, deposit: 0, withdrawal: 0 }),
+      S({ takenAt: NaN, totalEquity: null, deposit: null, withdrawal: null }),
+      S({ takenAt: T0 + DAY, totalEquity: 2000, deposit: 0, withdrawal: 0 }),
+    ]);
+    eq(p.cashFlow.complete, false, '못 읽은 입출금 구간을 세지 않았다');
+    eq(p.tradingPnl, null);
+  });
+
   test('입출금 기록이 하나도 없으면 0이 아니라 null이다', () => {
     const c = cashFlowOf([S(), S()]);
     eq(c.deposit, null); eq(c.net, null);
