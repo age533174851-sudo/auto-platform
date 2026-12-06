@@ -213,6 +213,14 @@ export interface ChallengeView {
   returnPct: number | null;
   /** `returnPct`가 null인 이유. 구했으면 빈 문자열 */
   returnPctReason: string;
+  /**
+   * **거래로 번 돈** (실현 + 미실현). 못 구했으면 null.
+   *
+   * 진행 바(`challengeProgressPct`)가 이 값으로 그린다 — 현금으로 그리면
+   * 충전이 막대를 가득 채운다. 금액 자체는 수익률을 적을 수 없는 경우에도
+   * 쓸 수 있다(입출금이 섞여도 `total_pnl` 은 거래 손익만 누적한다).
+   */
+  netPnl: number | null;
   /** 지금 주문을 받는가 (RUNNING만) */
   ordersAllowed: boolean;
 }
@@ -256,7 +264,7 @@ export function challengeView(
   const bal = maybeNum(balance);
   // 현금 하나로는 거래 손익을 **구할 수 없다.** 몫을 못 받았으면 그대로 적는다.
   const ret = pnl == null
-    ? { returnPct: null as number | null,
+    ? { returnPct: null as number | null, netPnl: null as number | null,
         reason: '수익률 계산 불가 — 실현·미실현손익을 받지 못했습니다'
           + ' (현금 잔고만으로는 충전·증거금과 거래 손익을 구분할 수 없습니다)' }
     : (() => {
@@ -266,7 +274,7 @@ export function challengeView(
           realizedPnl: pnl.realizedPnl,
           unrealizedPnl: pnl.unrealizedPnl,
         });
-        return { returnPct: v.returnPct, reason: v.reason };
+        return { returnPct: v.returnPct, reason: v.reason, netPnl: v.netPnl };
       })();
   return {
     id: String(row?.id ?? ''),
@@ -282,6 +290,7 @@ export function challengeView(
     balance: bal,
     returnPct: ret.returnPct,
     returnPctReason: ret.reason,
+    netPnl: ret.netPnl,
     ordersAllowed: String(row?.status ?? '') === 'RUNNING',
   };
 }
