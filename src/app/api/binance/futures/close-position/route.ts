@@ -50,7 +50,21 @@ export async function POST(req: NextRequest) {
         message: `Gate 계약 이름을 만들 수 없습니다 (${symbol})` }, { status: 400 });
     }
     const pos = await gf.getPositionGateFutures(creds.key!, creds.secret!, contract, creds.testnet!);
-    const size = Number(pos?.size ?? 0);
+    // ── "못 읽었다"를 "닫을 포지션이 없다"로 답하지 않는다 ──
+    //
+    // `getPositionGateFutures`는 못 읽으면 null이다. 예전의
+    // `Number(pos?.size ?? 0)`은 그 null(과 깨진 size)을 0으로 바꿔
+    // `ok: true · '닫을 포지션이 없습니다'`를 냈다 — 포지션은 열린 채로
+    // 사람은 닫을 것이 없다고 읽고 손을 뗀다. 수량 해석은 gatePlan 한 곳
+    // (`gatePositionToRisk`: 명시적인 0만 0)을 쓴다.
+    const view = gp.gatePositionToRisk(pos);
+    if (!view) {
+      return NextResponse.json({ ok: false, queued: false, executed: false, closedQty: 0,
+        fullClose: false, testnet: creds.testnet, exchange: 'gate',
+        message: `${contract} 포지션을 읽지 못했습니다 — 닫을 포지션이 없는 것과 다릅니다. 다시 시도하세요` },
+        { status: 502, headers: { 'Cache-Control': 'no-store' } });
+    }
+    const size = view.positionAmt;
     if (!size) {
       return NextResponse.json({ ok: true, queued: false, executed: true, closedQty: 0,
         fullClose: false, testnet: creds.testnet, exchange: 'gate',

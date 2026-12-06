@@ -252,4 +252,71 @@ export async function runGateCloseTests() {
       assert(n > 1 && n <= 40, `요청이 ${n}번 — 상한이 없거나 쪽을 안 넘긴다`);
     });
   }
+
+  // ══════════ ⑯ 수동 종료 라우트 — 못 읽은 포지션을 "닫을 포지션이 없습니다"로 답하지 않는다 ══════════
+  //
+  // `/api/binance/futures/close-position`의 Gate 분기는 포지션을 먼저 읽고
+  // `Number(pos?.size ?? 0)`으로 수량을 냈다. `getPositionGateFutures`는
+  // 못 읽으면 **null**이다 — 그 null이 0이 되어 `ok: true · executed: true ·
+  // '닫을 포지션이 없습니다'`(200)가 나갔다. 사람이 종료 버튼을 눌렀는데
+  // 조회가 한 번 깨지면, 포지션은 열린 채로 "닫을 것이 없다"를 읽고 손을 뗀다.
+  // `closePositionGateFutures`(⑧⑨)는 이미 막고 있었고 라우트만 남아 있었다.
+  {
+    const adminPath = require.resolve('../../lib/supabase/admin');
+    const credsPath = require.resolve('../../lib/exchanges/loadCreds');
+    const routePath = require.resolve('../../app/api/binance/futures/close-position/route');
+
+    async function callRoute(v: FakeVenue): Promise<{ status: number; body: any }> {
+      const old = {
+        admin: require.cache[adminPath], creds: require.cache[credsPath], route: require.cache[routePath],
+      };
+      require.cache[adminPath] = { id: adminPath, filename: adminPath, loaded: true,
+        exports: { getSupabaseAdmin: () => ({}), resolveUserId: async () => 'u-test' } } as any;
+      require.cache[credsPath] = { id: credsPath, filename: credsPath, loaded: true,
+        exports: { loadFuturesCreds: async () => ({
+          ok: true, exchange: 'gate', key: KEY, secret: SECRET, testnet: true }) } } as any;
+      delete require.cache[routePath];
+      const req: any = {
+        headers: { get: () => null },
+        json: async () => ({ connectionId: 'c1', symbol: 'BTCUSDT', positionSide: 'LONG', percent: 100 }),
+      };
+      try {
+        const mod = require(routePath);
+        const res = await on(v, () => mod.POST(req));
+        return { status: (res as any).status, body: await (res as any).json() };
+      } finally {
+        for (const [k, p] of [['admin', adminPath], ['creds', credsPath], ['route', routePath]] as const) {
+          const prev = (old as any)[k];
+          if (prev) require.cache[p] = prev; else delete require.cache[p];
+        }
+      }
+    }
+
+    const down = new FakeVenue().on(POSITIONS, { status: 500, json: { label: 'SERVER_ERROR' } });
+    const rDown = await callRoute(down);
+    test('★ ⑯-a Gate 포지션 조회 실패를 "닫을 포지션이 없습니다"·성공으로 답하지 않는다', () => {
+      eq(rDown.body.ok, false, `ok=${rDown.body.ok} · ${rDown.body.message}`);
+      eq(rDown.body.executed, false);
+      assert(rDown.status >= 500, `status ${rDown.status}`);
+      assert(!/닫을 포지션이 없습니다/.test(String(rDown.body.message)), String(rDown.body.message));
+      eq(down.orderSends().length, 0, '모르는 상태에서 주문을 보내지 않는다');
+    });
+
+    const bad = new FakeVenue().on(POSITIONS, { json: pos('NaN') });
+    const rBad = await callRoute(bad);
+    test('★ ⑯-b 수량을 못 읽은 포지션도 "없음"이 아니다', () => {
+      eq(rBad.body.ok, false, `ok=${rBad.body.ok} · ${rBad.body.message}`);
+      assert(!/닫을 포지션이 없습니다/.test(String(rBad.body.message)), String(rBad.body.message));
+      eq(bad.orderSends().length, 0);
+    });
+
+    const flat = new FakeVenue().on(POSITIONS, { json: pos('0') });
+    const rFlat = await callRoute(flat);
+    test('★ ⑯-c 진짜 0이면 "닫을 포지션이 없습니다"가 맞다 (⑯-a·b가 공허하지 않다)', () => {
+      eq(rFlat.status, 200);
+      eq(rFlat.body.ok, true);
+      assert(/닫을 포지션이 없습니다/.test(String(rFlat.body.message)), String(rFlat.body.message));
+      eq(flat.orderSends().length, 0);
+    });
+  }
 }
