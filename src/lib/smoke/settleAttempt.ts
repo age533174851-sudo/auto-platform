@@ -17,9 +17,11 @@
 
 import { stepsOf, smokeVerdict, SMOKE_STRATEGY_ID } from './smokePlan';
 import { closeVerdict } from '../engine/closeEvidence';
-import { orphanCleanupPlan, cleanupOutcome, residualVerdict } from '../engine/orderOwnership';
+import { orphanCleanupPlan, cleanupOutcome, residualVerdict, ownedClientOrderId, protectiveClientOrderId } from '../engine/orderOwnership';
 import { ownedOrderIds, cancelLedger } from '../engine/protectionLedger';
 import { cancelCompletion, type CancelCompletion } from './cancelRun';
+import type { SmokeAlgoRef, SmokeAlgoSpec } from '../exchanges/binanceBtcSmokeAlgo';
+import { recordBtcSmokeCloseIntent, saveBtcSmokeCloseOutcome } from './binanceBtcSmokeCloseIntent';
 
 const step = (state: string, note: string) => ({ state, note: String(note ?? '').slice(0, 400) });
 
@@ -27,6 +29,8 @@ const step = (state: string, note: string) => ({ state, note: String(note ?? '')
 export type SettlePhase = 'CLOSING' | 'CLEANING_PROTECTION';
 
 export interface SettleOptions {
+  /** The exact successful CLOSING claim, required only by scoped BTC Algo attempts. */
+  claimedAt?: string;
   /**
    * 사람이 "지금 테스트 종료"를 눌러 부른 것인가.
    *
@@ -73,6 +77,16 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
     : step('PASS', `${row.hold_min}분 유지 완료`);
 
   const patch: Record<string, any> = {};
+  let closeFence: Record<string, any> | null = null;
+  const taggedAlgo = Object.prototype.hasOwnProperty.call(steps, '_binanceBtcAlgo');
+  let requiresBtcCloseReceipt = taggedAlgo;
+  const algo = steps._binanceBtcAlgo;
+  const taggedEntryId = taggedAlgo ? ownedClientOrderId({
+    owner: { strategyId: SMOKE_STRATEGY_ID, symbol: 'BTCUSDT', connectionId: row.connection_id, mode: 'TESTNET' },
+    logicalKey: String(row.id ?? '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 10),
+    purpose: 'ENTRY',
+  }) : null;
+  let algoCancelIds: { stop: string|null; takeProfit: string|null } = { stop: null, takeProfit: null };
   const evidence: SettleResult['evidence'] = {
     positionZero: null, slOrderId: row.sl_order_id ?? null, tpOrderId: row.tp_order_id ?? null,
     cancelCode: null, cancelEntries: [], residualCode: null, residualMine: null, residualUnknown: null,
@@ -81,13 +95,21 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
   const phase = async (p: SettlePhase) => {
     try { await opts.onPhase?.(p); } catch { /* 표시가 실패해도 청산은 계속한다 */ }
   };
+  const blocked = (reason: string): SettleResult => ({ id: row.id, symbol: row.symbol ?? null,
+    verdict: 'UNKNOWN', reason, evidence,
+    completion: opts.cancel ? cancelCompletion({ positionZero: null }) : null });
 
   try {
-    const { loadFuturesCreds } = await import('../exchanges/loadCreds');
+    const { loadFuturesCreds, loadBinanceCreds } = await import('../exchanges/loadCreds');
     const ops = await import('../engine/venuePositionOps');
 
-    const creds = await loadFuturesCreds(sb, row.user_id, row.connection_id);
+    if (taggedAlgo && (row.mode !== 'TESTNET' || row.symbol !== 'BTCUSDT'
+      || !taggedEntryId || row.client_order_id !== taggedEntryId)) return blocked('BTC_CLOSE_SCOPE_UNCONFIRMED');
+    const creds = taggedAlgo
+      ? await loadBinanceCreds(sb, row.user_id, row.connection_id, { testnetOnly: true })
+      : await loadFuturesCreds(sb, row.user_id, row.connection_id);
     if (!creds.ok) {
+      if (taggedAlgo) return blocked('BTC_CLOSE_CREDENTIALS_UNCONFIRMED');
       // **자격증명을 못 읽으면 닫을 수가 없다.** 이건 UNKNOWN이지
       // "닫았다"가 아니다. HOLDING으로 되돌려 다음 주기에 다시 시도한다.
       steps.CLOSE = step('UNKNOWN', `거래소 자격증명을 읽지 못했습니다: ${(creds as any).message}`);
@@ -103,6 +125,21 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
       testnet: (creds as any).testnet as boolean,
     };
 
+    // Historical Binance BTC TESTNET rows have no Algo marker. They still
+    // need an owned venue receipt; flatness or an ACK cannot create a fill.
+    if (venue.exchange === 'binance' && row.mode === 'TESTNET' && row.symbol === 'BTCUSDT') {
+      requiresBtcCloseReceipt = true;
+    }
+
+    // The new JSON marker must never reinterpret a legacy row, another symbol
+    // or a LIVE connection as eligible for the BTC TESTNET venue path.
+    if (taggedAlgo && (row.mode !== 'TESTNET' || row.symbol !== 'BTCUSDT' ||
+        venue.exchange !== 'binance' || venue.testnet !== true || (creds as any).isTestnetRaw !== true ||
+        !taggedEntryId || !/^smo-[a-zA-Z0-9]{10}BTCUSDE0$/.test(taggedEntryId) ||
+        row.client_order_id !== taggedEntryId)) {
+      throw new Error('BTC TESTNET Algo 정리 범위 또는 회차 ID를 확인할 수 없습니다');
+    }
+
     // ── 청산 ──
     //
     // reduceOnly 전량청산이다. **진입 관문이 막혀 있어도 이건 나간다** —
@@ -110,7 +147,22 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
     await phase('CLOSING');
     const closeT0 = Date.now();
     const before = await ops.readOpenPosition(venue, row.symbol);
-    const closeRes = await ops.closeSymbolPosition(venue, row.symbol, before.side ?? row.side);
+    let closeRes: Awaited<ReturnType<typeof ops.closeSymbolPosition>>;
+    if (taggedAlgo) {
+      const p = await ops.prepareSymbolClose(venue, row.symbol, row.side,
+        () => protectiveClientOrderId(taggedEntryId!, 'EXIT'));
+      if (p.code !== 'READY' && p.code !== 'ALREADY_FLAT') return blocked('BTC_CLOSE_PREPARATION_UNCONFIRMED');
+      if (p.code === 'READY' && !p.prepared) return blocked('BTC_CLOSE_PREPARATION_UNCONFIRMED');
+      const journal = await recordBtcSmokeCloseIntent(sb, row, opts.claimedAt,
+        p.code === 'READY' ? p.prepared : null, steps);
+      if (journal.ok === false) return blocked(journal.code);
+      closeFence = journal.fence;
+      if (Object.prototype.hasOwnProperty.call(journal.fence.steps, '_btcSmokeCloseIntent')) {
+        steps._btcSmokeCloseIntent = journal.fence.steps._btcSmokeCloseIntent;
+      }
+      closeRes = journal.prepared ? await ops.sendSymbolClose(venue, journal.prepared)
+        : { attempted: false, ok: true, error: null };
+    } else closeRes = await ops.closeSymbolPosition(venue, row.symbol, before.side ?? row.side);
     const after = await ops.readOpenPosition(venue, row.symbol);
     const closeMs = Date.now() - closeT0;
     // 마감 시각으로부터 얼마나 늦게 닫혔는가. **못 읽으면 null이다.**
@@ -144,8 +196,10 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
     // 주문이 UNKNOWN이 되고, UNKNOWN은 안전을 이유로 안 지우므로
     // 거래소에 계속 쌓인다. 실제로 그렇게 쌓였다(2026-08-15).
     await phase('CLEANING_PROTECTION');
-    const orders = await ops.readProtectiveOrders(venue, row.symbol);
-    const ownedIds = ownedOrderIds({ placed: [row.sl_order_id, row.tp_order_id] });
+    // Scoped Algo attempts own no ordinary protection orders. Neither a shared
+    // strategy prefix nor a stale legacy field can authorize regular cancellation.
+    const orders = taggedAlgo ? [] : await ops.readProtectiveOrders(venue, row.symbol);
+    const ownedIds = ownedOrderIds({ placed: taggedAlgo ? [] : [row.sl_order_id, row.tp_order_id] });
 
     const plan = orphanCleanupPlan({
       position: { ok: after.ok, found: after.found, qty: after.qty },
@@ -166,18 +220,75 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
       cancelled: plan.ok ? ledger.entries.filter(e => e.state === 'CANCEL_CONFIRMED').map(e => e.id) : null,
     });
 
-    // Cancellation uses its existing owned-ID regular-order path; final absence evidence
-    // must independently cover BOTH Binance order books (regular + Algo).
-    // An unknown Algo read must never become ORDERS_ZERO PASS.
+    // Algo identities stay out of the legacy regular-ID ledger and use a
+    // different signed DELETE path. Validate they were recorded for this run.
+    const algoResults: Array<{
+      key: 'stop'|'takeProfit'; id: string|null;
+      state: 'ABSENT'|'CANCELLED'|'PRESENT'|'UNKNOWN'|'NOT_FLAT'|'SPEC_UNRESOLVED';
+    }> = [];
+    if (taggedAlgo && taggedEntryId) {
+      const { createBinanceBtcSmokeAlgo } = await import('../exchanges/binanceFutures');
+      const adapter = await createBinanceBtcSmokeAlgo(venue.apiKey, venue.apiSecret, (creds as any).isTestnetRaw, row.symbol);
+      const flat = cv.closed && after.ok === true && after.found === false && after.qty === 0;
+      for (const key of ['stop', 'takeProfit'] as const) {
+        const kind = key === 'stop' ? 'STOP_MARKET' : 'TAKE_PROFIT_MARKET';
+        const specKey = key === 'stop' ? 'stopSpec' : 'takeProfitSpec';
+        const expectedId = protectiveClientOrderId(taggedEntryId, key === 'stop' ? 'STOP_LOSS' : 'TAKE_PROFIT');
+        const spec: SmokeAlgoSpec | null | undefined = algo?.[specKey];
+        const ref: SmokeAlgoRef | null | undefined = algo?.[key];
+        const matches = (v: SmokeAlgoSpec) => v?.clientAlgoId === expectedId && v.kind === kind &&
+          (row.side === 'LONG' ? v.closeSide === 'SELL' : row.side === 'SHORT' && v.closeSide === 'BUY') &&
+          typeof v.trigger === 'number' && Number.isFinite(v.trigger) && v.trigger > 0;
+        if (spec === null && ref === null && key === 'takeProfit') continue;
+        if (!adapter || !spec || !matches(spec) || (ref !== null &&
+            (!ref || !matches(ref) || ref.trigger !== spec.trigger ||
+             typeof ref.algoId !== 'string' || !/^[1-9]\d{0,19}$/.test(ref.algoId)))) {
+          algoResults.push({ key, id: null, state: 'UNKNOWN' });
+          continue;
+        }
+        if (!flat) {
+          algoResults.push({ key, id: null, state: 'NOT_FLAT' });
+          continue;
+        }
+        const ownedRef = ref ?? await adapter.recover(spec);
+        if (!ownedRef) {
+          algoResults.push({ key, id: null, state: 'SPEC_UNRESOLVED' });
+          continue;
+        }
+        // Prefix is for completion evidence only, never an ordinary venue ID.
+        const id = 'algo:' + ownedRef.algoId;
+        algoCancelIds[key] = id;
+        const state = await adapter.cancelAfterFlat(ownedRef, () => ops.readOpenPosition(venue, row.symbol));
+        algoResults.push({ key, id, state });
+      }
+    }
+
+    // An unknown read from either Binance book never becomes ORDERS_ZERO PASS.
     const leftover = await ops.readAllOpenOrdersForSmoke(venue, row.symbol);
+    const finalPos = taggedAlgo ? await ops.readOpenPosition(venue, row.symbol) : after;
+    const finalFlat = finalPos.ok === true && finalPos.found === false && finalPos.qty === 0;
+    if (taggedAlgo && !finalFlat) {
+      evidence.positionZero = !finalPos.ok || finalPos.qty == null ? null : false;
+      steps.POSITION_ZERO = step(evidence.positionZero === false ? 'FAIL' : 'UNKNOWN', 'Algo 정리 뒤 포지션 0을 다시 확인하지 못했습니다');
+    }
     const rv = residualVerdict({
-      position: { ok: after.ok, found: after.found, qty: after.qty },
+      position: { ok: finalPos.ok, found: finalPos.found, qty: finalPos.qty },
       orders: leftover, myStrategyId: SMOKE_STRATEGY_ID, ownedIds,
     });
+    // A lost-ACK spec may be absence-confirmed only by both complete books
+    // being actually empty after the close and all targeted cleanup.
+    const algoOk = algoResults.every(r => r.state === 'ABSENT' || r.state === 'CANCELLED' ||
+      (r.state === 'SPEC_UNRESOLVED' && finalFlat && leftover?.length === 0));
+    const algoPresent = algoResults.some(r => r.state === 'PRESENT');
 
-    evidence.cancelCode = ledger.code;
-    evidence.cancelEntries = ledger.entries.map(e => ({ id: e.id, state: e.state }));
-    evidence.residualCode = rv.code;
+    evidence.cancelCode = !algoOk ? (algoPresent ? 'STILL_PRESENT' : 'UNKNOWN') : ledger.code;
+    evidence.cancelEntries = [
+      ...ledger.entries.map(e => ({ id: e.id, state: e.state })),
+      ...algoResults.flatMap(r => r.id ? [{ id: r.id, state:
+        r.state === 'CANCELLED' || r.state === 'ABSENT' ? 'CANCEL_CONFIRMED' :
+        r.state === 'PRESENT' ? 'STILL_PRESENT' : 'CANCEL_UNKNOWN' }] : []),
+    ];
+    evidence.residualCode = !algoOk && rv.ok ? 'ORDERS_UNKNOWN' : rv.code;
     evidence.residualMine = rv.mine.length;
     evidence.residualUnknown = rv.unknown.length;
 
@@ -192,31 +303,39 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
       if (st === 'CANCEL_UNKNOWN') return `${label} ${id} 확인 불가`;
       return rv.knownStillPresent.includes(String(id)) ? `${label} ${id} 남음` : `${label} ${id} 없음`;
     };
-    const slNote = idNote('손절', row.sl_order_id);
-    const tpNote = idNote('익절', row.tp_order_id);
+    const algoNote = (key: 'stop'|'takeProfit', label: string, legacyId: unknown) => {
+      const r = algoResults.find(r => r.key === key);
+      if (!r) return idNote(label, legacyId);
+      const verified = r.state === 'ABSENT' || r.state === 'CANCELLED' ||
+        (r.state === 'SPEC_UNRESOLVED' && finalFlat && leftover?.length === 0);
+      return `${label} Algo ${r.id ?? '정리'} · ${verified ? '재조회에서 없음' : r.state === 'PRESENT' ? '남음' : '확인 불가'}`;
+    };
+    const slNote = algoNote('stop', '손절', row.sl_order_id);
+    const tpNote = algoNote('takeProfit', '익절', row.tp_order_id);
 
     // **취소 장부와 잔여 판정이 둘 다 통과해야 통과다.**
-    const ordersOk = rv.ok && ledger.ok;
+    const ordersOk = rv.ok && ledger.ok && algoOk && (!taggedAlgo || finalFlat);
     steps.ORDERS_ZERO = ordersOk
       ? step('PASS', `${slNote} · ${tpNote} · ${rv.reason}`)
-      : (rv.code === 'ORDERS_UNKNOWN' || ledger.code === 'UNKNOWN')
+      : (rv.code === 'ORDERS_UNKNOWN' || evidence.cancelCode === 'UNKNOWN')
         ? step('UNKNOWN', `${slNote} · ${tpNote} · ${rv.ok ? ledger.reason : rv.reason} — ${cleaned.reason}`)
         // **남으면 FAIL이다.** 그 주문이 다음 진입을 친다.
         : step('FAIL', `${slNote} · ${tpNote} · ${ledger.ok ? rv.reason : ledger.reason}`);
 
     // ── 대조 ──
-    steps.RECONCILE = (cv.closed && ordersOk)
+    steps.RECONCILE = (evidence.positionZero === true && ordersOk)
       ? step('PASS', '장부와 거래소가 일치합니다 — 손절/익절 취소 확인 · 포지션 0 · 잔여 0')
       : step(cv.closed === false && !cv.needsReconcile ? 'FAIL'
-        : ledger.code === 'STILL_PRESENT' ? 'FAIL'
+        : evidence.cancelCode === 'STILL_PRESENT' ? 'FAIL'
           : rv.ok === false && rv.code !== 'ORDERS_UNKNOWN' ? 'FAIL' : 'UNKNOWN',
       `대조하지 못했습니다 — 포지션 ${cv.code} · 잔여 ${rv.code} · 취소 ${ledger.code}`);
 
     patch.closed_at = new Date().toISOString();
     steps._residual = { code: rv.code, mine: rv.mine, unknown: rv.unknown,
       foreign: rv.foreign, knownStillPresent: rv.knownStillPresent };
+    if (taggedAlgo) steps._algoCancel = algoResults;
     steps._cancel = {
-      code: ledger.code, rounds: cx.rounds,
+      code: evidence.cancelCode, rounds: cx.rounds,
       requested: plan.cancel,
       entries: ledger.entries,
       attempts: cx.attempts,
@@ -233,17 +352,23 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
   // 통과라고 부를 수 없다. 대신 정리가 끝났는지를 따로 판정한다.
   const completion = opts.cancel ? cancelCompletion({
     positionZero: evidence.positionZero,
-    slOrderId: evidence.slOrderId, tpOrderId: evidence.tpOrderId,
+    slOrderId: algoCancelIds.stop ?? evidence.slOrderId, tpOrderId: algoCancelIds.takeProfit ?? evidence.tpOrderId,
     cancelEntries: evidence.cancelEntries, cancelCode: evidence.cancelCode,
     residualCode: evidence.residualCode,
     residualMine: evidence.residualMine, residualUnknown: evidence.residualUnknown,
   }) : null;
 
-  // ── 장부: 청산을 적는다 ──
-  //
-  // **포지션이 0으로 증명됐을 때만** 적는다. 청산 주문을 보낸 것과
-  // 닫힌 것은 다른 사실이고, 장부는 사실만 담는다.
-  if (evidence.positionZero === true) {
+  // For Binance BTC TESTNET, including legacy rows without an Algo marker,
+  // flatness and order ACK do not prove an owned venue fill.
+  if (requiresBtcCloseReceipt) {
+    const note = evidence.positionZero === true
+      ? '포지션 0은 확인했으나, 거래소 청산 체결 영수증은 확인하지 못했습니다'
+      : '거래소 청산 체결 영수증을 확인하지 못했습니다';
+    steps._closeFill = { state: 'UNVERIFIED', reason: note };
+    if (steps.CLOSE?.state === 'PASS' || (evidence.positionZero === true && steps.CLOSE?.state !== 'FAIL')) {
+      steps.CLOSE = step('UNKNOWN', note);
+    }
+  } else if (evidence.positionZero === true) {
     try {
       const { recordLedgerEvent } = await import('../ledger/writeLedger');
       await recordLedgerEvent(sb, {
@@ -273,7 +398,17 @@ export async function settleAttempt(sb: any, row: any, opts: SettleOptions = {})
   const verdict = opts.cancel ? (completion!.ok ? 'CANCELLED' : 'FAIL') : v.code;
   const reason = opts.cancel ? completion!.reason : v.reason;
 
-  await save(sb, row.id, { ...patch, state, steps, verdict, reason });
+  if (requiresBtcCloseReceipt) {
+    // Legacy callers claim CLOSING before entering this function. Persist only
+    // against that exact snapshot; SDK errors and lost claims are not completion.
+    const legacyFence = !taggedAlgo && typeof opts.claimedAt === 'string'
+      && Number.isFinite(Date.parse(opts.claimedAt))
+      ? { ...row, state: 'CLOSING', settle_claimed_at: opts.claimedAt } : null;
+    const fence = taggedAlgo ? closeFence : legacyFence;
+    if (!fence || !await saveBtcSmokeCloseOutcome(sb, fence, { ...patch, state, steps, verdict, reason })) {
+      return blocked('BTC_CLOSE_OUTCOME_UNCONFIRMED');
+    }
+  } else await save(sb, row.id, { ...patch, state, steps, verdict, reason });
   return { id: row.id, symbol: row.symbol ?? null, verdict, reason, evidence, completion };
 }
 
