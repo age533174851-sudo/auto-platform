@@ -65,15 +65,22 @@ export async function GET(req: NextRequest) {
     .order('created_at', { ascending: false })
     .limit(LIST_LIMIT);
 
-  if (error) {
-    // **못 읽은 것을 "챌린지 없음"으로 적지 않는다.** 빈 배열은 사실이 아니다.
+  // **못 읽은 것을 "챌린지 없음"으로 적지 않는다.** 빈 배열은 사실이 아니다.
+  //
+  // `error`만 보면 모자랐다. Supabase는 조회 실패를 `{ data: null, error }`로
+  // 돌려주지만 **`data: null`에 `error: null`인 경우가 이 관문을 통과한다.**
+  // 그 뒤 `Array.isArray(data) ? data : []`가 빈 배열을 만들어 200 `ok: true`
+  // `challenges: []`가 나갔고, 그건 **진짜로 챌린지가 없을 때와 같은 응답**이다
+  // (실행으로 확인, 기준 main 85977870). 같은 저장소의 다른 라우트 여덟 곳은
+  // 이미 `error || !Array.isArray(data)`로 함께 막는다 — 이 줄만 빠져 있었다.
+  if (error || !Array.isArray(data)) {
     return NextResponse.json({
       ok: false, error: 'unreadable',
       message: '챌린지를 조회하지 못했습니다 — 챌린지가 없다는 뜻이 아닙니다',
     }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
   }
 
-  const rows = Array.isArray(data) ? data : [];
+  const rows = data;
   const bal = await balancesOf(sb, rows.map((r: any) => String(r.paper_account_id)));
 
   return NextResponse.json({

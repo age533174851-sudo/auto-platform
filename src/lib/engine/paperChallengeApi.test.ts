@@ -20,6 +20,65 @@ import { CLOSE_INTENTS } from './paperChallenge';
 
 const OK = { initialEquity: 10000, targetEquity: 12000, failureEquity: 8000, durationDays: 90 };
 
+
+/**
+ * 실제 `GET /api/paper/challenge` 를 불러 목록 응답을 본다.
+ *
+ * 판정을 복제하지 않는다 — 러너가 낸 그 라우트를 그대로 실행하고
+ * Supabase 만 메모리 fixture 로 바꾼다 (`paperChallengeSweepRoute.test.ts`
+ * 와 같은 방식).
+ */
+async function hitChallengeList(
+  list: { data: unknown; error: unknown },
+  bal: { data: unknown; error: unknown } = { data: [], error: null },
+) {
+  const serverPath = require.resolve('../supabase/server');
+  const adminPath = require.resolve('../supabase/admin');
+  const routePath = require.resolve('../../app/api/paper/challenge/route');
+  const prevServer = require.cache[serverPath];
+  const prevAdmin = require.cache[adminPath];
+  const calls = { list: 0, bal: 0 };
+
+  const fake = {
+    from: (table: string) => {
+      const target = table === 'paper_challenges' ? 'list' : 'bal';
+      calls[target as 'list' | 'bal']++;
+      const res = target === 'list' ? list : bal;
+      const q: any = {
+        select: () => q, eq: () => q, order: () => q,
+        in: () => Promise.resolve(res),
+        limit: () => Promise.resolve(res),
+        then: (ok: any, no: any) => Promise.resolve(res).then(ok, no),
+      };
+      return q;
+    },
+    // 목록 조회는 rpc 를 쓰지 않는다. 불리면 그것이 결함이다.
+    rpc: async (name: string) => ({ data: null, error: { message: `부르면 안 된다: ${name}` } }),
+  };
+
+  require.cache[serverPath] = {
+    id: serverPath, filename: serverPath, loaded: true, exports: {
+      getSupabaseAdmin: () => fake,
+      resolveUserId: async () => 'u-1',
+      getUserIdFromRequest: async () => 'u-1',
+      serviceRoleKeyRole: () => 'service_role',
+    },
+  } as any;
+  delete require.cache[adminPath];
+  delete require.cache[routePath];
+  let GET: (r: any) => Promise<any>;
+  try {
+    GET = require(routePath).GET;
+  } finally {
+    delete require.cache[routePath];
+    delete require.cache[adminPath];
+    if (prevServer) require.cache[serverPath] = prevServer; else delete require.cache[serverPath];
+    if (prevAdmin) require.cache[adminPath] = prevAdmin;
+  }
+  const res = await GET!({ headers: { get: (k: string) => (k === 'x-user-id' ? 'u-1' : null) } });
+  return { status: res.status as number, json: await res.json(), calls };
+}
+
 export function runPaperChallengeApiTests() {
   // ── ① 생성 파라미터 ──
   test('정상 파라미터는 통과한다', () => {
@@ -194,4 +253,60 @@ export function runPaperChallengeApiTests() {
     eq(v.userId, undefined);
     assert(!JSON.stringify(v).includes('acct-secret'), '계좌 id가 응답에 들어갔습니다');
   });
+
+  // ── ⑦ 목록을 못 받은 것을 "챌린지 없음"으로 적지 않는다 ──
+  //
+  // 라우트는 `if (error)` 만 봤다. Supabase 는 조회 실패를
+  // `{ data: null, error }` 로 돌려주지만 **`data: null` 에 `error: null`
+  // 인 경우가 그 관문을 통과한다.** 그 뒤 `Array.isArray(data) ? data : []`
+  // 가 빈 배열을 만들어 200 `ok: true` `challenges: []` 가 나갔고, 그건
+  // **진짜로 챌린지가 없을 때와 같은 응답**이다 (기준 main 85977870 에서
+  // 실제로 돌려 확인: status=200 {"ok":true,"challenges":[]}).
+  test('★ ⑦ 목록을 못 받으면 "챌린지 없음"이 아니라 503 unreadable 이다', async () => {
+    const r = await hitChallengeList({ data: null, error: null });
+    eq(r.json.ok, false, '못 받은 목록을 ok:true 로 답했다');
+    eq(r.status, 503);
+    eq(r.json.error, 'unreadable');
+    // 목록을 못 받았으면 잔고를 묻지 않는다 — 없는 계좌를 조회할 일이 없다.
+    eq(r.calls.bal, 0);
+  });
+
+  test('★ ⑦ 비배열 응답 전부 — 문자열·객체·숫자·boolean 도 0건이 아니다', async () => {
+    for (const bad of ['', 'x', {}, { rows: [] }, 0, 1, true, false, NaN]) {
+      const r = await hitChallengeList({ data: bad as unknown, error: null });
+      eq(r.json.ok, false, `data=${JSON.stringify(bad)} 를 통과시켰다`);
+      eq(r.status, 503);
+    }
+  });
+
+  test('⑦ 대조군: 진짜 0건은 그대로 200 ok:true 빈 목록이다', async () => {
+    const r = await hitChallengeList({ data: [], error: null });
+    eq(r.status, 200);
+    eq(r.json.ok, true);
+    assert(Array.isArray(r.json.challenges) && r.json.challenges.length === 0,
+      `빈 목록이 아니다: ${JSON.stringify(r.json.challenges)}`);
+  });
+
+  test('⑦ 대조군: error 가 있으면 전과 같이 503 unreadable 이다', async () => {
+    const r = await hitChallengeList({ data: null, error: { message: 'connection reset' } });
+    eq(r.status, 503);
+    eq(r.json.error, 'unreadable');
+  });
+
+  test('⑦ 대조군: 정상 1건은 그대로 돌려주고 잔고도 읽는다', async () => {
+    const row = {
+      id: 'c1', paper_account_id: 'a1', status: 'ACTIVE', close_intent: null, terminal_status: null,
+      initial_equity: 10000, target_equity: 12000, failure_equity: 8000,
+      starts_at: '2026-12-01T00:00:00Z', ends_at: '2026-12-31T00:00:00Z', closed_at: null,
+    };
+    const r = await hitChallengeList(
+      { data: [row], error: null },
+      { data: [{ id: 'a1', balance: 10500 }], error: null },
+    );
+    eq(r.status, 200);
+    eq(r.json.ok, true);
+    eq(r.json.challenges.length, 1);
+    eq(r.calls.bal, 1);
+  });
+
 }
