@@ -36,7 +36,13 @@
 //    이제 **모르면 모른다고 한다**(`UNSUPPORTED`).
 
 import type { StrategyCondition } from '@/lib/strategies/types';
-import { chosenOperator } from '@/lib/strategies/types';
+// **상대경로여야 한다.** 위의 `import type` 은 컴파일 때 지워져서 require 가
+// 생기지 않지만, 값을 들이는 이 줄은 런타임 require 를 만든다.
+// `scripts/test-paper-runtime.mjs` 는 자체 `.ts` 훅으로 이 파일을 컴파일하면서
+// `@/` 별칭을 바꿔 주지 않는다 — 별칭으로 적으면 모의매매 런타임 시험이
+// `Cannot find module '@/lib/strategies/types'` 로 죽는다(실측).
+// 이 그래프(paperAutomation → … → engine)는 값 import 를 전부 상대경로로 한다.
+import { chosenOperator } from '../strategies/types';
 import type { IndicatorSnapshot, ConditionEvalResult } from './types';
 // 일목균형표 선 계산은 `src/lib/market/index.ts`에 이미 있었다. 한 벌 더
 // 쓰지 않고 그것을 부른다 — `CLAUDE.md`: "로직을 복제하지 말고 같은
