@@ -82,6 +82,42 @@ const AUTO_ROW = {
   started_at: null,
 };
 
+/**
+ * 실제 `/api/paper/account` GET 핸들러를 가짜 DB에 붙여 부른다.
+ *
+ * **라우트를 복제하지 않는다** — 그 파일을 그대로 `require`한다. 같은
+ * 판단을 시험이 다시 적으면, 라우트가 바뀌어도 시험은 옛 답을 지킨다.
+ */
+async function hitAccountRoute(row: any) {
+  const serverPath = require.resolve('../supabase/server');
+  const adminPath = require.resolve('../supabase/admin');
+  const routePath = require.resolve('../../app/api/paper/account/route');
+  const prevServer = require.cache[serverPath];
+  const prevAdmin = require.cache[adminPath];
+  const { sb } = fakeSb({ account: row, positions: [] });
+  require.cache[serverPath] = {
+    id: serverPath, filename: serverPath, loaded: true, exports: {
+      getSupabaseAdmin: () => sb,
+      resolveUserId: async () => 'u-1',
+      getUserIdFromRequest: async () => 'u-1',
+      serviceRoleKeyRole: () => 'service_role',
+    },
+  } as any;
+  delete require.cache[adminPath];
+  delete require.cache[routePath];
+  let GET: (r: any) => Promise<any>;
+  try {
+    GET = require(routePath).GET;
+  } finally {
+    delete require.cache[routePath];
+    delete require.cache[adminPath];
+    if (prevServer) require.cache[serverPath] = prevServer; else delete require.cache[serverPath];
+    if (prevAdmin) require.cache[adminPath] = prevAdmin;
+  }
+  const res = await GET!({ headers: { get: () => null } });
+  return { status: res.status as number, body: await res.json() };
+}
+
 export function runPaperWiringTests() {
   // ── ① 시작 판정 ──
   test('paperStartedOf: started_at이 있으면 DECLARED', () => {
@@ -517,6 +553,99 @@ export function runPaperWiringTests() {
       'paperAvailable을 불러오지 않는다');
     assert(/\bavailableView\s*\(/.test(code), 'availableView를 부르지 않는다');
     assert(/availableUsd\s*:\s*available\b/.test(code), '계획에 넘기는 가용 잔고가 그 값이 아니다');
+  });
+
+  // ── ⑥ 라우트의 `account` 칸이 정본과 다른 답을 적지 않는다 ──
+  //
+  // `/api/paper/account`는 `readPaperEquity`(정본)를 부른 **직후**, 같은
+  // 원본 줄에서 여섯 칸을 `Number(x) || 0`으로 **다시** 계산했다. 그래서
+  // 한 응답 본문 안에 두 답이 같이 나갔다:
+  //
+  //     equity.tradeCount: null      ← 정본: 못 읽었다
+  //     account.tradeCount: 0        ← 라우트: 거래가 없었다
+  //
+  // 화면(`PaperWallet.tsx`)이 읽는 것은 `account` 쪽이다. 사용자는
+  // "거래 0회 · 손익 0"을 보고 **봇이 아무것도 안 했다**고 읽는다 —
+  // 실제로는 장부를 못 읽었을 뿐이다. 이 파일 머리말이 세는 사고와 같은
+  // 종류이고, 이번엔 **한 응답 본문 안에서** 일어났다.
+
+  /** 잔고는 읽히지만(=READY) 성적 칸을 못 읽은 줄 */
+  const UNREADABLE_STATS_ROW = {
+    balance: 10_000,
+    initial_balance: null,
+    total_pnl: '',
+    total_fees: true,
+    trade_count: 'n/a',
+    win_count: undefined,
+    started_at: '2026-08-01T00:00:00Z',
+  };
+
+  test('★ 라우트: 못 읽은 성적 칸을 0으로 적지 않는다 (정본과 같은 답)', async () => {
+    const { status, body } = await hitAccountRoute(UNREADABLE_STATS_ROW);
+    eq(status, 200);
+    eq(body.started, true, '잔고는 읽혔으니 READY다');
+    // 정본이 먼저 null이라고 답한다 — 이 줄이 깨지면 전제가 바뀐 것이다.
+    eq(body.equity.tradeCount, null, '정본이 이미 null이라고 답했다');
+    eq(body.equity.initialBalance, null);
+    eq(body.equity.realizedPnl, null);
+    eq(body.equity.totalFees, null);
+    eq(body.equity.winCount, null);
+    // 화면이 읽는 칸이 같은 답이어야 한다.
+    eq(body.account.tradeCount, null, '못 읽은 거래 횟수를 0회로 적었다');
+    eq(body.account.winCount, null, '못 읽은 승 횟수를 0회로 적었다');
+    eq(body.account.initialBalance, null, '못 읽은 종잣돈을 0으로 적었다');
+    eq(body.account.totalPnl, null, '못 읽은 누적 손익을 0으로 적었다');
+  });
+
+  test('★ 라우트: total_fees=true 가 수수료 1 USDT 가 되지 않는다', async () => {
+    const { body } = await hitAccountRoute(UNREADABLE_STATS_ROW);
+    assert(body.account.totalFees !== 1,
+      `불리언을 Number()로 바꿔 수수료 1을 지어냈다: ${JSON.stringify(body.account.totalFees)}`);
+    eq(body.account.totalFees, null);
+  });
+
+  test('★ 라우트: 같은 본문 안에서 account 와 equity 가 갈리지 않는다', async () => {
+    const { body } = await hitAccountRoute(UNREADABLE_STATS_ROW);
+    const pairs: Array<[string, any, any]> = [
+      ['initialBalance', body.account.initialBalance, body.equity.initialBalance],
+      ['totalPnl', body.account.totalPnl, body.equity.realizedPnl],
+      ['totalFees', body.account.totalFees, body.equity.totalFees],
+      ['tradeCount', body.account.tradeCount, body.equity.tradeCount],
+      ['winCount', body.account.winCount, body.equity.winCount],
+    ];
+    for (const [name, a, e] of pairs) {
+      eq(a, e, `${name}: 한 응답이 두 답을 적었다 (account=${JSON.stringify(a)} equity=${JSON.stringify(e)})`);
+    }
+  });
+
+  // ── 대조군 — 읽히는 값은 그대로 지나간다 ──
+  //
+  // 0은 진짜 0이다. "못 읽음과 섞지 않는다"는 말은 **읽힌 0을 null로
+  // 바꾼다**는 뜻이 아니다.
+  test('대조군: 읽히는 성적 칸은 값 그대로 (0 포함)', async () => {
+    const { body } = await hitAccountRoute({
+      balance: 9_820.5, initial_balance: 10_000,
+      total_pnl: -167.5, total_fees: 0, trade_count: 7, win_count: 0,
+      started_at: '2026-08-01T00:00:00Z',
+    });
+    eq(body.account.initialBalance, 10_000);
+    eq(body.account.totalPnl, -167.5);
+    eq(body.account.totalFees, 0, '읽힌 0을 null로 바꾸면 안 된다');
+    eq(body.account.tradeCount, 7);
+    eq(body.account.winCount, 0, '읽힌 0승을 null로 바꾸면 안 된다');
+  });
+
+  test('대조군: NUMERIC 문자열도 숫자로 읽는다', async () => {
+    const { body } = await hitAccountRoute({
+      balance: '9820.50', initial_balance: '10000.00',
+      total_pnl: '-167.50', total_fees: '12.50', trade_count: '7', win_count: '3',
+      started_at: '2026-08-01T00:00:00Z',
+    });
+    eq(body.account.initialBalance, 10_000);
+    eq(body.account.totalPnl, -167.5);
+    eq(body.account.totalFees, 12.5);
+    eq(body.account.tradeCount, 7);
+    eq(body.account.winCount, 3);
   });
 }
 
