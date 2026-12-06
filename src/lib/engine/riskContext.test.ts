@@ -313,4 +313,65 @@ export function runRiskContextTests() {
     assert(!ctx.warnings.some(w => w.includes('가정값')),
       '모의 자산을 정확히 읽었는데 가정값이라고 적었다: ' + ctx.warnings.join(' / '));
   });
+  // ══ 열린 위험 — 못 읽은 것을 "열린 위험 0"으로 세지 않는다 ══
+  //
+  // `currentOpenRisk`는 계좌 전체 위험 상한(TOTAL_RISK_LIMIT)의 왼쪽 항이다.
+  // 조회가 실패하거나 risk_amount가 비어 있는 줄을 0으로 세면, 이미 한도를
+  // 채운 계좌에서도 "보유 $0 + 신규"로 계산되어 상한이 열린다.
+  const openRiskSb = (i: { rows?: any[] | null; error?: boolean; throws?: boolean }) => ({
+    from(table: string) {
+      const b: any = {
+        select() { return b; }, eq() { return b; }, gte() { return b; },
+        order() { return b; }, limit() { return b; },
+        maybeSingle() { return Promise.resolve({ data: null, error: null }); },
+        then(res: any, rej: any) {
+          if (table === 'position_plans') {
+            if (i.throws) return Promise.reject(new Error('network')).then(res, rej);
+            if (i.error) return res({ data: null, error: { message: 'boom' } });
+            return res({ data: i.rows ?? [], error: null });
+          }
+          return res({ data: [], error: null });
+        },
+      };
+      return b;
+    },
+  });
+
+  test('열린 위험을 읽었으면 openRiskKnown=true이고 합계가 맞다', async () => {
+    const ctx = await buildRiskContext(
+      openRiskSb({ rows: [{ risk_amount: 100 }, { risk_amount: '250.5' }] }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, true, '정상 조회를 모름으로 적었다');
+    eq(ctx.currentOpenRisk, 350.5);
+  });
+
+  test('승인된 계획이 없으면 열린 위험 0을 확인한 것이다', async () => {
+    const ctx = await buildRiskContext(openRiskSb({ rows: [] }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, true);
+    eq(ctx.currentOpenRisk, 0);
+  });
+
+  test('열린 위험 조회가 error를 돌려주면 모름이다 — 0이 아니다', async () => {
+    const ctx = await buildRiskContext(openRiskSb({ error: true }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, false, '조회 실패를 "열린 위험 0"으로 읽었다');
+    assert(ctx.warnings.some(w => w.includes('열린 위험')),
+      '조용히 넘어갔다: ' + ctx.warnings.join(' / '));
+  });
+
+  test('열린 위험 조회가 던지면 모름이다', async () => {
+    const ctx = await buildRiskContext(openRiskSb({ throws: true }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, false, '예외를 "열린 위험 0"으로 읽었다');
+  });
+
+  test('risk_amount를 못 읽은 줄이 있으면 모름이다 — 그 줄을 0으로 세지 않는다', async () => {
+    for (const bad of [null, undefined, '', 'abc', NaN, Infinity]) {
+      const ctx = await buildRiskContext(
+        openRiskSb({ rows: [{ risk_amount: 400 }, { risk_amount: bad }] }) as any, { userId: 'u1' });
+      eq(ctx.config.openRiskKnown, false, `risk_amount=${String(bad)}을 0으로 셌다`);
+    }
+  });
+
+  test('사용자를 모르면 열린 위험도 모름이다', async () => {
+    const ctx = await buildRiskContext(null, {});
+    eq(ctx.config.openRiskKnown, false);
+  });
 }
