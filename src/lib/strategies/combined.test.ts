@@ -30,6 +30,65 @@ const ctx = (over: Partial<CombinedContext> = {}): CombinedContext => ({
   ...over,
 });
 
+
+/** 실제 GET을 컴파일하고 모든 의존 조회를 메모리 fixture로 연결한다. 전역 mock은 쓰지 않는다. */
+async function combinedRouteFixture(query = '', amount: unknown = -1) {
+  const ts = require('typescript');
+  const routeFile = join(__dirname, '..', '..', 'app', 'api', 'strategies', 'combined', 'route.ts');
+  const js = ts.transpileModule(readFileSync(routeFile, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+  }).outputText;
+  const calls = { publicReads: 0, privateReads: 0, databaseReads: 0, writes: 0 };
+  const fakeDb = { from() {
+    calls.databaseReads++;
+    const b: any = { select() { return b; }, eq() { return b; },
+      maybeSingle: async () => ({ data: { api_key: 'fixture-only', api_secret_enc: 'fixture-only',
+        is_testnet: true, has_withdrawal: false }, error: null }) };
+    return b;
+  } };
+  const dependencies: Record<string, unknown> = {
+    'next/server': require('next/server'),
+    '@/lib/supabase/server': { getSupabaseAdmin: () => fakeDb, resolveUserId: async () => 'fixture-user' },
+    '@/lib/exchanges/crypto': { decryptSecret: () => 'fixture-only' },
+    '@/lib/exchanges/binance': {
+      getBalancesBinance: async () => { calls.privateReads++; return [{ currency: 'BTC', free: 1, locked: 0 }]; },
+      getSpotTrades: async () => [],
+    },
+    '@/lib/exchanges/binanceFutures': {
+      getFuturesPositions: async () => { calls.privateReads++; return {
+        success: true, positions: [{ symbol: 'BTCUSDT', amount, unrealizedPnl: 0 }] }; },
+      getFuturesBalance: async () => ({ success: true, available: 1000 }),
+    },
+    '@/lib/markets/wallets': require('../markets/wallets'),
+    '@/lib/markets/costBasis': require('../markets/costBasis'),
+    '@/lib/strategies/spotStrategies': require('./spotStrategies'),
+    '@/lib/strategies/combined': require('./combined'),
+    '@/lib/engine/closeEvidence': require('../engine/closeEvidence'),
+  };
+  const fixtureRequire = (id: string) => {
+    if (!(id in dependencies)) throw new Error('fixture dependency not allowed: ' + id);
+    return dependencies[id];
+  };
+  const fixtureFetch = async (url: string, options?: { method?: string }) => {
+    if (options?.method && options.method !== 'GET') { calls.writes++; throw new Error('fixture write forbidden'); }
+    const u = new URL(url);
+    let body: unknown;
+    if (u.host === 'api.binance.com' && u.pathname === '/api/v3/ticker/price') body = { price: '100' };
+    else if (u.host === 'api.binance.com' && u.pathname === '/api/v3/klines') body = [];
+    else if (u.host === 'fapi.binance.com' && u.pathname === '/fapi/v1/premiumIndex') body = { lastFundingRate: '0.0001' };
+    else throw new Error('fixture network not allowed: ' + u.host);
+    calls.publicReads++;
+    return { ok: true, json: async () => body };
+  };
+  const compiled = { exports: {} as any };
+  new Function('require', 'module', 'exports', 'fetch', js)(
+    fixtureRequire, compiled, compiled.exports, fixtureFetch);
+  const request = { nextUrl: new URL('https://fixture.invalid/api/strategies/combined?symbol=BTCUSDT&connectionId=fixture' + query),
+    headers: { get: () => null } };
+  const response = await compiled.exports.GET(request);
+  return { status: response.status as number, body: await response.json(), calls };
+}
+
 export function runCombinedTests() {
   console.log('[결합 전략 — 헤지 비율]');
 
@@ -423,4 +482,38 @@ export function runCombinedTests() {
     assert(/\bunrealizedPnl\s*\(\s*basis\s*,/.test(code),
       '현물 평가손익 정본(costBasis.unrealizedPnl)을 부르지 않는다');
   });
+
+  test('실제 GET: 명시한 숫자 쿼리를 못 읽으면 기본 의도를 지어내지 않는다', async () => {
+    for (const key of ['exposure', 'leverage', 'holdDays']) {
+      for (const value of ['abc', '', '   ', 'NaN', 'Infinity', '0x1', '1e999']) {
+        const r = await combinedRouteFixture('&' + key + '=' + encodeURIComponent(value));
+        eq(r.status, 400, key + '=' + JSON.stringify(value) + '를 기본값으로 평가했다');
+        eq(r.body.error, 'invalid_query_number');
+        assert(r.body.fields.includes(key), '어느 입력을 못 읽었는지 빠졌다');
+        assert(!r.body.hedgeHealth, '잘못된 의도로 헤지 상태를 만들었다');
+      }
+    }
+  });
+  test('실제 GET: 잘못된 쿼리는 시세·계좌·거래소 조회 전에 거부한다', async () => {
+    const r = await combinedRouteFixture('&exposure=abc');
+    eq(r.calls.publicReads, 0, '잘못된 의도를 읽고 시세부터 조회했다');
+    eq(r.calls.databaseReads, 0, '잘못된 의도로 계좌를 조회했다');
+    eq(r.calls.privateReads, 0, '잘못된 의도로 거래소를 조회했다');
+    eq(r.calls.writes, 0);
+  });
+  test('실제 GET 대조군: 생략 기본값·실제0·소수·부호·지수와 기존 헤지 판정 보존', async () => {
+    for (const [query, qty, expected] of [
+      ['', -1, 'INTACT'], ['&exposure=0', -1, 'INTACT'],
+      ['&exposure=0.5', -0.5, 'INTACT'], ['&exposure=-0.5', -1.5, 'INTACT'],
+      ['&exposure=1e-1', -0.9, 'INTACT'], ['&exposure=%200.5%20', -0.5, 'INTACT'],
+      ['', 0, 'BROKEN'], ['', null, 'UNKNOWN'],
+      ['&leverage=0&holdDays=0', -1, 'INTACT'],
+    ] as const) {
+      const r = await combinedRouteFixture(query, qty);
+      eq(r.status, 200, '읽히는 쿼리를 새 정책으로 막았다: ' + query);
+      eq(r.body.hedgeHealth.status, expected);
+      eq(r.calls.writes, 0);
+    }
+  });
+
 }

@@ -20,6 +20,7 @@ import {
 } from '@/lib/strategies/combined';
 import { computeCostBasis, unrealizedPnl } from '@/lib/markets/costBasis';
 import { rsiLast } from '@/lib/strategies/spotStrategies';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -38,6 +39,26 @@ export async function GET(req: NextRequest) {
 
   const sb = getSupabaseAdmin();
   if (!sb) return NextResponse.json({ error: 'supabase_not_configured' }, { status: 503 });
+
+  // 생략한 설정에만 기존 기본값을 쓴다. 명시한 값을 못 읽었는데 0/2/30으로
+  // 바꾸면 다른 의도로 헤지를 '유지'라고 적거나 다른 계획을 만들게 된다.
+  // 수치 판정은 포지션과 같은 정본을 재사용하며 범위·배율 정책은 바꾸지 않는다.
+  const defaults = { exposure: 0, leverage: 2, holdDays: 30 } as const;
+  const queryNumbers: Record<keyof typeof defaults, number> = { ...defaults };
+  const unreadable: string[] = [];
+  for (const key of Object.keys(defaults) as Array<keyof typeof defaults>) {
+    const raw = req.nextUrl.searchParams.get(key);
+    if (raw == null) continue;
+    const value = positionAmountOrNull(raw);
+    if (value == null) unreadable.push(key);
+    else queryNumbers[key] = value;
+  }
+  if (unreadable.length) {
+    return NextResponse.json({
+      error: 'invalid_query_number', fields: unreadable,
+      message: '명시한 숫자 입력을 읽지 못했습니다 — 기본값으로 대신 평가하지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
 
   const symbol = String(req.nextUrl.searchParams.get('symbol') || 'BTCUSDT')
     .toUpperCase().replace('/', '');
@@ -143,23 +164,13 @@ export async function GET(req: NextRequest) {
   const only = req.nextUrl.searchParams.get('strategy') as CombinedStrategyId | null;
   const ids = only && COMBINED_IDS.includes(only) ? [only] : COMBINED_IDS;
 
-  // **쿼리에서 온 숫자를 `Number()` 로 바로 읽지 않는다.** `?exposure=abc`
-  // 하나로 `NaN` 이 판정까지 흘러갔고, 모든 비교가 false 가 되어 멀쩡한
-  // 헤지가 `BROKEN "헤지가 깨졌습니다. 의도 NaN"` 으로 나왔다(실측).
-  // 못 읽은 값은 기본값으로 둔다 — 지어낸 숫자로 계획을 세우지 않는다.
-  const qnum = (key: string, def: number): number => {
-    const raw = req.nextUrl.searchParams.get(key);
-    if (raw == null || raw.trim() === '') return def;
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : def;
-  };
-  const exposureRatio = qnum('exposure', 0);
+  const exposureRatio = queryNumbers.exposure;
 
   const plans = ids.map(id => {
     const p = planCombined(id, ctx, {
       targetExposureRatio: exposureRatio,
-      leverage: qnum('leverage', 2),
-      holdDays: qnum('holdDays', 30),
+      leverage: queryNumbers.leverage,
+      holdDays: queryNumbers.holdDays,
     });
     return {
       id, label: COMBINED_LABEL[id],
