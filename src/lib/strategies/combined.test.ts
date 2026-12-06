@@ -33,11 +33,10 @@ const ctx = (over: Partial<CombinedContext> = {}): CombinedContext => ({
 
 /** 실제 GET을 컴파일하고 모든 의존 조회를 메모리 fixture로 연결한다. 전역 mock은 쓰지 않는다. */
 async function combinedRouteFixture(query = '', amount: unknown = -1) {
-  const ts = require('typescript');
-  const routeFile = join(__dirname, '..', '..', 'app', 'api', 'strategies', 'combined', 'route.ts');
-  const js = ts.transpileModule(readFileSync(routeFile, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  }).outputText;
+  // 기존 러너는 src 전체를 임시 폴더에 복사해 CommonJS로 컴파일한다.
+  // 그 실제 산출물을 읽어 실행하며 임시 폴더에 없는 devDependency는 요구하지 않는다.
+  const routeFile = join(__dirname, '..', '..', 'app', 'api', 'strategies', 'combined', 'route.js');
+  const js = readFileSync(routeFile, 'utf8');
   const calls = { publicReads: 0, privateReads: 0, databaseReads: 0, writes: 0 };
   const fakeDb = { from() {
     calls.databaseReads++;
