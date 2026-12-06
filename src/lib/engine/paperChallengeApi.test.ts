@@ -230,8 +230,14 @@ export function runPaperChallengeApiTests() {
 
   test('수익률은 시작금이 있을 때만 계산한다', () => {
     const row = { id: 'x', status: 'RUNNING', initial_equity: 10000, target_equity: 12000 };
-    eq(challengeView(row, 11000).returnPct, 10);
-    eq(challengeView({ ...row, initial_equity: 0 }, 11000).returnPct, null);
+    // 손익 몫을 함께 넘긴다. 이 시험이 원래 쓰던
+    // `challengeView(row, 11000)` 두 인자 모양은 **현금만 주는 것**이고,
+    // 현금으로는 충전·증거금과 거래 손익을 구분할 수 없다(아래 ⑧ 참조).
+    // 이 시험이 고정하려던 두 가지 — 「실제 이익은 적는다」와
+    // 「시작금이 없으면 계산하지 않는다」 — 는 그대로 둔다.
+    const pnl = { realizedPnl: 1000, unrealizedPnl: 0, totalEquity: 11000 };
+    eq(challengeView(row, 11000, pnl).returnPct, 10);
+    eq(challengeView({ ...row, initial_equity: 0 }, 11000, pnl).returnPct, null);
   });
 
   test('주문 가능 여부는 RUNNING일 때만 참이다', () => {
@@ -306,7 +312,209 @@ export function runPaperChallengeApiTests() {
     eq(r.status, 200);
     eq(r.json.ok, true);
     eq(r.json.challenges.length, 1);
-    eq(r.calls.bal, 1);
+    // 조회 3번이 맞다: 현금(`balancesOf`) · 계좌 줄 · 열린 포지션.
+    // 현금 하나로는 충전·증거금과 거래 손익을 구분할 수 없어서(아래 ⑧)
+    // 수익률을 적으려면 뒤의 둘이 필요하다. 1번이던 때는 현금으로 수익률을
+    // 지어내고 있었다.
+    eq(r.calls.bal, 3);
+  });
+
+
+  // ══ ⑧ 챌린지 카드의 수익률이 **현금 하나**로 계산되고 있었다 ══
+  //
+  // `challengeView` 는 `((balance − initial_equity) / initial_equity) × 100`
+  // 을 적었다. `balance` 는 **현금**이고 총자산이 아니다. 그래서 거래로 번
+  // 돈이 0 인데도 두 경우에 숫자가 나왔다 (기준 main `42e1ee90` 실측):
+  //
+  //   포지션을 열어 증거금 3,000 이 묶였다  →  **−30%**   (잃은 것이 없다)
+  //   51,258.32 를 충전했다                →  **+512.58%** (번 것이 없다)
+  //
+  // 뒤의 수치가 이슈 #592 의 제목에 적힌 그 숫자다. 판정 정본
+  // `paperReturnVerdict` 는 같은 입력을 각각 `OK 0%` 와 `EXTERNAL_FLOW null`
+  // 로 되돌려준다 — 저장소에 이미 있는데 이 경로만 쓰지 않았다.
+  //
+  // 현금 하나로는 「거래로 번 돈」을 **구할 수 없다.** 그래서 못 구하면
+  // 숫자를 적지 않는다 — 0% 도 아니다.
+
+  test('★★ 증거금이 묶인 것을 손실로 적지 않는다', () => {
+    const row = { id: 'c1', status: 'RUNNING', initial_equity: 10000,
+      target_equity: 12000, failure_equity: 8000 };
+    // 현금 7,000 (증거금 3,000 묶임) · 거래 손익 0 · 총자산 10,000
+    const v = challengeView(row, 7000, { realizedPnl: 0, unrealizedPnl: 0, totalEquity: 10000 });
+    eq(v.returnPct, 0);
+    eq(v.returnPctReason, '');
+  });
+
+  test('★★ 충전을 수익으로 적지 않는다 (#592 의 +512.58%)', () => {
+    const row = { id: 'c1', status: 'RUNNING', initial_equity: 10000,
+      target_equity: 12000, failure_equity: 8000 };
+    const v = challengeView(row, 61258.32,
+      { realizedPnl: 0, unrealizedPnl: 0, totalEquity: 61258.32 });
+    eq(v.returnPct, null);
+    assert(v.returnPctReason.includes('입출금'),
+      `왜 계산 못 했는지 적지 않았다: ${v.returnPctReason}`);
+  });
+
+  test('★ 실제로 번 것은 그대로 적는다 (대조군 — 막기만 하지 않는다)', () => {
+    const row = { id: 'c1', status: 'RUNNING', initial_equity: 10000,
+      target_equity: 12000, failure_equity: 8000 };
+    const v = challengeView(row, 11000,
+      { realizedPnl: 1000, unrealizedPnl: 0, totalEquity: 11000 });
+    eq(v.returnPct, 10);
+    const loss = challengeView(row, 9000,
+      { realizedPnl: -1000, unrealizedPnl: 0, totalEquity: 9000 });
+    eq(loss.returnPct, -10);
+  });
+
+  test('★★ 손익을 못 읽으면 0% 가 아니라 null 이다', () => {
+    const row = { id: 'c1', status: 'RUNNING', initial_equity: 10000,
+      target_equity: 12000, failure_equity: 8000 };
+    // 미실현을 못 구했다
+    const u = challengeView(row, 11000,
+      { realizedPnl: 1000, unrealizedPnl: null, totalEquity: 11000 });
+    eq(u.returnPct, null);
+    assert(u.returnPctReason.length > 0, '이유를 적지 않았다');
+    // 실현이 쓰레기 문자열이다
+    const g = challengeView(row, 11000,
+      { realizedPnl: 'n/a' as any, unrealizedPnl: 0, totalEquity: 11000 });
+    eq(g.returnPct, null);
+  });
+
+  test('★★ 손익 몫 자체를 못 받으면 현금으로 지어내지 않는다', () => {
+    const row = { id: 'c1', status: 'RUNNING', initial_equity: 10000,
+      target_equity: 12000, failure_equity: 8000 };
+    // 세 번째 인자가 없다 — 예전 호출 모양
+    const v = challengeView(row, 61258.32);
+    eq(v.returnPct, null);
+    assert(v.returnPctReason.length > 0,
+      '현금만 있는데 이유 없이 비워 뒀다');
+    // 잔고도 못 읽은 경우는 전부터 null 이었다 — 그대로다
+    eq(challengeView(row, null).returnPct, null);
+  });
+
+  test('★ 수익률 말고 나머지 칸은 그대로다 (회귀 없음)', () => {
+    const row = { id: 'c1', status: 'RUNNING', initial_equity: 10000,
+      target_equity: 12000, failure_equity: 8000, close_intent: null,
+      terminal_status: null, starts_at: 's', ends_at: 'e', closed_at: null };
+    const v = challengeView(row, 11000, { realizedPnl: 1000, unrealizedPnl: 0, totalEquity: 11000 });
+    eq(v.id, 'c1');
+    eq(v.status, 'RUNNING');
+    eq(v.initialEquity, 10000);
+    eq(v.targetEquity, 12000);
+    eq(v.failureEquity, 8000);
+    eq(v.balance, 11000);
+    eq(v.ordersAllowed, true);
+    eq((v as any).accountId, undefined);   // 계좌 id 는 여전히 안 나간다
+  });
+
+
+  // ══ ⑨ 배선 — 라우트가 실제로 그 몫을 넘기는가 ══
+  //
+  // ⑧은 `challengeView` 단독 판정을 묶는다. 판정을 고쳐 놓고 라우트가 몫을
+  // 안 넘기면 화면은 **언제나 「계산 불가」**가 된다 — 만들어 놓고 배선을 안
+  // 한 꼴이다. 그래서 실제 라우트 핸들러를 가짜 DB에 붙여 부른다(복제 아님).
+
+  /** 표마다 다른 답을 주는 가짜 DB로 목록 라우트를 부른다 */
+  async function hitListTables(tables: Record<string, { data: unknown; error: unknown }>) {
+    const serverPath = require.resolve('../supabase/server');
+    const adminPath = require.resolve('../supabase/admin');
+    const routePath = require.resolve('../../app/api/paper/challenge/route');
+    const prevServer = require.cache[serverPath];
+    const prevAdmin = require.cache[adminPath];
+    const seen: string[] = [];
+
+    const fake = {
+      from: (table: string) => {
+        seen.push(table);
+        const res = tables[table] ?? { data: [], error: null };
+        // **모든 메서드가 체인이면서 await 된다.** 실제 Supabase 빌더가 그렇다.
+        // `.in()`을 종단으로 만들면 `.in(...).eq('status','open')`이 Promise에서
+        // 죽어 **제품 결함처럼 보이는 가짜 실패**가 난다 (여기서 당했다).
+        const q: any = {
+          select: () => q, eq: () => q, order: () => q, in: () => q,
+          limit: () => q, maybeSingle: () => Promise.resolve(res),
+          then: (ok: any, no: any) => Promise.resolve(res).then(ok, no),
+        };
+        return q;
+      },
+      rpc: async (name: string) => ({ data: null, error: { message: `부르면 안 된다: ${name}` } }),
+    };
+    require.cache[serverPath] = {
+      id: serverPath, filename: serverPath, loaded: true, exports: {
+        getSupabaseAdmin: () => fake,
+        resolveUserId: async () => 'u-1',
+        getUserIdFromRequest: async () => 'u-1',
+        serviceRoleKeyRole: () => 'service_role',
+      },
+    } as any;
+    delete require.cache[adminPath];
+    delete require.cache[routePath];
+    try {
+      const GET = require(routePath).GET;
+      const res = await GET({ headers: { get: () => 'x' } } as any);
+      return { json: await res.json(), status: res.status, seen };
+    } finally {
+      if (prevServer) require.cache[serverPath] = prevServer; else delete require.cache[serverPath];
+      if (prevAdmin) require.cache[adminPath] = prevAdmin; else delete require.cache[adminPath];
+      delete require.cache[routePath];
+    }
+  }
+
+  const chalRow = {
+    id: 'c1', paper_account_id: 'a1', status: 'RUNNING', close_intent: null,
+    terminal_status: null, initial_equity: 10000, target_equity: 12000,
+    failure_equity: 8000, starts_at: 's', ends_at: 'e', closed_at: null,
+  };
+
+  test('★★ 배선: 충전만 한 계좌에 라우트가 수익률을 적지 않는다', async () => {
+    const r = await hitListTables({
+      paper_challenges: { data: [chalRow], error: null },
+      // 현금 61,258.32 · 누적 실현 0 · 열린 포지션 없음 = 51,258.32 충전
+      paper_accounts: { data: [{ id: 'a1', balance: 61258.32, initial_balance: 10000, total_pnl: 0 }], error: null },
+      paper_positions: { data: [], error: null },
+    });
+    eq(r.json.ok, true);
+    const c = r.json.challenges[0];
+    eq(c.returnPct, null, '충전을 수익으로 적었다');
+    assert(String(c.returnPctReason).includes('입출금'),
+      `이유를 적지 않았다: ${c.returnPctReason}`);
+    eq(c.balance, 61258.32);   // 잔고 자체는 그대로 보여 준다
+    assert(r.seen.includes('paper_positions'), '포지션을 읽지 않았다');
+  });
+
+  test('★★ 배선: 실제로 번 계좌는 라우트가 수익률을 적는다 (대조군)', async () => {
+    const r = await hitListTables({
+      paper_challenges: { data: [chalRow], error: null },
+      paper_accounts: { data: [{ id: 'a1', balance: 11000, initial_balance: 10000, total_pnl: 1000 }], error: null },
+      paper_positions: { data: [], error: null },
+    });
+    const c = r.json.challenges[0];
+    eq(c.returnPct, 10);
+    eq(c.returnPctReason, '');
+  });
+
+  test('★★ 배선: 포지션 조회가 실패하면 0건으로 읽지 않는다', async () => {
+    const r = await hitListTables({
+      paper_challenges: { data: [chalRow], error: null },
+      paper_accounts: { data: [{ id: 'a1', balance: 11000, initial_balance: 10000, total_pnl: 1000 }], error: null },
+      paper_positions: { data: null, error: { message: 'boom' } },
+    });
+    const c = r.json.challenges[0];
+    // 포지션을 못 읽었으면 평가손익을 모른다 — 수익률을 적지 않는다
+    eq(c.returnPct, null);
+    assert(String(c.returnPctReason).length > 0, '이유를 적지 않았다');
+  });
+
+  test('★★ 배선: 계좌 줄을 못 읽으면 수익률이 null 이다', async () => {
+    const r = await hitListTables({
+      paper_challenges: { data: [chalRow], error: null },
+      paper_accounts: { data: null, error: { message: 'boom' } },
+      paper_positions: { data: [], error: null },
+    });
+    const c = r.json.challenges[0];
+    eq(c.balance, null);        // 전부터 null 이었다
+    eq(c.returnPct, null);
+    assert(String(c.returnPctReason).length > 0, '이유를 적지 않았다');
   });
 
 }

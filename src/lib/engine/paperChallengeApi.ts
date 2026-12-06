@@ -22,6 +22,10 @@
 // 적어 둔다.
 
 /** `083`의 `paper_challenges_equity_chk` · `paper_challenges_period_chk`와 같은 규칙이다. */
+// **상대경로여야 한다.** 값 import 는 런타임 require 를 만들고, 이 저장소의
+// 하네스·`scripts/test-paper-runtime.mjs` 는 `@/` 별칭을 바꿔 주지 않는다.
+import { paperReturnVerdict } from '../portfolio/paperAccount';
+
 export interface ChallengeCreateParams {
   initialEquity: number;
   targetEquity: number;
@@ -202,8 +206,13 @@ export interface ChallengeView {
   closedAt: string | null;
   /** **못 읽으면 null이다 — 0으로 적지 않는다.** 0은 "전액을 잃었다"로 읽힌다 */
   balance: number | null;
-  /** 잔고를 모르면 null */
+  /**
+   * **거래로 번 돈 기준 수익률.** 못 구하면 null이고 `returnPctReason`이
+   * 왜인지 적는다 — 0% 로 적지 않는다.
+   */
   returnPct: number | null;
+  /** `returnPct`가 null인 이유. 구했으면 빈 문자열 */
+  returnPctReason: string;
   /** 지금 주문을 받는가 (RUNNING만) */
   ordersAllowed: boolean;
 }
@@ -220,9 +229,45 @@ function maybeNum(v: any): number | null {
  * **계좌 id를 내보내지 않는다.** 밖으로 나가면 다음 요청이 그 값을 다시
  * 보내게 되고, 그 순간 `challengeId` 하나만 받는다는 계약이 깨진다.
  */
-export function challengeView(row: any, balance: number | null): ChallengeView {
+export function challengeView(
+  row: any,
+  balance: number | null,
+  /**
+   * 「거래로 번 돈」을 구할 몫. **없으면 수익률을 적지 않는다.**
+   *
+   * 예전에는 이 인자가 없었고 수익률을 `(balance − initial_equity) / initial_equity`
+   * 로 냈다. `balance`는 **현금**이지 총자산이 아니다. 그래서 거래로 번 돈이
+   * 0인데도 숫자가 나왔다 (기준 main `42e1ee90` 실측):
+   *
+   *   포지션을 열어 증거금 3,000이 묶였다  →  **−30%**   (잃은 것이 없다)
+   *   51,258.32를 충전했다                →  **+512.58%** (번 것이 없다)
+   *
+   * 뒤의 수치가 이슈 #592의 제목에 적힌 그 숫자다. 판정은 지어내지 않고
+   * `paperReturnVerdict` 하나에 맡긴다 — 모의 장부 쪽이 이미 쓰는 정본이고,
+   * 입출금이 섞였으면 숫자 대신 이유를 돌려준다.
+   */
+  pnl?: {
+    realizedPnl: number | string | null | undefined;
+    unrealizedPnl: number | string | null | undefined;
+    totalEquity: number | string | null | undefined;
+  },
+): ChallengeView {
   const initial = Number(row?.initial_equity);
   const bal = maybeNum(balance);
+  // 현금 하나로는 거래 손익을 **구할 수 없다.** 몫을 못 받았으면 그대로 적는다.
+  const ret = pnl == null
+    ? { returnPct: null as number | null,
+        reason: '수익률 계산 불가 — 실현·미실현손익을 받지 못했습니다'
+          + ' (현금 잔고만으로는 충전·증거금과 거래 손익을 구분할 수 없습니다)' }
+    : (() => {
+        const v = paperReturnVerdict({
+          initialBalance: row?.initial_equity,
+          totalEquity: pnl.totalEquity,
+          realizedPnl: pnl.realizedPnl,
+          unrealizedPnl: pnl.unrealizedPnl,
+        });
+        return { returnPct: v.returnPct, reason: v.reason };
+      })();
   return {
     id: String(row?.id ?? ''),
     status: String(row?.status ?? ''),
@@ -235,9 +280,8 @@ export function challengeView(row: any, balance: number | null): ChallengeView {
     endsAt: row?.ends_at != null ? String(row.ends_at) : null,
     closedAt: row?.closed_at != null ? String(row.closed_at) : null,
     balance: bal,
-    returnPct: bal != null && Number.isFinite(initial) && initial > 0
-      ? ((bal - initial) / initial) * 100
-      : null,
+    returnPct: ret.returnPct,
+    returnPctReason: ret.reason,
     ordersAllowed: String(row?.status ?? '') === 'RUNNING',
   };
 }

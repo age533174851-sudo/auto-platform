@@ -22,6 +22,9 @@ import { paperEventTimeNow } from '@/lib/engine/paperEventTime';
 import {
   parseChallengeCreate, challengeCreateRejected, challengeEndsAt, challengeView,
 } from '@/lib/engine/paperChallengeApi';
+import {
+  challengePnlOf, CHALLENGE_ACCOUNT_COLS, CHALLENGE_POSITION_COLS,
+} from '@/lib/engine/paperChallengePnl';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -47,6 +50,42 @@ async function balancesOf(sb: any, accountIds: string[]): Promise<Map<string, nu
       if (r?.id && Number.isFinite(v)) out.set(String(r.id), v);
     }
   } catch { /* 못 읽었다 — 비워 둔다 */ }
+  return out;
+}
+
+/**
+ * 계좌 줄과 그 계좌의 열린 포지션을 읽는다 — **수익률을 적으려면 현금만으로는
+ * 모자란다.** 못 읽은 계좌는 맵에 넣지 않으므로 `challengeView`가 수익률 대신
+ * 이유를 적는다 (0% 로 적지 않는다).
+ */
+async function pnlPiecesOf(sb: any, accountIds: string[]): Promise<Map<string, any>> {
+  const out = new Map<string, any>();
+  if (!accountIds.length) return out;
+  let accounts: any[] = [];
+  try {
+    const { data, error } = await (sb as any).from('paper_accounts')
+      .select(CHALLENGE_ACCOUNT_COLS).in('id', accountIds);
+    if (error || !Array.isArray(data)) return out;   // 못 읽었다 — 비워 둔다
+    accounts = data;
+  } catch { return out; }
+
+  // 포지션 조회가 실패하면 **0건으로 읽지 않는다.** 비워 두면 계좌 전체가
+  // 맵에서 빠져 수익률이 「계산 불가」가 된다 — 지어낸 숫자보다 맞다.
+  let positions: any[] | null = null;
+  try {
+    const { data, error } = await (sb as any).from('paper_positions')
+      .select(CHALLENGE_POSITION_COLS).in('paper_account_id', accountIds)
+      .eq('status', 'open');
+    if (!error && Array.isArray(data)) positions = data;
+  } catch { positions = null; }
+  if (positions == null) return out;
+
+  for (const a of accounts) {
+    if (a?.id == null) continue;
+    const mine = positions.filter((p: any) => String(p?.paper_account_id ?? '') === String(a.id));
+    const pieces = challengePnlOf(a, mine);
+    if (pieces) out.set(String(a.id), pieces);
+  }
   return out;
 }
 
@@ -81,12 +120,18 @@ export async function GET(req: NextRequest) {
   }
 
   const rows = data;
-  const bal = await balancesOf(sb, rows.map((r: any) => String(r.paper_account_id)));
+  const ids = rows.map((r: any) => String(r.paper_account_id));
+  const bal = await balancesOf(sb, ids);
+  const pnl = await pnlPiecesOf(sb, ids);
 
   return NextResponse.json({
     ok: true,
-    challenges: rows.map((r: any) => challengeView(r,
-      bal.has(String(r.paper_account_id)) ? bal.get(String(r.paper_account_id)) as number : null)),
+    challenges: rows.map((r: any) => challengeView(
+      r,
+      bal.has(String(r.paper_account_id)) ? bal.get(String(r.paper_account_id)) as number : null,
+      // **못 읽었으면 넘기지 않는다.** `challengeView`가 수익률 대신
+      // 왜 못 구했는지를 적는다 — 0% 로 적지 않는다.
+      pnl.get(String(r.paper_account_id)))),
   }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
