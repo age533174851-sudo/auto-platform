@@ -20,7 +20,7 @@ import {
   calcStreak, calcTrRatio,
 } from './engine';
 import type { StrategyCondition } from '@/lib/strategies/types';
-import { INDICATOR_LABEL, OPERATOR_LABEL } from '@/lib/strategies/types';
+import { INDICATOR_LABEL, OPERATOR_LABEL, chosenOperator } from '@/lib/strategies/types';
 
 // ── 시계열 고정구 ────────────────────────────────────────────
 // 난수를 안 쓴다. 시험이 돌 때마다 다른 수가 나오면 빨간 줄을 재현할 수 없다.
@@ -639,4 +639,113 @@ export function runAutotradeEngineTests() {
     eq(evaluateCondition(cond({ indicator: 'ATR', operator: '>=', value: 0 }), snap).verdict, 'PASS');
     eq(evaluateCondition(cond({ indicator: 'ATR' }), snap).verdict, 'UNSUPPORTED');
   });
+
+  // ══ ⑨ 사용자가 고른 연산자가 **두 자리**에 저장된다 ══
+  //
+  // 빌더의 연산자 드롭다운은 `golden_cross` · `dead_cross` ·
+  // `volume_surge` · `volatility_spike` 네 개를 `signal` 에 적고
+  // `operator` 를 비운다. 자연어 해석기(`api/strategies/parse/route.ts`)는
+  // 같은 뜻을 `operator` 에 적는다.
+  //
+  // 기준 SHA `a4818eac`(main) 와 이 PR 의 `c6ccb5cf` 에서 직접 재서:
+  //
+  //   거래량이 평균의 **1.64배**인 봉에서 「거래량 급증」 조건은
+  //     빌더로 만들면  → `signal` 이 안 읽혀 기본값 1.5배 → **통과**
+  //     자연어로 만들면 → 2배 기준                → **미달**
+  //
+  //   같은 선택인데 어느 화면에서 만들었는지에 따라 진입이 갈렸다.
+  //   사용자가 고른 것은 「급증」 하나뿐이다.
+  //
+  //   「변동성 확대」는 더 심했다 — `operator` 자리에 적는 쓰는 곳이 하나도
+  //   없어서 빌더에서 고르면 **영원히 UNSUPPORTED** 였다. 분기를 넣어
+  //   놓고 배선을 안 한 것이다.
+  //
+  // 분기마다 두 자리를 기억하게 하지 않는다. `chosenOperator` 하나만 본다.
+
+  /** 저장 행에는 타입에 없는 값도 들어온다 — 빈 문자열이 그렇다 */
+  const rawCond = (c: Record<string, unknown>) => c as unknown as StrategyCondition;
+
+  /** 거래량이 평균의 1.64배 — 1.5배 기본값은 통과, 2배(급증)는 미달인 자리 */
+  function surge164() {
+    const closes  = mono(40, 0.1);
+    const volumes = Array.from({ length: 40 }, () => 1000);
+    volumes[volumes.length - 1] = 1700;
+    return buildSnapshot(closes, volumes,
+      closes.map(c => c + 0.05), closes.map(c => c - 0.05));
+  }
+
+  test('★ chosenOperator 는 두 자리를 한 답으로 합친다', () => {
+    eq(chosenOperator(cond({ operator: 'volume_surge' })), 'volume_surge');
+    eq(chosenOperator(cond({ signal: 'volume_surge' })), 'volume_surge');
+    eq(chosenOperator(cond({ operator: '>=' })), '>=');
+    eq(chosenOperator(cond({})), undefined);
+    // 빈 문자열은 "고르지 않았다"다 — `noOp` 과 같은 뜻으로 둔다.
+    // `??` 로 짜면 빈 `signal` 이 뒤 자리를 가려서 사용자가 고른 `>=` 가
+    // 사라진다. 그 경로를 여기서 묶어 둔다.
+    eq(chosenOperator(rawCond({ operator: '' })), undefined);
+    eq(chosenOperator(rawCond({ signal: '', operator: '>=' })), '>=');
+    // 엔진이 교차 연산자에 쓰던 우선순위(signal 먼저)를 바꾸지 않는다
+    eq(chosenOperator(cond({ signal: 'golden_cross', operator: '>=' })), 'golden_cross');
+  });
+
+  test('★ 거래량 급증은 어느 화면에서 만들어도 같은 기준이다', () => {
+    const snap = surge164();
+    const ratio = snap.volume! / snap.volumeAvg!;
+    assert(ratio > 1.5 && ratio < 2,
+      `1.5 와 2 를 가르는 자리가 아니면 이 시험은 아무것도 안 본다: ${ratio}`);
+
+    const byParser  = evaluateCondition(cond({ indicator: 'Volume', operator: 'volume_surge' }), snap);
+    const byBuilder = evaluateCondition(cond({ indicator: 'Volume', signal:   'volume_surge' }), snap);
+
+    // 빌더로 만든 쪽이 1.5배 기본값으로 통과하던 것이 고장이었다
+    eq(byBuilder.expected, '평균 대비 ≥ 2배');
+    eq(byBuilder.verdict, 'FAIL');
+    // 그리고 두 저장 모양의 판정이 **글자까지** 같아야 한다
+    eq(byBuilder.verdict,  byParser.verdict);
+    eq(byBuilder.expected, byParser.expected);
+    eq(byBuilder.current,  byParser.current);
+  });
+
+  test('★ 급증 기준을 넘으면 두 모양 다 통과한다 — 기준만 올린 게 아니다', () => {
+    const closes  = mono(40, 0.1);
+    const volumes = Array.from({ length: 40 }, () => 1000);
+    volumes[volumes.length - 1] = 5000;
+    const snap = buildSnapshot(closes, volumes,
+      closes.map(c => c + 0.05), closes.map(c => c - 0.05));
+    eq(evaluateCondition(cond({ indicator: 'Volume', signal:   'volume_surge' }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'Volume', operator: 'volume_surge' }), snap).verdict, 'PASS');
+  });
+
+  test('★ 변동성 확대를 빌더에서 고르면 실제로 판정된다', () => {
+    const w = spikeBars(5);
+    const snap = buildSnapshot(w.closes, vols(40), w.highs, w.lows);
+    const byBuilder = evaluateCondition(cond({ indicator: 'ATR', signal: 'volatility_spike' }), snap);
+    // 고치기 전에는 UNSUPPORTED 였다 — 쓸 데가 없는 분기였다
+    eq(byBuilder.verdict, 'PASS');
+    const byOperator = evaluateCondition(cond({ indicator: 'ATR', operator: 'volatility_spike' }), snap);
+    eq(byBuilder.verdict,  byOperator.verdict);
+    eq(byBuilder.expected, byOperator.expected);
+    eq(byBuilder.current,  byOperator.current);
+    // 평범한 봉은 빌더 모양에서도 통과가 아니다 (통과로 열어 준 게 아니다)
+    const calmC = mono(40, 0.1);
+    const calm = buildSnapshot(calmC, vols(40), calmC.map(c => c + 0.05), calmC.map(c => c - 0.05));
+    eq(evaluateCondition(cond({ indicator: 'ATR', signal: 'volatility_spike' }), calm).verdict, 'FAIL');
+  });
+
+  test('★ 다른 조건의 판정은 하나도 안 바뀐다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    // 비교 연산자는 `operator` 자리만 쓴다 — 건드리지 않았다
+    eq(evaluateCondition(cond({ indicator: 'RSI', operator: '>=', value: 0 }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'ATR', operator: '>=', value: 0 }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'ATR' }), snap).verdict, 'UNSUPPORTED');
+    // 교차 연산자는 두 자리 다 전부터 읽혔다 — 그대로다
+    const gcSig = evaluateCondition(cond({ indicator: 'MACD', signal:   'golden_cross' }), snap);
+    const gcOp  = evaluateCondition(cond({ indicator: 'MACD', operator: 'golden_cross' }), snap);
+    eq(gcSig.verdict, gcOp.verdict);
+    // Volume 에 엉뚱한 연산자를 넣은 조건의 판정도 전과 같다 (넓히지 않았다)
+    const volGc = evaluateCondition(cond({ indicator: 'Volume', signal: 'golden_cross' }), surge164());
+    eq(volGc.expected, '평균 대비 ≥ 1.5배');
+  });
+
 }

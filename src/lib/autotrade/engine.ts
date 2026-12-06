@@ -36,6 +36,7 @@
 //    이제 **모르면 모른다고 한다**(`UNSUPPORTED`).
 
 import type { StrategyCondition } from '@/lib/strategies/types';
+import { chosenOperator } from '@/lib/strategies/types';
 import type { IndicatorSnapshot, ConditionEvalResult } from './types';
 // 일목균형표 선 계산은 `src/lib/market/index.ts`에 이미 있었다. 한 벌 더
 // 쓰지 않고 그것을 부른다 — `CLAUDE.md`: "로직을 복제하지 말고 같은
@@ -444,10 +445,16 @@ export function evaluateCondition(
   cond: StrategyCondition,
   snap: IndicatorSnapshot,
 ): ConditionEvalResult {
-  const { indicator, operator, value, signal } = cond;
+  const { indicator, operator, value } = cond;
   // 화면은 '골든크로스'를 연산자 칸에도, signal 칸에도 넣을 수 있다.
   // 한쪽만 보면 같은 전략이 고른 자리에 따라 다르게 돈다.
-  const cross = signal ?? operator;
+  //
+  // 그 합치는 판단을 여기서 짓지 않는다 — `chosenOperator` 가 정본이다.
+  // 교차 연산자만 합쳐 뒀던 것이 이 고장의 원인이었다: `volume_surge` 와
+  // `volatility_spike` 도 빌더가 `signal` 에 적는데 아래 분기들이
+  // `operator` 만 봤다. **새 연산자를 읽는 분기는 `picked` 를 쓴다.**
+  const picked = chosenOperator(cond);
+  const cross = picked;
   const num = (fallback: number) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
 
   // RSI
@@ -634,7 +641,7 @@ export function evaluateCondition(
     // ATR 자체와 비교하게 하지 않는다. ATR 은 종목마다 자릿수가 달라서
     // 사용자가 값을 정할 수 없다(아래 `noOp` 주석과 같은 이유다). 배수는
     // 종목이 달라도 뜻이 같다 — `Volume` 의 `volume_surge` 와 같은 꼴이다.
-    if (operator === 'volatility_spike') {
+    if (picked === 'volatility_spike') {
       if (snap.trRatio == null) {
         return missing('ATR',
           '변동성 배수는 고가·저가가 있어야 합니다 — 종가 근사 ATR 을 분모로 쓰면 갭을 못 본 분모가 되어 배수가 부풀어 오릅니다');
@@ -669,7 +676,7 @@ export function evaluateCondition(
     }
     const ratio = snap.volume / snap.volumeAvg;
     const current = `${ratio.toFixed(2)}배`;
-    if (operator === 'volume_surge') return ok('Volume', ratio >= 2, current, '평균 대비 ≥ 2배');
+    if (picked === 'volume_surge') return ok('Volume', ratio >= 2, current, '평균 대비 ≥ 2배');
     if (noOp(operator)) return ok('Volume', ratio >= 1.5, current, '평균 대비 ≥ 1.5배');
     return compared('Volume', ratio, operator, num(2), current, `평균 대비 ${operator}`);
   }
