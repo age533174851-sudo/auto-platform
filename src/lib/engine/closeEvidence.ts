@@ -169,8 +169,15 @@ export function readPositions(
   return { ok: true, found, amount, unreadableRows, error: null };
 }
 
-/** 빈 값·boolean·배열을 0으로 접지 않고 부호 있는 십진 수량만 읽는다. */
-function positionAmountOrNull(raw: unknown): number | null {
+/**
+ * 빈 값·boolean·배열을 0으로 접지 않고 부호 있는 십진 수량만 읽는다.
+ *
+ * **공개한 이유.** `/api/strategies/combined` 이 포지션 수량을
+ * `Number(p.amount) || 0` 으로 읽고 있었다 — 못 읽은 줄이 0 이 되어
+ * 헤지 상태가 "유지되고 있습니다" 로 나왔다. 같은 판정을 두 벌로
+ * 만들지 않도록 이 한 곳을 쓰게 한다.
+ */
+export function positionAmountOrNull(raw: unknown): number | null {
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
   if (typeof raw !== 'string') return null;
   const text = raw.trim();

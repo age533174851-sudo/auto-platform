@@ -14,11 +14,13 @@ import { readSpotHeld } from '@/lib/markets/wallets';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/server';
 import {
   planCombined, checkHedgeHealth, estimateFundingCost,
+  readSymbolPositions, hedgeIntentOf,
   COMBINED_IDS, COMBINED_LABEL,
   type CombinedStrategyId, type CombinedContext,
 } from '@/lib/strategies/combined';
-import { computeCostBasis } from '@/lib/markets/costBasis';
+import { computeCostBasis, unrealizedPnl } from '@/lib/markets/costBasis';
 import { rsiLast } from '@/lib/strategies/spotStrategies';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -37,6 +39,26 @@ export async function GET(req: NextRequest) {
 
   const sb = getSupabaseAdmin();
   if (!sb) return NextResponse.json({ error: 'supabase_not_configured' }, { status: 503 });
+
+  // 생략한 설정에만 기존 기본값을 쓴다. 명시한 값을 못 읽었는데 0/2/30으로
+  // 바꾸면 다른 의도로 헤지를 '유지'라고 적거나 다른 계획을 만들게 된다.
+  // 수치 판정은 포지션과 같은 정본을 재사용하며 범위·배율 정책은 바꾸지 않는다.
+  const defaults = { exposure: 0, leverage: 2, holdDays: 30 } as const;
+  const queryNumbers: Record<keyof typeof defaults, number> = { ...defaults };
+  const unreadable: string[] = [];
+  for (const key of Object.keys(defaults) as Array<keyof typeof defaults>) {
+    const raw = req.nextUrl.searchParams.get(key);
+    if (raw == null) continue;
+    const value = positionAmountOrNull(raw);
+    if (value == null) unreadable.push(key);
+    else queryNumbers[key] = value;
+  }
+  if (unreadable.length) {
+    return NextResponse.json({
+      error: 'invalid_query_number', fields: unreadable,
+      message: '명시한 숫자 입력을 읽지 못했습니다 — 기본값으로 대신 평가하지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
 
   const symbol = String(req.nextUrl.searchParams.get('symbol') || 'BTCUSDT')
     .toUpperCase().replace('/', '');
@@ -63,9 +85,21 @@ export async function GET(req: NextRequest) {
   // "선물 없음 → 전량 숏"처럼 정반대 계획이 나온다.
   let spotQty: number | null = null;
   let spotAvgPrice: number | null = null;
+  /**
+   * 현물 평가손익. **평균가나 현재가를 모르면 null이다.**
+   *
+   * `costBasis.unrealizedPnl` 을 여기서 처음 부른다. 그 함수는 이미
+   * fail-closed 로 쓰여 있었는데 **아무도 부르지 않았다** — 이 저장소가
+   * 세는 고장 ① "만들어 놓고 배선을 안 함" 이다. `check-wiring.mjs` 가
+   * 그것을 잡았다(그 전까지는 이 파일에 우연히 `p.unrealizedPnl` 이라는
+   * 글자가 있어서 살아 있는 것으로 보였다).
+   */
+  let spotPnl: { pnl: number; pct: number } | null = null;
   let futuresQty: number | null = null;
   let futuresPnlUsd: number | null = null;
   let futuresMarginUsd: number | null = null;
+  /** 선물 포지션을 왜 못 읽었는지. 읽었으면 null — 화면이 0으로 오해하지 않게 */
+  let futuresUnreadableReason: string | null = null;
 
   if (connectionId) {
     const { data: conn } = await (sb.from('exchange_connections') as any)
@@ -86,25 +120,33 @@ export async function GET(req: NextRequest) {
         spotQty = readSpotHeld(balances, base).qty;
 
         const raw = await bn.getSpotTrades(apiKey, secret, symbol, 500, testnet);
-        spotAvgPrice = computeCostBasis(
+        const basis = computeCostBasis(
           raw.map((t: any) => ({
             time: Number(t.time) || 0,
             isBuyer: !!t.isBuyer, qty: Number(t.qty), price: Number(t.price),
             commission: Number(t.commission), commissionAsset: String(t.commissionAsset || ''),
             baseAsset: base,
           })).sort((a, b) => a.time - b.time),
-        ).avgPrice;
+        );
+        spotAvgPrice = basis.avgPrice;
+        // **평가손익 판정을 여기서 새로 적지 않는다.** 정본이 이미 있고,
+        // 평균가나 현재가를 모르면 null을 돌려준다.
+        spotPnl = unrealizedPnl(basis, price);
       } catch { /* null 유지 */ }
 
       try {
         const bf = await import('@/lib/exchanges/binanceFutures');
         const pos: any = await bf.getFuturesPositions(apiKey, secret, testnet);
-        if (pos?.success) {
-          const mine = (pos.positions as any[]).filter(p => String(p.symbol) === symbol);
-          futuresQty = mine.reduce((s, p) => s + (Number(p.amount) || 0), 0);
-          futuresPnlUsd = mine.reduce(
-            (s, p) => s + (Number(p.unrealizedPnl ?? p.unRealizedProfit) || 0), 0);
-        }
+        // **판정을 여기서 새로 적지 않는다.** 예전 두 줄은 수량·손익을
+        // 숫자 변환 뒤 0 으로 떨어뜨렸다 — 못 읽은 줄이 0 이 되어 위
+        // 머리말이 경고한 "선물 없음 → 전량 숏" 이 그대로 나왔다.
+        // 실측(2026-12-05): 완전 헤지 상태에서 `amount` 만 못 읽게 두면
+        // `INTACT "헤지가 유지되고 있습니다"` 가 나왔다.
+        // 사유는 `readSymbolPositions` 가 문장으로 준다.
+        const fr = readSymbolPositions(pos, symbol);
+        futuresQty = fr.qty;
+        futuresPnlUsd = fr.pnlUsd;
+        futuresUnreadableReason = fr.reason || null;
         const bal: any = await bf.getFuturesBalance(apiKey, secret, testnet);
         if (bal?.success) {
           const v = Number(bal.available ?? bal.availableBalance);
@@ -122,11 +164,13 @@ export async function GET(req: NextRequest) {
   const only = req.nextUrl.searchParams.get('strategy') as CombinedStrategyId | null;
   const ids = only && COMBINED_IDS.includes(only) ? [only] : COMBINED_IDS;
 
+  const exposureRatio = queryNumbers.exposure;
+
   const plans = ids.map(id => {
     const p = planCombined(id, ctx, {
-      targetExposureRatio: Number(req.nextUrl.searchParams.get('exposure') ?? 0),
-      leverage: Number(req.nextUrl.searchParams.get('leverage') ?? 2),
-      holdDays: Number(req.nextUrl.searchParams.get('holdDays') ?? 30),
+      targetExposureRatio: exposureRatio,
+      leverage: queryNumbers.leverage,
+      holdDays: queryNumbers.holdDays,
     });
     return {
       id, label: COMBINED_LABEL[id],
@@ -136,8 +180,16 @@ export async function GET(req: NextRequest) {
     };
   });
 
-  // 지금 헤지가 살아 있는가 — 계획과 별개로 항상 본다
-  const health = checkHedgeHealth(spotQty, futuresQty, spotQty ?? 0);
+  // 지금 헤지가 살아 있는가 — 계획과 별개로 항상 본다.
+  //
+  // **의도한 순노출을 `spotQty` 로 넘기면 판정이 양방향으로 뒤집힌다.**
+  // 실측(2026-12-05, 현물 1.0):
+  //   완전 헤지(순 0)      → 의도 1.0 이라 `BROKEN "헤지가 깨졌습니다"`
+  //   선물 다리 소멸(순 1.0) → 의도 1.0 과 같아 `INTACT "유지되고 있습니다"`
+  // 즉 이 함수가 있는 이유인 "선물 다리가 사라졌습니다 — 지금 전액 노출
+  // 상태입니다" 경고가 한 번도 뜰 수 없었다. 정본 시험(`combined.test.ts`)이
+  // 쓰는 값은 처음부터 노출 비율 기준이다.
+  const health = checkHedgeHealth(spotQty, futuresQty, hedgeIntentOf(spotQty, exposureRatio));
   const notional = spotQty != null && price != null ? Math.abs(spotQty) * price : 0;
   const funding = estimateFundingCost(fundingPct, notional, 30, 'SHORT');
 
@@ -145,8 +197,12 @@ export async function GET(req: NextRequest) {
     ok: true,
     symbol, price,
     spotQty, spotAvgPrice, futuresQty, futuresPnlUsd, futuresMarginUsd,
+    /** 현물 평가손익 — 평균가·현재가 중 하나라도 모르면 null이다 */
+    spotPnl,
     fundingPct, overheatScore,
     positionsReadable: spotQty != null && futuresQty != null,
+    /** 선물 포지션을 못 읽은 사유 — 화면이 "포지션 없음"으로 적지 않게 */
+    futuresUnreadableReason,
     netExposure: spotQty != null && futuresQty != null ? spotQty + futuresQty : null,
     hedgeHealth: health,
     fundingCost30d: funding,
