@@ -9,7 +9,10 @@
 //   · 자산을 모르면 낙폭·수익률은 null이다 (0을 넣으면 만점을 받는다)
 
 import { test, eq, assert, close } from '../../test/harness';
-import { aggregateStrategies, sharpeOf, paperRowToTrade, MIN_DAYS_FOR_SHARPE, type ClosedTrade } from './stats';
+import {
+  aggregateStrategies, sharpeOf, paperRowToTrade, MIN_DAYS_FOR_SHARPE, type ClosedTrade,
+  paperClosedRowView, paperClosedSummary,
+} from './stats';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -192,5 +195,60 @@ export function runStatsTests() {
     // 진짜 0은 관측이다 — 버리지 않는다.
     eq(paperRowToTrade({ strategy_id: 'a', realized_pnl: 0, closed_at: at })?.realizedPnl, 0);
     eq(paperRowToTrade({ strategy_id: 'a', realized_pnl: '0', closed_at: at })?.realizedPnl, 0);
+  });
+
+  console.log('[통계 — /api/paper/positions 최근 청산]');
+
+  const AT = new Date(NOW).toISOString();
+  const row = (realized_pnl: unknown, extra: Record<string, unknown> = {}) => ({
+    symbol: 'BTCUSDT', side: 'LONG', exit_reason: 'TP',
+    fill_price: 100, exit_price: 110, realized_pnl, pnl_pct: 10, closed_at: AT, ...extra,
+  });
+
+  test('최근 청산 줄: 손익을 못 읽었으면 0원(본전)이 아니라 null이다', () => {
+    // 화면(MockAutoTrade "최근 청산")은 null을 "확인 불가"로, 0을 "+0.00 USDT"로 그린다.
+    eq(paperClosedRowView(row(null)).realizedPnl, null);
+    eq(paperClosedRowView(row('')).realizedPnl, null);
+    eq(paperClosedRowView(row(undefined)).realizedPnl, null);
+    eq(paperClosedRowView(row('abc')).realizedPnl, null);
+    eq(paperClosedRowView(row(5, { pnl_pct: null })).pnlPct, null);
+    eq(paperClosedRowView(row(5, { exit_price: null })).exitPrice, null);
+    eq(paperClosedRowView(row(5, { fill_price: '' })).fillPrice, null);
+  });
+
+  test('최근 청산 줄: 읽힌 값은 그대로 — 진짜 0은 관측이다', () => {
+    const v = paperClosedRowView(row('0'));
+    eq(v.realizedPnl, 0);
+    eq(v.symbol, 'BTCUSDT');
+    eq(v.side, 'LONG');
+    eq(v.exitReason, 'TP');
+    eq(v.fillPrice, 100);
+    eq(v.exitPrice, 110);
+    eq(v.pnlPct, 10);
+    eq(v.closedAt, AT);
+    eq(paperClosedRowView(row(-3.5)).realizedPnl, -3.5);
+  });
+
+  test('요약: 손익을 못 읽은 줄이 있으면 합계·승률은 null — 0으로 세거나 패배로 세지 않는다', () => {
+    const s = paperClosedSummary([row(10), row(null), row(-4)]);
+    eq(s.closedCount, 3);
+    eq(s.unknownPnlCount, 1);
+    eq(s.totalPnl, null);
+    eq(s.winRate, null);
+  });
+
+  test('요약: 전부 읽히면 합계·승률을 낸다', () => {
+    const s = paperClosedSummary([row(10), row(0), row(-4), row('6')]);
+    eq(s.closedCount, 4);
+    eq(s.unknownPnlCount, 0);
+    eq(s.totalPnl, 12);
+    eq(s.winRate, 50);
+  });
+
+  test('요약: 청산이 없으면 합계 0 · 승률 null — 0건의 승률은 0%가 아니다', () => {
+    const s = paperClosedSummary([]);
+    eq(s.closedCount, 0);
+    eq(s.totalPnl, 0);
+    eq(s.winRate, null);
   });
 }
