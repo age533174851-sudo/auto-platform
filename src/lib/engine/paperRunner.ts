@@ -249,15 +249,58 @@ export function planEntry(i: EntryInput): RunnerAction {
   };
 }
 
-/** 환경변수에서 데모 설정을 읽는다 */
-export function readRunnerConfig(env: (k: string) => string | undefined): RunnerConfig {
+/** 적어 놨지만 쓰이지 못한 설정 한 건 */
+export interface UnusableRunnerKey {
+  /** 환경변수 이름. **값은 싣지 않는다** — 설정값은 로그에 남기지 않는다 */
+  key: string;
+  /** 대신 쓴 값 */
+  used: number;
+}
+
+export interface RunnerConfigRead {
+  cfg: RunnerConfig;
+  /**
+   * **비어 있지 않게 적었는데 쓰이지 못한** 키. 미설정은 여기 들어오지
+   * 않는다 — 안 적은 것과 잘못 적은 것은 다르다.
+   */
+  unusable: UnusableRunnerKey[];
+}
+
+/**
+ * 환경변수에서 데모 설정을 읽고, **쓰이지 못한 키를 함께 돌려준다.**
+ *
+ * 왜 따로 돌려주나
+ * ────────────────
+ * 규칙(`유한한 양수만`)은 그대로다. `PAPER_STOP_PCT=0`을 기본값으로
+ * 되돌리는 것은 옳다 — 손절 0%짜리 설정이 들어가면 안 된다(그 시험이
+ * 이미 있다). 문제는 **되돌린 사실이 아무 데도 남지 않는다**는 것이다.
+ * 오타(`abc`)와 미설정(``)과 범위를 벗어난 값(`-5`)이 전부 "기본값으로
+ * 돌았다"는 **같은 결과**가 되고, 적은 사람은 자기 값이 먹었다고 생각한다.
+ *
+ * `maxHoldHours`는 특히 그렇다. 시간청산을 끄는 값은 이 저장소에서
+ * `NO_TIME_EXIT_HOURS`(= `Infinity`)이고 `exitRules`는 `0`도 끄기로 읽는다
+ * (`cfg.maxHoldHours > 0`). 그런데 아래 규칙은 **둘 다 유한한 양수가
+ * 아니므로** 기본값으로 되돌린다. 실측(이 회차):
+ *
+ *   PAPER_MAX_HOLD_HOURS="0"        → 72  (끄려 했는데 켜짐)
+ *   PAPER_MAX_HOLD_HOURS="Infinity" → 72  (선언된 끄는 값인데 켜짐)
+ *   PAPER_MAX_HOLD_HOURS="abc"      → 72  (오타와 구별 안 됨)
+ *
+ * **숫자를 바꾸지 않았다.** 끄는 값을 받아들이는 것은 청산 동작을 바꾸는
+ * 일이라 따로 결정할 몫이고, 여기서는 되돌린 사실만 적는다.
+ */
+export function readRunnerConfigRead(env: (k: string) => string | undefined): RunnerConfigRead {
+  const unusable: UnusableRunnerKey[] = [];
   const num = (k: string, fallback: number): number => {
     const raw = env(k);
+    // 안 적은 것은 알릴 일이 아니다.
     if (raw == null || String(raw).trim() === '') return fallback;
     const v = Number(raw);
-    return Number.isFinite(v) && v > 0 ? v : fallback;
+    if (Number.isFinite(v) && v > 0) return v;
+    unusable.push({ key: k, used: fallback });
+    return fallback;
   };
-  return {
+  const cfg: RunnerConfig = {
     riskPctPerTrade: num('PAPER_RISK_PCT', DEFAULT_RUNNER.riskPctPerTrade),
     stopPct: num('PAPER_STOP_PCT', DEFAULT_RUNNER.stopPct),
     takeProfitPct: num('PAPER_TP_PCT', DEFAULT_RUNNER.takeProfitPct),
@@ -265,4 +308,15 @@ export function readRunnerConfig(env: (k: string) => string | undefined): Runner
     maxOpenPositions: num('PAPER_MAX_POSITIONS', DEFAULT_RUNNER.maxOpenPositions),
     maxHoldHours: num('PAPER_MAX_HOLD_HOURS', DEFAULT_RUNNER.maxHoldHours),
   };
+  return { cfg, unusable };
+}
+
+/**
+ * 환경변수에서 데모 설정을 읽는다.
+ *
+ * **판정은 `readRunnerConfigRead` 한 곳에만 있다.** 여기서 규칙을 다시
+ * 적으면 두 벌이 되고, 언젠가 한쪽만 고쳐진다.
+ */
+export function readRunnerConfig(env: (k: string) => string | undefined): RunnerConfig {
+  return readRunnerConfigRead(env).cfg;
 }
