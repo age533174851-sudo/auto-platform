@@ -55,8 +55,53 @@ const PATTERN_META: Record<OiPricePattern, { label: string; meaning: string }> =
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
+/**
+ * 거래소가 준 숫자 문자열을 **읽거나, 못 읽었다고 말한다.**
+ *
+ * 무엇이 있었나
+ * ─────────────
+ * 이 파일의 스냅샷은 모르는 값을 `null`로 적겠다고 선언해 두고
+ * (`fundingRate: null`로 시작한다), 채울 때는 `!= null`만 보고
+ * `parseFloat`를 썼다. 거래소가 **필드를 주긴 했는데 읽을 수 없는 값**을
+ * 준 경우 — 점검 중 `"n/a"`, 빈 문자열, `"--"` 같은 것 — `parseFloat`는
+ * `NaN`을 돌려주고 그 `NaN`이 `null` 자리에 앉았다.
+ *
+ * `analyzeDerivatives`는 모름을 `== null`로 센다. `NaN`은 그 관문을
+ * 통과하므로 **"데이터 없음"이 적히지 않고 신뢰도가 깎이지 않는다.**
+ * 기준 main 6a97bbae에서 실제로 돌려 확인한 값:
+ *
+ *   거래소가 전부 못 읽는 값 → fundingRate NaN · markPrice NaN · OI NaN
+ *   → analyzeDerivatives 신뢰도 **65** (정직하면 0) · 주석 1개 (정직하면 3개)
+ *
+ * `JSON.stringify(NaN)`이 `"null"`이라 응답 본문만 보면 정직해 보이는 것이
+ * 이 결함을 오래 숨겼다 — 서버에서 판정을 먼저 하기 때문에 늦다.
+ *
+ * 그래서 저장소의 **정본 숫자 읽기**를 그대로 쓴다. 이름은 포지션 수량에서
+ * 왔지만 하는 일은 "읽히는 십진수만 숫자로 인정한다"이고, 거래소 숫자
+ * 문자열(`"0.00010000"` · `"-1.5"` · `"1e-8"`)은 그대로 읽는다.
+ */
+import { positionAmountOrNull as numOrNull } from '../engine/closeEvidence';
+
+/**
+ * 거래소 호출을 **주입으로 받는다.**
+ *
+ * 시험에서 `globalThis.fetch`를 갈아 끼우면 같은 과정에서 비동기로 도는
+ * 다른 시험까지 그 가짜를 쓴다 — 실제로 겪었다: 주문 수량 규격 조회가
+ * 빈 응답을 받아 `QUANTIZE_FAILED`로 세 시험이 깨졌다. 전역을 되돌려
+ * 놓아도 `await` 사이에 다른 시험이 끼어들면 늦다.
+ *
+ * 그래서 **갈아 끼울 자리를 전역이 아니라 인수로 옮긴다.** 기존 호출부는
+ * 그대로다(기본값이 전역 fetch다).
+ */
+export type DerivativesFetch = (url: string) => Promise<{ json: () => Promise<any> }>;
+// 기본 경로의 타임아웃·캐시 설정은 그대로다 — 옮긴 것은 '어디서 부르는가'뿐이다.
+const globalFetch: DerivativesFetch = (url) =>
+  fetch(url, { signal: AbortSignal.timeout(6000), cache: 'no-store' }) as any;
+
 // ── Binance 파생 데이터 (공개 엔드포인트, 서명 불필요) ──
-export async function fetchBinanceDerivatives(symbol: string, testnet = false): Promise<DerivativesSnapshot> {
+export async function fetchBinanceDerivatives(
+  symbol: string, testnet = false, doFetch: DerivativesFetch = globalFetch,
+): Promise<DerivativesSnapshot> {
   const sym = symbol.toUpperCase().replace('/', '').replace('_', '');
   const base = testnet ? 'https://demo-fapi.binance.com' : 'https://fapi.binance.com';
   const snap: DerivativesSnapshot = {
@@ -69,31 +114,34 @@ export async function fetchBinanceDerivatives(symbol: string, testnet = false): 
   try {
     // premiumIndex: 펀딩비 + 마크가격
     const [pi, oi, stats, oiHist] = await Promise.allSettled([
-      fetch(`${base}/fapi/v1/premiumIndex?symbol=${sym}`, { signal: AbortSignal.timeout(6000), cache: 'no-store' }).then(r => r.json()),
-      fetch(`${base}/fapi/v1/openInterest?symbol=${sym}`, { signal: AbortSignal.timeout(6000), cache: 'no-store' }).then(r => r.json()),
-      fetch(`${base}/fapi/v1/ticker/24hr?symbol=${sym}`, { signal: AbortSignal.timeout(6000), cache: 'no-store' }).then(r => r.json()),
+      doFetch(`${base}/fapi/v1/premiumIndex?symbol=${sym}`).then(r => r.json()),
+      doFetch(`${base}/fapi/v1/openInterest?symbol=${sym}`).then(r => r.json()),
+      doFetch(`${base}/fapi/v1/ticker/24hr?symbol=${sym}`).then(r => r.json()),
       // OI 히스토리는 futures data 엔드포인트 (테스트넷 미지원일 수 있음)
-      fetch(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${sym}&period=1d&limit=2`,
-        { signal: AbortSignal.timeout(6000), cache: 'no-store' }).then(r => r.json()),
+      doFetch(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${sym}&period=1d&limit=2`).then(r => r.json()),
     ]);
 
     if (pi.status === 'fulfilled' && pi.value) {
       const v = pi.value;
-      if (v.lastFundingRate != null) snap.fundingRate = parseFloat(v.lastFundingRate) * 100;
-      if (v.nextFundingTime != null) snap.nextFundingTime = Number(v.nextFundingTime);
-      if (v.markPrice != null) snap.markPrice = parseFloat(v.markPrice);
+      // 못 읽은 값은 null로 둔다 — 아래 판정기가 모름을 `== null`로 센다.
+      const fr = numOrNull(v.lastFundingRate);
+      if (fr != null) snap.fundingRate = fr * 100;
+      snap.nextFundingTime = numOrNull(v.nextFundingTime);
+      snap.markPrice = numOrNull(v.markPrice);
     }
-    if (oi.status === 'fulfilled' && oi.value?.openInterest != null) {
-      snap.openInterest = parseFloat(oi.value.openInterest);
-      if (snap.markPrice) snap.openInterestValue = snap.openInterest * snap.markPrice;
+    if (oi.status === 'fulfilled' && oi.value) {
+      snap.openInterest = numOrNull(oi.value.openInterest);
+      if (snap.openInterest != null && snap.markPrice) {
+        snap.openInterestValue = snap.openInterest * snap.markPrice;
+      }
     }
-    if (stats.status === 'fulfilled' && stats.value?.priceChangePercent != null) {
-      snap.priceChangePct24h = parseFloat(stats.value.priceChangePercent);
+    if (stats.status === 'fulfilled' && stats.value) {
+      snap.priceChangePct24h = numOrNull(stats.value.priceChangePercent);
     }
     if (oiHist.status === 'fulfilled' && Array.isArray(oiHist.value) && oiHist.value.length >= 2) {
-      const prev = parseFloat(oiHist.value[0].sumOpenInterest);
-      const cur = parseFloat(oiHist.value[oiHist.value.length - 1].sumOpenInterest);
-      if (prev > 0) snap.oiChangePct24h = ((cur - prev) / prev) * 100;
+      const prev = numOrNull(oiHist.value[0]?.sumOpenInterest);
+      const cur = numOrNull(oiHist.value[oiHist.value.length - 1]?.sumOpenInterest);
+      if (prev != null && cur != null && prev > 0) snap.oiChangePct24h = ((cur - prev) / prev) * 100;
     }
   } catch (e: any) {
     snap.error = e?.message || '파생 데이터 조회 실패';
@@ -102,7 +150,9 @@ export async function fetchBinanceDerivatives(symbol: string, testnet = false): 
 }
 
 // ── Gate 파생 데이터 ──
-export async function fetchGateDerivatives(symbol: string, testnet = false): Promise<DerivativesSnapshot> {
+export async function fetchGateDerivatives(
+  symbol: string, testnet = false, doFetch: DerivativesFetch = globalFetch,
+): Promise<DerivativesSnapshot> {
   const contract = symbol.toUpperCase().replace('USDT', '_USDT').replace('__', '_');
   const base = testnet ? 'https://api-testnet.gateapi.io' : 'https://api.gateio.ws';
   const snap: DerivativesSnapshot = {
@@ -112,18 +162,18 @@ export async function fetchGateDerivatives(symbol: string, testnet = false): Pro
     source: 'gate', fetchedAt: Date.now(),
   };
   try {
-    const r = await fetch(`${base}/api/v4/futures/usdt/tickers?contract=${contract}`,
-      { signal: AbortSignal.timeout(6000), cache: 'no-store' });
+    const r = await doFetch(`${base}/api/v4/futures/usdt/tickers?contract=${contract}`);
     const list = await r.json();
     const t = Array.isArray(list) ? list[0] : null;
     if (t) {
-      if (t.funding_rate != null) snap.fundingRate = parseFloat(t.funding_rate) * 100;
-      if (t.mark_price != null) snap.markPrice = parseFloat(t.mark_price);
-      if (t.change_percentage != null) snap.priceChangePct24h = parseFloat(t.change_percentage);
+      const fr = numOrNull(t.funding_rate);
+      if (fr != null) snap.fundingRate = fr * 100;
+      snap.markPrice = numOrNull(t.mark_price);
+      snap.priceChangePct24h = numOrNull(t.change_percentage);
       // Gate는 tickers에 total_size(OI)를 제공
-      if (t.total_size != null) {
-        snap.openInterest = parseFloat(t.total_size);
-        if (snap.markPrice) snap.openInterestValue = snap.openInterest * snap.markPrice;
+      snap.openInterest = numOrNull(t.total_size);
+      if (snap.openInterest != null && snap.markPrice) {
+        snap.openInterestValue = snap.openInterest * snap.markPrice;
       }
     }
   } catch (e: any) {

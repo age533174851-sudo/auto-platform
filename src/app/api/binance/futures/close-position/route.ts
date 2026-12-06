@@ -12,6 +12,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { loadFuturesCreds } from '@/lib/exchanges/loadCreds';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -55,16 +56,16 @@ export async function POST(req: NextRequest) {
     // `getPositionGateFutures`는 못 읽으면 null이다. 예전의
     // `Number(pos?.size ?? 0)`은 그 null(과 깨진 size)을 0으로 바꿔
     // `ok: true · '닫을 포지션이 없습니다'`를 냈다 — 포지션은 열린 채로
-    // 사람은 닫을 것이 없다고 읽고 손을 뗀다. 수량 해석은 gatePlan 한 곳
-    // (`gatePositionToRisk`: 명시적인 0만 0)을 쓴다.
-    const view = gp.gatePositionToRisk(pos);
-    if (!view) {
+    // 사람은 닫을 것이 없다고 읽고 손을 뗀다. 기존 엄격 숫자 판정을 쓴다.
+    // gatePositionToRisk의 Number(size)는 공백/false/[]도 0으로 만들므로
+    // 수량 증거로 사용하지 않는다. 명시적인 숫자/십진 문자열 0만 0이다.
+    const size = positionAmountOrNull(pos?.size);
+    if (size === null) {
       return NextResponse.json({ ok: false, queued: false, executed: false, closedQty: 0,
         fullClose: false, testnet: creds.testnet, exchange: 'gate',
         message: `${contract} 포지션을 읽지 못했습니다 — 닫을 포지션이 없는 것과 다릅니다. 다시 시도하세요` },
         { status: 502, headers: { 'Cache-Control': 'no-store' } });
     }
-    const size = view.positionAmt;
     if (!size) {
       return NextResponse.json({ ok: true, queued: false, executed: true, closedQty: 0,
         fullClose: false, testnet: creds.testnet, exchange: 'gate',

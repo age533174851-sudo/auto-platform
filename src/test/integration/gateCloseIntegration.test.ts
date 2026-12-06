@@ -318,5 +318,45 @@ export async function runGateCloseTests() {
       assert(/닫을 포지션이 없습니다/.test(String(rFlat.body.message)), String(rFlat.body.message));
       eq(flat.orderSends().length, 0);
     });
+
+    // Number() coercions are not position evidence: whitespace, booleans and
+    // arrays can otherwise become 0/1 before a close is even considered.
+    for (const [label, value] of [
+      ['space', ' '], ['newline', '\n'], ['false', false], ['true', true],
+      ['empty array', []], ['zero array', ['0']], ['object', {}],
+      ['missing', undefined], ['null', null], ['empty string', ''],
+    ] as Array<[string, unknown]>) {
+      const venue = new FakeVenue().on(POSITIONS, { json: pos(value) });
+      const result = await callRoute(venue);
+      test(`★ ⑯-d malformed size ${label} is neither flat nor permission to close`, () => {
+        eq(result.status, 502, `status ${result.status} · ${result.body.message}`);
+        eq(result.body.ok, false);
+        eq(result.body.executed, false);
+        eq(result.body.closedQty, 0);
+        assert(/포지션을 읽지 못했습니다/.test(String(result.body.message)), String(result.body.message));
+        eq(venue.orderSends().length, 0, '수량을 확인하지 못하면 종료 요청도 보내지 않는다');
+      });
+    }
+
+    const numericFlat = new FakeVenue().on(POSITIONS, { json: pos(0) });
+    const numericResult = await callRoute(numericFlat);
+    test('★ ⑯-e numeric zero remains explicit flat evidence', () => {
+      eq(numericResult.status, 200);
+      eq(numericResult.body.ok, true);
+      assert(/닫을 포지션이 없습니다/.test(String(numericResult.body.message)));
+      eq(numericFlat.orderSends().length, 0);
+    });
+
+    const filled = new FakeVenue().on(POSITIONS, { json: pos('5') })
+      .on(ORDERS, { json: { id: 18, contract: C, size: -5, left: 0,
+        status: 'finished', finish_as: 'filled' } }, 'POST');
+    const filledResult = await callRoute(filled);
+    test('★ ⑯-f valid quantity still follows the existing confirmed fixture close', () => {
+      eq(filledResult.status, 200, String(filledResult.body.message));
+      eq(filledResult.body.ok, true);
+      eq(filledResult.body.executed, true);
+      eq(filledResult.body.closedQty, 5);
+      eq(filled.orderSends().length, 1, '유효한 수량은 기존 경로로 한 번만 보낸다');
+    });
   }
 }
