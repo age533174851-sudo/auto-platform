@@ -25,6 +25,7 @@ import { createRequire } from 'node:module';
 const { chromium } = createRequire(import.meta.url)('playwright');
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { seedAuthScript, blockAuthHost, assertProbeSignedIn } from './lib/auth.mjs';
+import { readDisplayedPrice } from './lib/displayedPrice.mjs';
 
 const PORT = process.argv[2], OUT = process.argv[3] || '/tmp/position-close';
 const B = `http://localhost:${PORT}`;
@@ -197,9 +198,19 @@ for (const [name, w, h] of VIEWPORTS) {
 
   if (opened.values.LIQUIDATION_PRICE == null) {
     note(`${name}: 표시값을 읽지 못했습니다`);
-  } else if (Number(opened.values.ENTRY_PRICE) !== TARGET.fillPrice) {
-    bad(`${name}: 진입가가 장부와 다릅니다 (${opened.values.ENTRY_PRICE} vs ${TARGET.fillPrice})`);
-  } else ok(`${name}: 표시값이 장부 그대로 (진입 ${opened.values.ENTRY_PRICE})`);
+  } else {
+    // 화면은 `fmtStatPrice`로 적는다 — 1000 이상이면 `3,000.00`이고
+    // `Number('3,000.00')`은 NaN이다. 구분자를 떼고 읽는다.
+    const shown = readDisplayedPrice(opened.values.ENTRY_PRICE);
+    if (shown === null) {
+      // **못 읽은 것을 "달랐다"로 적지 않는다.** 그래도 통과는 아니다.
+      bad(`${name}: 진입가 표시를 숫자로 읽지 못했습니다 (${opened.values.ENTRY_PRICE})`
+        + ' — 장부와 다르다는 뜻이 아니라 확인하지 못했다는 뜻입니다');
+    } else if (shown !== TARGET.fillPrice) {
+      bad(`${name}: 진입가가 장부와 다릅니다 (${opened.values.ENTRY_PRICE} → ${shown}`
+        + ` vs ${TARGET.fillPrice})`);
+    } else ok(`${name}: 표시값이 장부 그대로 (진입 ${opened.values.ENTRY_PRICE} = ${shown})`);
+  }
 
   if (!/서버가 다시 조회/.test(opened.note || '')) {
     bad(`${name}: 서버 재조회 문구가 없습니다 (${opened.note})`);
