@@ -69,23 +69,30 @@ async function pnlPiecesOf(sb: any, accountIds: string[]): Promise<Map<string, a
     accounts = data;
   } catch { return out; }
 
-  // 포지션 조회가 실패하면 **0건으로 읽지 않는다.** 비워 두면 계좌 전체가
-  // 맵에서 빠져 수익률이 「계산 불가」가 된다 — 지어낸 숫자보다 맞다.
-  let positions: any[] | null = null;
-  try {
-    const { data, error } = await (sb as any).from('paper_positions')
-      .select(CHALLENGE_POSITION_COLS).in('paper_account_id', accountIds)
-      .eq('status', 'open');
-    if (!error && Array.isArray(data)) positions = data;
-  } catch { positions = null; }
-  if (positions == null) return out;
-
-  for (const a of accounts) {
-    if (a?.id == null) continue;
-    const mine = positions.filter((p: any) => String(p?.paper_account_id ?? '') === String(a.id));
-    const pieces = challengePnlOf(a, mine);
-    if (pieces) out.set(String(a.id), pieces);
-  }
+  // 포지션은 **계좌마다 따로** 읽는다.
+  //
+  // `.in('paper_account_id', [...])` 한 번이 질의 수로는 싸지만,
+  // `scripts/check-paper-account-scope.mjs` 가 좁힘으로 인정하는 모양은
+  // `.eq('paper_account_id', …)`(또는 포지션 id)뿐이다. 그 관문은
+  // **전용 계좌(챌린지 등)의 장부가 섞이는 것**을 막으려고 있고, 모양을
+  // 넓히는 쪽이 아니라 관문이 아는 모양으로 읽는 쪽이 맞다. 계좌 수만큼
+  // 늘지만 서로 기다리지 않는다.
+  //
+  // 조회가 실패한 계좌는 맵에 넣지 않는다 — **0건으로 읽지 않는다.**
+  // 그 계좌의 수익률은 「계산 불가」가 되고, 그것이 지어낸 숫자보다 맞다.
+  const pairs = await Promise.all(accounts.map(async (a: any) => {
+    if (a?.id == null) return null;
+    try {
+      const { data, error } = await (sb as any).from('paper_positions')
+        .select(CHALLENGE_POSITION_COLS)
+        .eq('paper_account_id', a.id)
+        .eq('status', 'open');
+      if (error || !Array.isArray(data)) return null;
+      const pieces = challengePnlOf(a, data);
+      return pieces ? ([String(a.id), pieces] as [string, any]) : null;
+    } catch { return null; }
+  }));
+  for (const kv of pairs) if (kv) out.set(kv[0], kv[1]);
   return out;
 }
 
