@@ -97,6 +97,27 @@ export function runStreamEndpointTests() {
     eq(parseTicker24h({ priceChangePercent: '-3.21' })!.changePct, -3.21);
   });
 
+  // `/api/v3/ticker/24hr?type=MINI`는 priceChangePercent를 **보내지 않는다**
+  // (openPrice·lastPrice만 온다). 그 칸만 읽으면 시세 목록의 모든 종목이
+  // 변동률 null → 화면 0%가 되고, 급등·급락 정렬은 NaN 비교로 무작위가 된다.
+  test('★ MINI 응답은 시가·현재가로 변동률을 낸다', () => {
+    const mini = { symbol: 'BTCUSDT', openPrice: '100', lastPrice: '110', highPrice: '112', lowPrice: '99', volume: '5', quoteVolume: '550' };
+    eq(parseTicker24h(mini)!.changePct, 10);
+    eq(parseTicker24h({ openPrice: '200', lastPrice: '150' })!.changePct, -25);
+    eq(parseTicker24h({ openPrice: '100', lastPrice: '100' })!.changePct, 0);
+  });
+
+  test('MINI라도 시가·현재가를 못 읽으면 변동률은 null이다', () => {
+    eq(parseTicker24h({ openPrice: '0', lastPrice: '1', quoteVolume: '1' })!.changePct, null);
+    eq(parseTicker24h({ openPrice: '', lastPrice: '1', quoteVolume: '1' })!.changePct, null);
+    eq(parseTicker24h({ openPrice: '100', lastPrice: null, quoteVolume: '1' })!.changePct, null);
+    eq(parseTicker24h({ openPrice: '100', lastPrice: '0', quoteVolume: '1' })!.changePct, null);
+  });
+
+  test('거래소가 준 변동률이 있으면 그것을 쓴다 — 다시 계산하지 않는다', () => {
+    eq(parseTicker24h({ priceChangePercent: '2.5', openPrice: '100', lastPrice: '110' })!.changePct, 2.5);
+  });
+
   // ── ★ 호가 필드 이름이 시장마다 다르다 ──
   test('★ 선물은 {a,b}, 현물은 {asks,bids} — 둘 다 읽는다', () => {
     const fut = depthRowsOf({ a: [['1', '2']], b: [['0.9', '3']] })!;

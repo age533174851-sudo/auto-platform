@@ -96,6 +96,24 @@ function num(v: any): number | null {
 }
 
 /**
+ * 24시간 변동률(%).
+ *
+ * `?type=MINI` 응답에는 priceChangePercent가 **없다** — openPrice와
+ * lastPrice만 온다. 그 칸만 읽으면 MINI를 쓰는 시세 목록 전체가 변동률
+ * null(화면 0%)이 되고 급등·급락 정렬이 NaN 비교로 무작위가 된다.
+ * 거래소가 준 값이 있으면 그것을 쓰고, 없을 때만 시가·현재가로 낸다.
+ * 둘 중 하나라도 못 읽으면(또는 0 이하면) null이다.
+ */
+function changePctOf(raw: any): number | null {
+  const given = num(raw.priceChangePercent);
+  if (given !== null) return given;
+  const open = num(raw.openPrice);
+  const last = num(raw.lastPrice);
+  if (open === null || last === null || !(open > 0) || !(last > 0)) return null;
+  return ((last - open) / open) * 100;
+}
+
+/**
  * 현물과 선물의 24hr 응답은 필드 이름이 같다
  * (priceChangePercent / highPrice / lowPrice / volume / quoteVolume).
  * 그래도 못 읽은 칸은 칸마다 따로 null로 남긴다 — 하나를 못 읽었다고
@@ -104,7 +122,7 @@ function num(v: any): number | null {
 export function parseTicker24h(raw: any): Ticker24h | null {
   if (!raw || typeof raw !== 'object') return null;
   const out: Ticker24h = {
-    changePct: num(raw.priceChangePercent),
+    changePct: changePctOf(raw),
     high: num(raw.highPrice),
     low: num(raw.lowPrice),
     volume: num(raw.volume),
