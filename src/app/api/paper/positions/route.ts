@@ -11,6 +11,7 @@
 // **청산은 여기에 없다.** `/api/paper/close` 하나뿐이다 (아래 POST 주석 참고).
 import { NextRequest, NextResponse } from 'next/server';
 import { paperReturnVerdict } from '@/lib/portfolio/paperAccount';
+import { paperClosedRowView, paperClosedSummary } from '@/lib/portfolio/stats';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -123,9 +124,9 @@ export async function GET(req: NextRequest) {
     }
 
     const closedList = closed;
-    const wins = closedList.filter((p: any) => Number(p.realized_pnl) > 0).length;
-    const winRate = closedList.length ? (wins / closedList.length) * 100 : 0;
-    const totalPnl = closedList.reduce((a: number, p: any) => a + (Number(p.realized_pnl) || 0), 0);
+    // **손익을 못 읽은 청산을 본전(0)이나 패배로 세지 않는다** — 판단은
+    // `paperClosedSummary`/`paperClosedRowView` 한 곳이다.
+    const summary = paperClosedSummary(closedList);
 
     // 새 주문에 배정할 수 있는 잔고. 판단은 `/api/paper/account`와 **같은
     // 함수**다 — 사이징 슬라이더가 어느 라우트를 읽든 같은 답을 봐야 한다.
@@ -179,13 +180,8 @@ export async function GET(req: NextRequest) {
         liquidationPrice: ledgerLiquidationPrice(p),
         openedAt: p.opened_at,
       })),
-      recentClosed: closedList.map((p: any) => ({
-        symbol: p.symbol, side: p.side, exitReason: p.exit_reason,
-        fillPrice: Number(p.fill_price), exitPrice: Number(p.exit_price),
-        realizedPnl: Number(p.realized_pnl), pnlPct: Number(p.pnl_pct),
-        closedAt: p.closed_at,
-      })),
-      stats: { closedCount: closedList.length, winRate, totalPnl },
+      recentClosed: closedList.map(paperClosedRowView),
+      stats: summary,
     }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (e: any) {
     return NextResponse.json({ ok: false, error: e?.message || '조회 실패' }, { status: 500 });

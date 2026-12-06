@@ -2,34 +2,6 @@
 //
 // **"모의 자동매매가 지금 돌고 있냐"에 값으로 답한다.**
 //
-// 왜 이 파일이 필요했나
-// ─────────────────────
-// 2026-11-16에 그 질문을 받았고 답하지 못했다. 화면도, 라우트도,
-// "켜져 있다"까지만 말하고 **누가 그것을 깨우고 있는지는 말하지 않았다.**
-//
-// 깨우는 것은 하나뿐이다:
-//
-//   Fly 워커 → `/api/paper/exit-monitor` → `runDuePaperAutomation()`
-//
-// `vercel.json`의 cron 5개에도, GitHub Actions cron 어디에도 이 경로를
-// 부르는 것이 없다(실측). **워커가 꺼져 있으면 봇을 켜 두어도 한 건도
-// 돌지 않는다.** 그런데 화면에는 "반복 실행 중"이라고만 떠 있었다.
-//
-// 무엇을 새로 만들지 않았나
-// ─────────────────────────
-// 판단을 두 곳에 두지 않는다.
-//
-//   · 워커가 살아 있는가  → `runtime/workerPlan.ts`의 `workerAlive`
-//   · 마지막 회차가 신선한가 → `engine/dataQuality.ts`의 `assess`
-//
-// 이 파일은 **그 둘을 합쳐 한 문장으로 만드는 일만** 한다. 임계값을
-// 새로 정하지 않는다.
-//
-// 모르는 것은 "정상"이 아니다
-// ───────────────────────────
-// `workerAlive`는 못 읽으면 `null`을 준다 — 죽었다고도 살았다고도 하지
-// 않는다. 그 `null`이 여기서 `RUNNER_UNKNOWN`이 되고, `running`은
-// **false**다. 확인하지 못한 것을 "돌고 있다"로 적지 않는다.
 import { workerAlive } from '../runtime/workerPlan';
 import { assess, formatAge, type DataSource, type Freshness } from './dataQuality';
 
@@ -100,6 +72,8 @@ export function paperRunnerStatus(i: {
    * 둘을 같은 문장으로 적으면 둘 중 하나는 거짓말이 된다.
    */
   heartbeatReadFailed?: boolean;
+  /** 예약 대체 경로가 설정되어 있는가. 선언된 주기는 실제 실행·현재 생존의 증거가 아니다. */
+  allowScheduledFallback?: boolean;
   /** 마지막 회차 시각. 기록이 없거나 못 읽었으면 null */
   lastRunAt: number | string | null;
   /** 켜진 봇 중 **가장 짧은** 주기(초). 모르면 null — 그때는 기본 간격을 쓴다 */
@@ -126,6 +100,22 @@ export function paperRunnerStatus(i: {
     };
   }
 
+  const lastSeenMs = ms(i.workerLastSeen);
+  if (i.allowScheduledFallback && (i.heartbeatReadFailed || workerAlive(i.nowMs, lastSeenMs) !== true)) {
+    // 완료 이력은 과거 실행의 증거다. 현재 워커 생존이나 예약 전달을 보장하지 않는다.
+    // 기록 신선도도 예약 선언(15분)이 아닌 이 봇의 설정 주기로 판정한다.
+    if (lastRunMs != null && a.freshness !== 'STALE' && a.freshness !== 'NONE') {
+      return { ...base, code: 'RUNNER_UNKNOWN', running: false,
+        headline: '최근 평가 확인됨 · 현재 가동 미확인',
+        reason: `마지막 완료 ${formatAge(a.ageMs)} 전 · 현재 가동과 예약 실행 간격은 미확인` };
+    }
+    return { ...base, code: lastRunMs == null ? 'NEVER_RAN' : 'OVERDUE',
+      running: false, headline: lastRunMs == null ? '완료된 평가 없음' : '평가 지연',
+      reason: lastRunMs == null
+        ? '완료된 평가 기록이 없습니다 · 현재 가동과 예약 실행 간격은 미확인'
+        : `마지막 완료 ${formatAge(a.ageMs)} 전 · 봇 주기 대비 평가 지연 · 현재 가동과 예약 실행 간격은 미확인` };
+  }
+
   if (i.heartbeatReadFailed === true) {
     return {
       ...base, code: 'RUNNER_UNKNOWN', running: false,
@@ -135,7 +125,6 @@ export function paperRunnerStatus(i: {
     };
   }
 
-  const lastSeenMs = ms(i.workerLastSeen);
   if (lastSeenMs == null) {
     // 조회는 됐는데 행이 없다 = 등록된 워커가 **없다.** 모르는 것이 아니다.
     return {

@@ -116,13 +116,33 @@ export function planCleanup(
 }
 
 /**
+ * Supabase `count: 'exact', head: true` 응답에서 개수를 읽는다.
+ *
+ * 오류이거나 count가 비었거나 음이 아닌 정수가 아니면 **0이 아니라 null**
+ * 이다. 못 센 것을 0으로 적으면 '표가 비었다'와 구분되지 않고, 아래
+ * 전체 삭제 검사가 그 0을 믿고 꺼진다 (#448).
+ */
+export function readExactCount(res: unknown): number | null {
+  if (!res || typeof res !== 'object') return null;
+  const r = res as { error?: unknown; count?: unknown };
+  if (r.error) return null;
+  const n = r.count;
+  if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) return null;
+  return n;
+}
+
+/**
  * 지울 개수가 안전한 범위인가.
  *
  * 예상보다 지나치게 많으면 멈춘다. 보관 기간이 잘못 설정됐거나 컬럼이
  * 비어 있어 전부 대상이 된 경우인데, 그대로 지우면 되돌릴 수 없다.
+ *
+ * `total`은 표 전체 개수다. 세지 못했으면 null을 넘긴다 — 0을 넘기면
+ * 안 된다. 전체를 모르면 '표 전체를 지우려는가'를 판단할 수 없으므로
+ * 지울 것이 있는 한 멈춘다 (#448).
  */
 export function checkDeleteSize(
-  count: number, total: number,
+  count: number, total: number | null,
 ): { ok: boolean; reason: string } {
   if (!Number.isFinite(count) || count < 0) {
     return { ok: false, reason: '지울 개수를 세지 못했습니다 — 세지 못한 채로 지우지 않습니다' };
@@ -134,8 +154,21 @@ export function checkDeleteSize(
       reason: `한 번에 ${count}건은 너무 많습니다 (상한 ${MAX_DELETE_PER_RUN}). 여러 번에 나눠 지웁니다.`,
     };
   }
+  if (total == null || !Number.isFinite(total) || total < 0) {
+    return {
+      ok: false,
+      reason: '표 전체 개수를 세지 못했습니다 — 전부 지우는 것인지 모르는 채로 지우지 않습니다',
+    };
+  }
+  if (total === 0) {
+    // 대상은 있는데 전체가 0건이다. 두 번의 읽기가 서로 맞지 않는다.
+    return {
+      ok: false,
+      reason: `대상 ${count}건인데 전체 개수가 0건으로 읽혔습니다 — 전체 개수를 믿을 수 없어 지우지 않습니다`,
+    };
+  }
   // 표 전체를 지우는 상황이면 설정이 잘못됐을 가능성이 높다.
-  if (total > 0 && count >= total) {
+  if (count >= total) {
     return {
       ok: false,
       reason: `전체 ${total}건을 모두 지우려 합니다 — 보관 기간 설정을 확인하세요.`,

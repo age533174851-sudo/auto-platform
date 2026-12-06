@@ -69,6 +69,14 @@ export interface ExitHit {
   note: string;
   /** 봉이 그 값을 **뛰어넘어** 열렸다 — 걸어 둔 가격에 못 받았다는 뜻 */
   gapped: boolean;
+  /**
+   * **시가를 읽지 못해 갭 여부를 확인하지 못했다.**
+   *
+   * `gapped: false` 와 섞으면 안 된다. 앞은 "갭이 없었다"는 관측이고
+   * 이것은 "모른다"다. 둘을 같은 값으로 적으면 확인 못 한 체결이
+   * 깨끗한 체결로 집계된다.
+   */
+  openUnknown?: boolean;
 }
 
 export interface ExitRuleConfig {
@@ -76,10 +84,63 @@ export interface ExitRuleConfig {
   maxHoldHours: number;
 }
 
+/**
+ * **주문·설정에 적힌 가격** (손절·익절·청산가).
+ *
+ * 이 값들은 설정에서 오고 문자열일 수 있어서 `Number()` 변환을 쓴다.
+ * 기존 계약이고 바꾸지 않는다.
+ */
 const pos = (v: any): number | null => {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? n : null;
 };
+
+/**
+ * **봉이 들고 온 값** (시가·고가·저가·종가).
+ *
+ * `pos()`를 여기에 쓰면 안 된다 — `Number()`가 **변환해 버린다.**
+ * 2026-12-02 검수에서 실측된 것(기준 main 은 거부, `pos()` 판은 통과):
+ *
+ *     l: true    → Number(true)  === 1    → `0 < 1 ≤ 손절가` → SL 체결
+ *     l: [1]     → Number([1])   === 1    → 같다
+ *     l: '0x1'   → Number('0x1') === 1    → 같다
+ *     h: [110]   → Number([110]) === 110  → TP 체결
+ *     c: true    → 시간 청산 **체결가 1**
+ *     o: true    → 손절 **체결가 1** (이것은 기준 main 에도 있던 결함이다)
+ *
+ * `Number.isFinite`는 변환하지 않으므로 기준 main 은 `true`·`[1]`·`'0x1'`
+ * 을 거부했다. 그 엄격함을 잃지 않으면서 0·음수만 더 막는다 —
+ * **숫자 타입인 것만** 받는다. 봉은 시세 리더가 이미 숫자로 정규화해서
+ * 넘기므로, 숫자가 아닌 값이 왔다는 것은 그 자체로 "못 읽음"이다.
+ */
+export const barPrice = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+
+/**
+ * **시각을 읽는다** (봉의 `t` · 포지션의 `openedAt`).
+ *
+ * 이 파일은 가격을 `barPrice`로 엄격하게 읽으면서 **시각은 날것으로 뺐다.**
+ * 같은 객체 안에서 한쪽만 고친 것이고, `bar.t - p.openedAt`은 뺄셈이라
+ * `Number()`와 같은 변환을 **연산자가 대신 해 준다.** 2026-12-04 실측
+ * (`maxHoldHours: 72`, `bar.t = 1775000000000`):
+ *
+ *     openedAt: null   → bar.t - null  === bar.t  → MAX_HOLD 즉시 체결
+ *     openedAt: true   → bar.t - true  === bar.t-1 → 같다
+ *     openedAt: []     → Number([])===0          → 같다
+ *     openedAt: ''     → Number('')===0          → 같다
+ *     openedAt: '   '  → Number('   ')===0       → 같다
+ *
+ * 다섯 가지 모두 **일어나지 않은 「최대 보유 72시간 초과」를 적는다.**
+ * 반대쪽도 있다 — `'2026-03-01T00:00:00Z'`(DB가 주는 문자열 시각)은
+ * `NaN`이 되어 **시간 청산이 조용히 영원히 안 걸린다.** 둘 다 보이지 않는다.
+ *
+ * `barPrice`와 같은 이유로 **숫자 타입인 것만** 받는다. 봉과 포지션은
+ * 리더가 이미 숫자로 정규화해서 넘기므로, 숫자가 아닌 값이 왔다는 것은
+ * 그 자체로 "못 읽음"이다. `0`도 거부한다 — 1970년 진입은 없고,
+ * `backtest/engine.ts`도 `entryTs > 0`으로 같은 판단을 이미 한다(`:397`).
+ */
+export const barTime = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
 
 /**
  * 이 봉에서 나가는가.
@@ -95,9 +156,22 @@ export function exitOnBar(
   bar: Bar,
   cfg: ExitRuleConfig,
 ): ExitHit | null {
-  if (!bar || !Number.isFinite(bar.h) || !Number.isFinite(bar.l)) return null;
+  if (!bar) return null;
+  // **고가·저가를 가격으로 읽을 수 있어야 한다.** `Number.isFinite`만 보면
+  // `0`과 음수가 통과하고, 그러면 저가 0인 봉 하나가 **모든 롱의 손절과
+  // 청산을 발동시킨다**(`0 <= 손절가`는 항상 참이다). 2026-12-02 실측:
+  // `l: 0`과 `l: -1`이 각각 `SL 95 도달`·`LIQUIDATION 80 도달`을 냈다.
+  // 이 저장소의 가격은 전부 양수이므로, 0은 "안 거래됨"이 아니라 "못 읽음"이다.
+  //
+  // 읽기는 `barPrice`다 — `pos()`는 `Number()`로 `true`·`[1]`·`'0x1'`을
+  // 1로 **변환해** 통과시킨다(검수 실측). 봉에는 변환하지 않는 읽기를 쓴다.
+  const high = barPrice(bar.h);
+  const low = barPrice(bar.l);
+  if (high == null || low == null) return null;
   const long = p.side !== 'SHORT';
-  const open = Number(bar.o);
+  // 시가는 **없을 수 있다.** `Number(bar.o)`로 받으면 `null`이 `0`이 되어
+  // (실측) `시가 0로 갭` · 체결가 0이 나왔다. 모르면 `null`로 둔다.
+  const open = barPrice(bar.o);
 
   const liq = pos(p.liquidation);
   const stop = pos(p.stop);
@@ -108,12 +182,12 @@ export function exitOnBar(
   // 거기까지 갔다면 손절도 지나쳐 갔다는 뜻이다. 그래도 순서상 청산을
   // 먼저 보는 이유는 **손절이 실제로 안 걸렸을 수 있기 때문**이다
   // (거래소가 주문을 못 받았거나, 갭으로 건너뛰었거나).
-  if (liq != null && (long ? bar.l <= liq : bar.h >= liq)) {
+  if (liq != null && (long ? low <= liq : high >= liq)) {
     return fill('LIQUIDATION', liq, `청산가 ${liq} 도달`, long, open, true);
   }
 
   // ── 2) 손절 ────────────────────────────────────────────────
-  if (stop != null && (long ? bar.l <= stop : bar.h >= stop)) {
+  if (stop != null && (long ? low <= stop : high >= stop)) {
     return fill('SL', stop, `손절 ${stop} 도달`, long, open, true);
   }
 
@@ -122,17 +196,32 @@ export function exitOnBar(
   // **걸어 둔 가격보다 좋게 받았다고 치지 않는다.** 갭이 유리하게 벌어지면
   // 실제로는 더 좋은 값에 체결되지만, 그 이득을 계산에 넣기 시작하면
   // 백테스트가 실전보다 좋아지는 방향으로만 어긋난다.
-  if (tp != null && (long ? bar.h >= tp : bar.l <= tp)) {
+  if (tp != null && (long ? high >= tp : low <= tp)) {
     return { reason: 'TP', price: tp, note: `익절 ${tp} 도달`, gapped: false };
   }
 
   // ── 4) 보유 시간 ───────────────────────────────────────────
   if (cfg.maxHoldHours > 0) {
-    const held = bar.t - p.openedAt;
-    if (Number.isFinite(held) && held >= cfg.maxHoldHours * 3_600_000) {
-      // 시간 청산은 시장가다 — 종가로 나간다
+    // **시각을 못 읽으면 보유 시간을 세지 않는다** — 가격을 못 읽을 때와
+    // 같다(위 `high`·`low`·`close`). 세지 않는 쪽이 fail-closed다: 안 닫은
+    // 포지션은 다음 회차가 다시 보지만, 지어낸 「보유 초과」는 장부에
+    // 남고 그 뒤의 모든 수치가 그 위에 쌓인다. 백테스트에서는 그 성적이
+    // strategyScore → allocation 으로 흘러 **실제 자금 크기**를 정한다.
+    const barAt = barTime(bar.t);
+    const openedAt = barTime(p.openedAt);
+    const held = barAt != null && openedAt != null ? barAt - openedAt : null;
+    if (held != null && held >= cfg.maxHoldHours * 3_600_000) {
+      // 시간 청산은 시장가다 — 종가로 나간다.
+      //
+      // **종가를 못 읽으면 닫지 않는다.** 검증이 없을 때 실측된 결과는
+      // `price: null` · `price: 'x'` · `price: 0` · `price: -5` 였다.
+      // 추측한 가격으로 닫으면 그 손익이 장부에 남고 그 뒤의 모든 수치가
+      // 그 위에 쌓인다 — `exitOnMark`가 같은 이유로 가격을 모를 때
+      // 아무것도 닫지 않는다. 두 곳의 규칙을 같게 둔다.
+      const close = barPrice(bar.c);
+      if (close == null) return null;
       return {
-        reason: 'MAX_HOLD', price: bar.c,
+        reason: 'MAX_HOLD', price: close,
         note: `최대 보유 ${cfg.maxHoldHours}시간 초과`, gapped: false,
       };
     }
@@ -150,10 +239,21 @@ export function exitOnBar(
  */
 function fill(
   reason: ExitReason, level: number, note: string,
-  long: boolean, open: number, adverse: boolean,
+  long: boolean, open: number | null, adverse: boolean,
 ): ExitHit {
-  if (!adverse || !Number.isFinite(open)) {
-    return { reason, price: level, note, gapped: false };
+  if (!adverse) return { reason, price: level, note, gapped: false };
+  if (open == null) {
+    // **갭 여부를 확인하지 못했다.** 예전에는 이것을 `gapped: false`로
+    // 적었다 — 즉 "걸어 둔 손절가에 받았다"는 **유리한 쪽**이고, 이 파일이
+    // 없애려던 바로 그 어긋남이다(갭은 손절에서 가장 비싸다).
+    //
+    // 그래도 **닫기는 한다.** 봉이 손절·청산을 실제로 지나갔고, 못 닫는
+    // 것은 못 여는 것보다 나쁘다. 아는 값은 걸어 둔 가격뿐이므로 그것을
+    // 쓰고, **확인하지 못했다는 사실을 값과 글로 함께 남긴다.**
+    return {
+      reason, price: level, gapped: false, openUnknown: true,
+      note: `${note} — 시가를 읽지 못해 갭 여부를 확인하지 못했습니다`,
+    };
   }
   // 롱: 시가가 손절보다 아래면 그 시가에 체결된다 (더 나쁘다)
   const gapped = long ? open < level : open > level;

@@ -12,6 +12,8 @@
 // 그래서 **출처가 정해지는 것만** 새 상세로 보낸다. 나머지는 예전 창을
 // 그대로 쓴다 — 없는 시세를 지어내느니 그게 낫다.
 
+import { QUOTE_NAMES } from './pair';
+
 export interface DetailTarget {
   /** 거래소가 아는 심볼. `BTC` → `BTCUSDT` */
   symbol: string;
@@ -22,7 +24,16 @@ export interface DetailTarget {
 /**
  * 결제통화로 쓰이는 이름들. **기초자산 이름이기도 하다** — 그게 함정이다.
  */
-const QUOTES = ['USDT', 'USDC', 'BUSD', 'BTC', 'ETH'] as const;
+// **목록을 여기 적지 않는다.** 한 벌 더 적혀 있었고, 실제로 갈라졌다:
+// 이쪽은 `BUSD`를 알고 `FDUSD`·`BNB`를 몰라서 완성된 쌍이 미완성으로
+// 읽혔다 (a5f8cb53에서 실측).
+//
+//     BTCFDUSD → BTCFDUSDUSDT    ← 거래소에 없는 심볼
+//     ETHBNB   → ETHBNBUSDT      ← 같은 문제
+//
+// 정본은 `pair.ts`의 `QUOTES`이고 `QUOTE_NAMES`가 그것을 펼쳐 만든다.
+// 통화를 더하는 곳은 이제 한 곳이다.
+const QUOTES = QUOTE_NAMES;
 
 /**
  * 이미 완성된 거래쌍인가.

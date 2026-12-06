@@ -21,17 +21,34 @@
 // 적는다.
 
 import type { RegimeView, TrendRegime } from '../risk/regime';
+import { wedomScaleIn } from '../strategies/wedomScaleIn';
 import { type Bar, lastBar, priorAvgVolume, body, inZone } from '../risk/bars';
+
+import { userStrategySignal, type UserStrategySignalSpec } from './userStrategySignal';
+import { PAPER_SWING_RECLAIM, planSwingReclaim } from './paperSwingReclaim';
 
 export type EntrySignalId =
   | 'trend-follow' | 'mean-revert' | 'breakout'
   // ── 봉(고가·저가·거래량)을 보는 것들 ──
   // 종가만으로는 표현할 수 없어서 지금까지 만들 수 없던 쪽이다.
-  | 'volume-breakout' | 'liquidity-sweep' | 'fvg-fill' | 'order-block';
+  | 'volume-breakout' | 'liquidity-sweep' | 'fvg-fill' | 'order-block' | typeof PAPER_SWING_RECLAIM
+  // ── 코인 단타가 아닌 쪽 ──
+  // 위 일곱은 전부 "지금 움직이는 것을 쫓는" 쪽이다. 아래 둘은 **기다리는**
+  // 쪽이고, 봉 간격을 길게 두면 스윙이 된다. 축이 서로 달라 **함께 등록한다**
+  // — `PAPER_SWING_RECLAIM`(#858)은 일봉 저점 회복, `wedom-pullback`은 눌림목.
+  // 규칙은 `strategies/wedomScaleIn.ts`에 있다 (#724 작업 17번의 '분할').
+  | 'wedom-pullback'
+  // ── 사용자가 전략 빌더에서 만든 것 ──
+  // 위 아홉은 **이 저장소가 적어 둔** 전략이다. 이것은 사용자가 화면에서
+  // 조건을 조립한 전략을 그대로 돌린다. 조건은 봇 설정(`config`)에 담겨
+  // `SignalInput.userStrategy`로 들어온다 — 규칙이 데이터이므로 id 하나로
+  // 모든 사용자 전략을 받는다.
+  | 'user-strategy';
 
 export const ENTRY_SIGNAL_IDS: readonly EntrySignalId[] =
   ['trend-follow', 'mean-revert', 'breakout',
-    'volume-breakout', 'liquidity-sweep', 'fvg-fill', 'order-block'] as const;
+    'volume-breakout', 'liquidity-sweep', 'fvg-fill', 'order-block',
+    PAPER_SWING_RECLAIM, 'wedom-pullback', 'user-strategy'] as const;
 
 /**
  * 기본값은 지금 돌고 있는 그 전략이다.
@@ -49,6 +66,12 @@ export const ENTRY_SIGNAL_LABEL: Record<EntrySignalId, string> = {
   'liquidity-sweep': '유동성 사냥(전저점 회수)',
   'fvg-fill': '공정가치 갭 되메움',
   'order-block': '오더블록 되돌림',
+  [PAPER_SWING_RECLAIM]: '일봉 저점 회복 스윙',
+  // **'분할'이라고 적지 않는다.** 공용 수량 계산이 단계 몫을 받지 못하고
+  // `maxOpenPositions`가 1이라 실제로는 1단계 한 번만 들어간다 —
+  // 실측과 근거는 `strategies/wedomScaleIn.ts` 머리말에 있다.
+  'wedom-pullback': '웨돔 눌림목 진입 (단타 아님)',
+  'user-strategy': '내가 만든 전략',
 };
 
 /** 박스 양끝으로 볼 구간. 0.2 = 아래 20% / 위 20% */
@@ -82,6 +105,15 @@ export interface SignalInput {
    * 신호를 낸다.
    */
   bars?: Bar[] | null;
+  nowMs?: number;
+  /**
+   * 사용자가 만든 전략. `'user-strategy'` 신호만 읽는다.
+   *
+   * **다른 신호는 이 칸을 보지 않는다.** 보면 저장소가 적어 둔 전략의
+   * 판정이 사용자 데이터에 따라 달라지고, 그러면 전략들의 성적표를
+   * 비교할 수 없다.
+   */
+  userStrategy?: UserStrategySignalSpec | null;
 }
 
 export interface SignalVerdict {
@@ -89,6 +121,9 @@ export interface SignalVerdict {
   side: 'LONG' | 'SHORT' | null;
   /** 들어가는 이유 또는 들어가지 않는 이유. 로그에 그대로 남는다 */
   reason: string;
+  stopPrice?: number;
+  takeProfit?: number;
+  signalDay?: number;
 }
 
 const num = (v: unknown): number | null =>
@@ -348,6 +383,41 @@ function orderBlock(i: SignalInput): SignalVerdict {
   return { side: null, reason: '되돌아갈 오더블록이 없습니다' };
 }
 
+/**
+ * 웨돔 눌림 분할진입.
+ *
+ * 판단은 `strategies/wedomScaleIn.ts`가 한다 — **여기서 다시 적지 않는다.**
+ * 이 함수가 하는 일은 `SignalInput`을 그 모듈의 입력으로 옮기는 것뿐이다.
+ *
+ * **단계는 1단계로 들어간다.** `SignalInput`에는 포지션 상태가 없어서
+ * "이 포지션이 몇 단계까지 채웠는지"를 여기서는 알 수 없다. 모듈은 단계를
+ * 지원하지만, 2단계 이상을 쓰려면 포지션 상태를 `SignalInput`에 실어야
+ * 하고 그것은 일곱 신호가 함께 쓰는 계약 변경이다. 지어내지 않고 1단계로
+ * 둔다 — 그래도 "눌림을 기다려 들어간다"는 성격은 그대로다.
+ */
+/**
+ * 눌림목 **한 번** 진입. 사다리 계산은 `wedomScaleIn`이 하지만, 공용
+ * 진입 경로가 단계 수량을 받지 못하고 포지션 수 상한이 1이라 2·3단계는
+ * 들어가지 못한다(실측은 그 파일 머리말). 그래서 `filledSteps`는 늘
+ * 0이고, 이 래퍼는 **1단계 신호만** 낸다.
+ */
+function wedomPullbackSignal(i: SignalInput): SignalVerdict {
+  const gone = missing(i, ['atr']);
+  if (gone) return { side: null, reason: gone };
+  const d = wedomScaleIn({
+    bars: i.bars ?? null,
+    atr: num(i.view?.atr),
+    // `null`(모름)과 `false`(상승 아님)를 구분해 넘긴다 — 모듈이 모름을
+    // 통과로 읽지 않는다.
+    trendUp: i.trend == null ? null : i.trend === 'uptrend',
+    // 엔진이 단계를 세어 돌려줄 자리가 없다. **0을 '아직 안 채웠다'는
+    // 사실로 적는 것이 아니라, 셀 수 없다는 뜻이다** — 그래서 이 전략은
+    // 1단계만 낸다고 위에 적었다.
+    filledSteps: 0,
+  });
+  return { side: d.side, reason: d.reason };
+}
+
 const SIGNALS: Record<EntrySignalId, (i: SignalInput) => SignalVerdict> = {
   'trend-follow': trendFollow,
   'mean-revert': meanRevert,
@@ -356,6 +426,14 @@ const SIGNALS: Record<EntrySignalId, (i: SignalInput) => SignalVerdict> = {
   'liquidity-sweep': liquiditySweep,
   'fvg-fill': fvgFill,
   'order-block': orderBlock,
+  [PAPER_SWING_RECLAIM]: i => {
+    const signal = planSwingReclaim(i.bars, i.markPrice, i.nowMs ?? NaN);
+    return { ...signal, side: signal.side ?? null };
+  },
+  'wedom-pullback': wedomPullbackSignal,
+  'user-strategy': i => userStrategySignal({
+    spec: i.userStrategy, bars: i.bars, markPrice: i.markPrice,
+  }),
 };
 
 /**

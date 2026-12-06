@@ -168,66 +168,77 @@ export function runPositionScopeTests() {
   // 숫자를 나눠 주문 수량을 정한다. 못 읽은 잔고가 "1만 달러 있음"이 된다.
   //
   // 실제 라우트 핸들러 + 가짜 Supabase. 실제 DB·외부 호출 없음.
-  const adminPath = require.resolve('../supabase/admin');
-  const routePath = require.resolve('../../app/api/paper/positions/route');
+  const routePath = resolve(__dirname, '../../app/api/paper/positions/route.js');
   const FAKE_UID = '00000000-0000-4000-8000-0000000000b7';
+  const FAKE_CHALLENGE = '00000000-0000-4000-8000-0000000000c7';
 
-  // **한 번에 하나씩 돈다.** 라우트는 admin 모듈을 늦게(동적 import로)
-  // 불러온다 — 시험이 겹치면 다른 시험의 가짜 DB를 집는다.
+  // 각 GET에 lexical require를 주입한다. 다른 시험의 admin/route cache는 바꾸지 않는다.
   let chain: Promise<unknown> = Promise.resolve();
-  function callPositions(acctRead: 'ok' | 'error' | 'missing') {
-    const run = chain.then(() => callPositionsOnce(acctRead));
+  function callPositions(acctRead: 'ok' | 'error' | 'missing' | 'data-error', challenge = false) {
+    const run = chain.then(() => callPositionsOnce(acctRead, challenge));
     chain = run.catch(() => undefined);
     return run;
   }
 
-  async function callPositionsOnce(acctRead: 'ok' | 'error' | 'missing') {
-    const oldAdmin = require.cache[adminPath];
-    const oldRoute = require.cache[routePath];
+  async function callPositionsOnce(acctRead: 'ok' | 'error' | 'missing' | 'data-error', challenge: boolean) {
     const inserts: string[] = [];
+    const reads: { table: string; cols: string; filters: Record<string, unknown> }[] = [];
     const fakeDb = {
       from(table: string) {
         let cols = '';
+        const filters: Record<string, unknown> = {};
         const result = () => {
           if (table === 'paper_positions') return { data: [], error: null };
+          if (table === 'paper_challenges') return {
+            data: { id: FAKE_CHALLENGE, paper_account_id: 'acct_challenge', status: 'RUNNING' }, error: null,
+          };
           // 계좌 id 해석(`select('id')`)은 성공한다 — 실패는 그 다음 읽기에서만.
           if (cols === 'id') return { data: { id: 'acct_default' }, error: null };
           if (acctRead === 'error') return { data: null, error: { message: 'fake db failure' } };
           if (acctRead === 'missing') return { data: null, error: null };
           return {
-            data: { id: 'acct_default', user_id: FAKE_UID, balance: 4321, initial_balance: 5000,
-                    total_pnl: -679, total_fees: 0, trade_count: 3, win_count: 1, is_default: true },
-            error: null,
+            data: { id: challenge ? 'acct_challenge' : 'acct_default', user_id: FAKE_UID, balance: 4321, initial_balance: 5000,
+                    total_pnl: -679, total_fees: 0, trade_count: 3, win_count: 1, is_default: !challenge },
+            error: acctRead === 'data-error' ? { message: 'data with read error' } : null,
           };
         };
         const q: any = {
           select(c: string) { cols = String(c); return q; },
-          eq() { return q; }, order() { return q; }, limit() { return q; },
-          maybeSingle() { return Promise.resolve(result()); },
+          eq(key: string, value: unknown) { filters[key] = value; return q; }, order() { return q; }, limit() { return q; },
+          maybeSingle() { reads.push({ table, cols, filters: { ...filters } }); return Promise.resolve(result()); },
           insert() { inserts.push(table); return Promise.resolve({ data: null, error: null }); },
           then(res: any, rej: any) { return Promise.resolve(result()).then(res, rej); },
         };
         return q;
       },
     };
-    require.cache[adminPath] = {
-      id: adminPath, filename: adminPath, loaded: true,
-      exports: { getSupabaseAdmin: () => fakeDb, resolveUserId: async () => FAKE_UID },
-    } as any;
-    delete require.cache[routePath];
+    // 기존 러너가 컴파일한 실제 route.js를 실행한다. TS/devDependency는 요구하지 않는다.
+    const dependencies: Record<string, unknown> = {
+      'next/server': require('next/server'),
+      '@/lib/supabase/admin': { getSupabaseAdmin: () => fakeDb, resolveUserId: async () => FAKE_UID },
+      '@/lib/engine/paperStore': require('../engine/paperStore'),
+      '@/lib/engine/paperScope': require('../engine/paperScope'),
+      '@/lib/engine/paperChallengeScope': require('../engine/paperChallengeScope'),
+      '@/lib/engine/paperAvailable': require('../engine/paperAvailable'),
+      '@/lib/trading/ledgerLiquidation': require('./ledgerLiquidation'),
+      '@/lib/portfolio/paperAccount': require('../portfolio/paperAccount'),
+      '@/lib/portfolio/stats': require('../portfolio/stats'),
+    };
+    const fixtureRequire = (id: string) => {
+      if (!(id in dependencies)) throw new Error('fixture dependency not allowed: ' + id);
+      return dependencies[id];
+    };
+    const mod = { exports: {} as any };
+    new Function('require', 'module', 'exports', readFileSync(routePath, 'utf8'))(
+      fixtureRequire, mod, mod.exports);
     const url = new URL('https://example.test/api/paper/positions');
+    if (challenge) url.searchParams.set('challengeId', FAKE_CHALLENGE);
     const request: any = {
       nextUrl: url, url: url.toString(),
       headers: { get(n: string) { return n.toLowerCase() === 'authorization' ? 'Bearer fake' : null; } },
     };
-    try {
-      const mod = require(routePath);
-      const res = await mod.GET(request);
-      return { status: res.status, body: await res.json(), inserts };
-    } finally {
-      if (oldAdmin) require.cache[adminPath] = oldAdmin; else delete require.cache[adminPath];
-      if (oldRoute) require.cache[routePath] = oldRoute; else delete require.cache[routePath];
-    }
+    const res = await mod.exports.GET(request);
+    return { status: res.status, body: await res.json(), inserts, reads };
   }
 
   test('★ 기본 장부 잔고를 못 읽으면 지어낸 10,000이 아니라 503이다', async () => {
@@ -251,5 +262,41 @@ export function runPositionScopeTests() {
     eq(r.body.ok, true, 'ok:true');
     eq(r.body.account.balance, 4321, '읽은 잔고');
     eq(r.body.account.available, 4321, '열린 포지션이 없으면 가용 = 잔고');
+    const accountReads = r.reads.filter(x => x.table === 'paper_accounts' && x.cols === '*');
+    eq(accountReads.length, 1, '해석한 계좌의 요약을 한 번 읽는다');
+    eq(accountReads[0].filters.id, 'acct_default', '해석한 계좌 id로 읽는다');
+    eq(accountReads[0].filters.user_id, FAKE_UID, '호출자 소유 범위로 읽는다');
   });
+
+  test('★ 계좌 data와 error가 함께 오면 data를 성공으로 내보내지 않는다', async () => {
+    const r = await callPositions('data-error');
+    eq(r.status, 503, '조회 오류가 유효해 보이는 data보다 우선이다');
+    eq(r.body.error, 'account_unreadable');
+    eq(r.body.account, undefined, '불확실한 계좌 요약을 내보내지 않는다');
+    eq(r.inserts.length, 0, '읽기 실패를 계좌 생성으로 복구하지 않는다');
+  });
+
+  test('챌린지 장부도 호출자와 전용 계좌 범위로만 요약을 읽는다', async () => {
+    const r = await callPositions('ok', true);
+    eq(r.status, 200);
+    eq(r.body.challengeId, FAKE_CHALLENGE);
+    eq(r.body.account.balance, 4321);
+    const challengeRead = r.reads.find(x => x.table === 'paper_challenges');
+    eq(challengeRead?.filters.id, FAKE_CHALLENGE);
+    eq(challengeRead?.filters.user_id, FAKE_UID);
+    const accountReads = r.reads.filter(x => x.table === 'paper_accounts');
+    eq(accountReads.length, 1, '기본 계좌를 별도로 읽지 않는다');
+    eq(accountReads[0].filters.id, 'acct_challenge');
+    eq(accountReads[0].filters.user_id, FAKE_UID);
+    eq(r.inserts.length, 0);
+  });
+
+  test('★ 챌린지 계좌도 data와 error가 함께 오면 요약을 내보내지 않는다', async () => {
+    const r = await callPositions('data-error', true);
+    eq(r.status, 503);
+    eq(r.body.error, 'account_unreadable');
+    eq(r.body.account, undefined);
+    eq(r.inserts.length, 0);
+  });
+
 }
