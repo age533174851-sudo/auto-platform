@@ -11,6 +11,7 @@
 import { test, eq, assert, close } from '../../test/harness';
 import { assessLiquidationDistance, type LiquidationDistanceInput } from './liquidationDistance';
 import { solveLiquidationPrice, type BracketTier } from '../safety/liquidationPrice';
+import { parseBrackets } from '../exchanges/leverageBracket';
 
 /** 바이낸스 BTCUSDT 대표 구간 — `[상한, MMR, 공제액]` */
 const BRACKETS: BracketTier[] = [
@@ -110,6 +111,41 @@ export function runLiquidationDistanceTests() {
       'MAINTENANCE_TIER_MISSING', '★ 빠진 공제액이 0으로 읽혀 통과했다');
     eq(assessLiquidationDistance(ok({ brackets: [[Infinity, '' as any, 0]] })).code,
       'MAINTENANCE_TIER_MISSING', '★ 빈 문자열이 0으로 읽혔다');
+  });
+
+  test('응답에 공제액(cum)이 없는 구간은 파서를 지나도 0이 되지 않는다', () => {
+    // 위 시험은 관문에 null을 **직접** 넣는다. 그런데 실제 입력은
+    // `parseBrackets`를 지나 온다 — 그 파서가 빠진 `cum`을 '0'으로
+    // 채우면 관문은 null을 볼 기회가 없고, 공제액 0으로 청산가를 푼다.
+    // 2구간 이상에서 공제액 0은 LONG 청산가를 낮춰 거리를 **넓게** 적는다
+    // (fail-open). 그래서 실제 응답 모양으로 두 단계를 이어서 본다.
+    const parsed = parseBrackets({
+      symbol: 'BTCUSDT',
+      brackets: [
+        { bracket: 1, initialLeverage: 125, notionalCap: 50_000, notionalFloor: 0,
+          maintMarginRatio: 0.004, cum: 0 },
+        // 2구간 — `cum` 칸이 빠졌다
+        { bracket: 2, initialLeverage: 100, notionalCap: 500_000, notionalFloor: 50_000,
+          maintMarginRatio: 0.005 },
+      ],
+    });
+    // 명목가 100,000 → 2구간에서 청산가를 풀어야 하는 주문
+    const v = assessLiquidationDistance(ok({ quantity: 2, brackets: parsed }));
+    eq(v.ok, false, `★ 응답에 없는 공제액을 0으로 채워 100배 청산거리를 통과시켰다 — ${v.reason}`);
+    eq(v.code, 'MAINTENANCE_TIER_MISSING');
+
+    // 반대로 `cum`이 **실제로 0**이면 그대로 0이다 — 1구간의 정상 값이다.
+    eq(parsed[0][2], 0, '★ 응답이 준 공제액 0을 버렸다');
+    // 공제액이 다 있는 응답은 계속 통과한다.
+    const full = parseBrackets({
+      symbol: 'BTCUSDT',
+      brackets: [
+        { notionalCap: 50_000, maintMarginRatio: 0.004, cum: 0 },
+        { notionalCap: 500_000, maintMarginRatio: 0.005, cum: 50 },
+      ],
+    });
+    const fv = assessLiquidationDistance(ok({ quantity: 2, brackets: full }));
+    eq(fv.ok, true, `★ 정상 응답이 막혔다 — ${fv.reason}`);
   });
 
   test('구간에 쓸 수 없는 값이 있으면 거부한다', () => {
