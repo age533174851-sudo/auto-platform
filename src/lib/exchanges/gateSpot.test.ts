@@ -26,7 +26,7 @@
 // 네트워크를 타지 않는다 — 판정은 모두 순수 함수다.
 
 import { test, eq, assert } from '../../test/harness';
-import { spotAmountOrNull, spotFreeOf, type GateSpotBalance } from './gateSpot';
+import { spotAmountOrNull, spotFreeOf, spotBalancesFromRaw, type GateSpotBalance } from './gateSpot';
 // **상대경로여야 한다.** 이 저장소의 mjs 하네스는 src를 node_modules 없이
 // 컴파일해 돌리므로 `@/` 별칭은 런타임 require에서 깨진다.
 import { checkIntent } from '../markets/marketType';
@@ -79,8 +79,39 @@ export function runGateSpotBalanceTests() {
   });
 
   test('목록이 배열이 아니어도 던지지 않는다', () => {
-    eq(spotFreeOf(null as any, 'BTC'), 0);
-    eq(spotFreeOf(undefined as any, 'BTC'), 0);
+    eq(spotFreeOf(null as any, 'BTC'), null);
+    eq(spotFreeOf(undefined as any, 'BTC'), null);
+  });
+
+  for (const [name, raw] of [
+    ['object', {}], ['null', null], ['string', 'bad'], ['boolean', false],
+    ['null row', [null]], ['missing currency', [{ available: '7' }]],
+    ['blank currency', [{ currency: ' ', available: '7' }]],
+    ['array currency', [{ currency: ['BTC'], available: '7' }]],
+    ['duplicate amount', [{ currency: 'BTC', available: '7' }, { currency: 'BTC', available: '2' }]],
+    ['duplicate unreadable', [{ currency: 'BTC', available: '7' }, { currency: 'btc', available: null }]],
+  ] as Array<[string, unknown]>) {
+    test(`an unreadable or ambiguous snapshot cannot prove zero holdings: ${name}`, () => {
+      const balances = spotBalancesFromRaw(raw);
+      eq(balances, null);
+      const verdict = checkIntent({ market: 'SPOT', side: 'SELL', quantity: 5,
+        heldQty: spotFreeOf(balances as any, 'BTC') });
+      eq(verdict.ok, false);
+      assert(/확인하지 못/.test(verdict.reason || ''), 'unknown snapshot became a known holding');
+    });
+  }
+
+  test('valid snapshots preserve absent currency, explicit zero and available quantity', () => {
+    eq(spotFreeOf(spotBalancesFromRaw([])!, 'BTC'), 0);
+    eq(spotFreeOf(spotBalancesFromRaw([{ currency: 'ETH', available: '3' }])!, 'BTC'), 0);
+    eq(spotFreeOf(spotBalancesFromRaw([{ currency: 'BTC', available: '0' }])!, 'BTC'), 0);
+    const balances = spotBalancesFromRaw([{ currency: 'btc', available: '7', locked: null }])!;
+    eq(spotFreeOf(balances, 'BTC'), 7);
+    eq(balances[0].locked, null);
+  });
+
+  test('duplicate normalized target rows do not select the first amount', () => {
+    eq(spotFreeOf([row('BTC', '7'), row('BTC', '2')], 'BTC'), null);
   });
 
   // ── ④ 매도 관문에 닿는 문구 — 없는 사실을 지어내지 않는다 ──

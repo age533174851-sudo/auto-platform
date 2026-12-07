@@ -60,21 +60,42 @@ export function spotAmountOrNull(v: unknown): number | null {
  * 0으로 섞여 들어간다. 실제로 그랬다.
  */
 export function spotFreeOf(rows: GateSpotBalance[], currency: string): number | null {
-  const hit = (Array.isArray(rows) ? rows : []).find(b => b?.currency === currency);
+  if (!Array.isArray(rows)) return null;
+  const hits = rows.filter(b => b?.currency === currency);
+  // An ambiguous duplicate is not evidence for whichever row arrived first.
+  if (hits.length > 1) return null;
+  const hit = hits[0];
   if (!hit) return 0;
   return hit.free;
+}
+
+/** Only a complete, identifiable snapshot can prove a currency is absent. */
+export function spotBalancesFromRaw(raw: unknown): GateSpotBalance[] | null {
+  if (!Array.isArray(raw)) return null;
+  const balances: GateSpotBalance[] = [];
+  const currencies = new Set<string>();
+  for (const row of raw) {
+    if (!row || typeof row.currency !== 'string') return null;
+    const currency = row.currency.trim().toUpperCase();
+    if (!currency || currencies.has(currency)) return null;
+    currencies.add(currency);
+    balances.push({
+      currency,
+      free: spotAmountOrNull(row.available),
+      locked: spotAmountOrNull(row.locked),
+    });
+  }
+  return balances;
 }
 
 /** 현물 잔고. 실패하면 던진다 — 빈 배열로 덮으면 '보유 0'과 구분이 안 된다 */
 export async function getGateSpotBalances(
   key: string, secret: string, testnet = false,
 ): Promise<GateSpotBalance[]> {
-  const rows = await gateReq<any[]>('GET', '/api/v4/spot/accounts', { key, secret, testnet });
-  return (Array.isArray(rows) ? rows : []).map(b => ({
-    currency: String(b?.currency ?? '').toUpperCase(),
-    free: spotAmountOrNull(b?.available),
-    locked: spotAmountOrNull(b?.locked),
-  }));
+  const raw = await gateReq<unknown>('GET', '/api/v4/spot/accounts', { key, secret, testnet });
+  const balances = spotBalancesFromRaw(raw);
+  if (balances === null) throw new Error('Gate 현물 잔고 목록을 확인하지 못했습니다');
+  return balances;
 }
 
 export interface GateSpotPairInfo {
