@@ -476,8 +476,11 @@ async function placeGateSpot(
   if (ctx.side === 'SELL') {
     try {
       const balances = await gs.getGateSpotBalances(ctx.apiKey, ctx.secret, ctx.testnet);
-      const hit = balances.find(b => b.currency === p.base);
-      heldQty = hit ? hit.free : 0;   // 목록을 받았는데 없으면 진짜 0이다
+      // **판정을 여기서 조립하지 않는다.** 예전에는 `hit ? hit.free : 0`이었고,
+      // 행은 받았는데 금액 칸을 못 읽은 경우가 그 0에 섞여 들어갔다 —
+      // 그러면 checkIntent가 "보유 수량(0)보다 많이 팔 수 없습니다"라고
+      // **거래소 증거 없이 보유 0을 단정한다.**
+      heldQty = gs.spotFreeOf(balances, p.base);
     } catch { heldQty = null; }
   }
 
