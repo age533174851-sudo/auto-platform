@@ -156,6 +156,27 @@ export function runRiskStoreTests() {
     eq(s.mode, getDefaultSettings().mode);
   });
 
+  for (const bad of ['Infinity', '1e999']) {
+    test(`overflow daily limit uses the existing invalid-number fallback: ${bad}`, () => {
+      eq(settingsFromRaw(safeRec({ dailyMaxLossKRW: bad })).dailyMaxLossKRW, 100_000);
+    });
+  }
+  test('JSON numeric exponent overflow is not an unlimited daily limit', () => {
+    const overflow = safeRec().replace('"dailyMaxLossKRW":100000', '"dailyMaxLossKRW":1e999');
+    eq(settingsFromRaw(overflow).dailyMaxLossKRW, 100_000);
+  });
+  test('write clamp removes positive infinity before JSON can turn it into null', () => {
+    const s = clampSetting({ ...RISK_PRESETS.safe, updatedAt: 1, dailyMaxLossKRW: Infinity });
+    eq(s.dailyMaxLossKRW, 100_000);
+    eq(JSON.parse(raw(s)).dailyMaxLossKRW, 100_000);
+  });
+  test('a large finite user daily limit is preserved without introducing a new ceiling', () => {
+    eq(settingsFromRaw(safeRec({ dailyMaxLossKRW: 1e12 })).dailyMaxLossKRW, 1e12);
+  });
+  test('negative infinity keeps the existing lower clamp', () => {
+    eq(settingsFromRaw(safeRec({ dailyMaxLossKRW: '-Infinity' })).dailyMaxLossKRW, 1);
+  });
+
   // ── ⑥ 쓰기 경로와 읽기 경로가 같은 판정을 쓴다 ───────────────
   test('clampSetting 과 settingsFromRaw 의 판정이 갈리지 않는다', () => {
     const broken = { ...RISK_PRESETS.safe, updatedAt: 1, mode: 'turbo', safetyEnabled: 0,

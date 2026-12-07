@@ -192,6 +192,9 @@ export function appendHistory(entries: RiskHistoryEntry[]): void {
 // 자동매매 화면이 `.color` 에서 죽는다 (AutoPage 의 모드 배지).
 // 불리언이 아닌 값을 "안전장치 OFF"로 읽지 않는다 — 확인하지 못한 것은 통과가 아니다.
 export function clampSetting(s: RiskSettings): RiskSettings {
+  // Clamp first to preserve the existing lower bound; positive overflow must
+  // use the existing invalid-number fallback rather than disable daily loss.
+  const dailyMaxLoss = Math.max(1, Number(s.dailyMaxLossKRW) || 100_000);
   return {
     ...s,
     mode:                 isRiskMode(s?.mode) ? s.mode : getDefaultSettings().mode,
@@ -202,7 +205,7 @@ export function clampSetting(s: RiskSettings): RiskSettings {
     consecutiveLossLimit: Math.max(1,   Math.min(20,  Number(s.consecutiveLossLimit) || 1)),
     cooldownMinutes:      Math.max(0,   Math.min(1440, Number(s.cooldownMinutes) || 0)),
     dailyMaxLossKRW:      s.dailyMaxLossKRW === null ? null
-                          : Math.max(1, Number(s.dailyMaxLossKRW) || 100_000),
+                          : Number.isFinite(dailyMaxLoss) ? dailyMaxLoss : 100_000,
     maxDrawdownPct:       s.maxDrawdownPct === null ? null
                           : Math.max(0.5, Math.min(100, Number(s.maxDrawdownPct) || 15)),
   };
