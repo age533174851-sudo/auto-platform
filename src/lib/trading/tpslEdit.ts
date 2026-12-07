@@ -102,3 +102,62 @@ export function readTpslEditValue(v: unknown): TpslEditValue {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? { kind: 'SET', price: n } : { kind: 'INVALID' };
 }
+
+// ══════════════ 방향을 무엇에 대고 보는가 ══════════════
+//
+// `/api/paper/modify`는 "롱 손절이 기준가 위면 걸자마자 발동한다"를 막는다.
+// 그 기준가는 **지금 시세**가 정본이고, 시세를 못 읽으면 진입가로라도 본다 —
+// 아무 검사 없이 통과시키면 조회가 실패한 순간에만 즉시 발동값이 걸리는
+// 길이 생긴다.
+//
+// 그런데 **진입가 칸도 못 읽을 수 있다.** `paper_positions.entry_price`는
+// `NUMERIC NOT NULL`이지만 `CHECK`가 없어 **스키마가 0을 허용한다**(010).
+// 라우트는 그 자리를 `Number(pos.entry_price) || null`로 읽었고, 그래서
+// `0`·`null`·`''`·`'abc'`에서 **기준가가 없어 검사가 아예 돌지 않는데**
+// 응답은 "진입가 기준으로만 확인했습니다"라고 적었다. 확인하지 않은 것을
+// 확인했다고 적는 것이 이 저장소에서 가장 비싼 종류의 거짓이다.
+//
+// `Number(true)`는 1이다. 참/거짓이 진입가 칸에 오면 **기준가 1**이 되어,
+// 지어낸 값에 방향을 대고 판정한다. 그래서 위 `readTpslEditValue`가
+// 본문 칸에 쓰는 것과 **같은 규칙**을 여기서도 쓴다 — 규칙이 칸마다 다르면
+// 언젠가 갈린다.
+
+/** 가격 칸 하나. 양의 유한수만. 참/거짓·빈칸·문자는 `null` */
+export function tpslPriceOrNull(v: unknown): number | null {
+  if (typeof v !== 'number' && typeof v !== 'string') return null;
+  if (typeof v === 'string' && v.trim() === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export type TpslReference =
+  /** 지금 시세로 본다 — 발동 감시기와 같은 값이다 */
+  | { kind: 'MARK'; price: number }
+  /** 시세를 못 읽어 진입가로 본다. **느슨한 검사다** */
+  | { kind: 'ENTRY'; price: number }
+  /** 기준가가 없다 — **검사할 수 없다** */
+  | { kind: 'NONE' };
+
+/**
+ * 방향 검사의 기준가를 고른다. **값을 지어내지 않는다.**
+ *
+ * 둘 다 못 읽으면 `NONE`이고, 그때 라우트는 **저장하지 않는다** —
+ * 검사하지 못한 것을 "확인했습니다"로 적는 길을 막는다.
+ */
+export function tpslReference(mark: unknown, entryPrice: unknown): TpslReference {
+  const m = tpslPriceOrNull(mark);
+  if (m !== null) return { kind: 'MARK', price: m };
+  const e = tpslPriceOrNull(entryPrice);
+  if (e !== null) return { kind: 'ENTRY', price: e };
+  return { kind: 'NONE' };
+}
+
+/** 화면에 그대로 적는 한 줄. 기준가가 없으면 **왜 저장하지 않았는지** */
+export function tpslReferenceMessage(ref: TpslReference): string {
+  if (ref.kind === 'MARK') return '저장했습니다';
+  if (ref.kind === 'ENTRY') {
+    return '저장했습니다 — 시세를 못 읽어 진입가 기준으로만 확인했습니다';
+  }
+  return '시세도 진입가도 읽지 못해 손절·익절을 바꾸지 않았습니다 — '
+       + '걸자마자 발동하는 값인지 확인할 수 없었습니다';
+}
