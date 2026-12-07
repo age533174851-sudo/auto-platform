@@ -22,18 +22,35 @@
 // 서버와 **같은 함수**(`sellAmountOf`)로 한다.
 
 import { sellAmountOf, sellAmountFailed, type SellAmount } from '../engine/paperSellRequest';
+// 보유 한 줄을 읽었는가 — **라우트와 같은 함수**다. 여기서 다시 판정하면
+// 화면이 통과시킨 줄을 DB가 `UNREADABLE_LOT`으로 거부하는 조합이 남는다.
+import { holdingUnreadable, holdingUnreadableReason }
+  from '../engine/paperHoldingRow';
 import { unsupported, type Support } from './capability';
 
-/** `/api/paper/holdings`가 주는 한 줄. **화면이 만들지 않는다** */
+/**
+ * `/api/paper/holdings`가 주는 한 줄. **화면이 만들지 않는다**
+ *
+ * 숫자 칸이 전부 `number | null`인 이유: `paper_holdings`의 집계 칸은
+ * NULL로 나올 수 있고, 라우트는 그것을 **0으로 메우지 않는다.** 어느 칸을
+ * 못 읽었는지는 `unreadable`에 이름으로 온다.
+ */
 export interface SellHolding {
-  symbol: string;
-  market: string;
-  quantity: number;
-  totalNotional: number;
-  entryFeeBasis: number;
+  symbol: string | null;
+  market: string | null;
+  quantity: number | null;
+  totalNotional: number | null;
+  entryFeeBasis: number | null;
   /** 수수료를 넣지 않은 체결평균가. 없으면 null — 0으로 적지 않는다 */
   avgPrice: number | null;
-  lots: number;
+  lots: number | null;
+  /**
+   * 읽지 못한 칸 이름. 없거나 빈 배열이면 전부 읽었다.
+   *
+   * ★ **옛 응답에는 이 칸이 없다.** 그래서 선택 칸이다 — 없으면
+   *   `holdingUnreadable`이 `false`를 주고 지금까지와 같게 동작한다.
+   */
+  unreadable?: readonly string[];
 }
 
 /** 사용자가 지금 어느 칸으로 정하고 있는가. **둘 다는 없다** */
@@ -59,7 +76,12 @@ export function holdingFor(
   if (!s || !m) return null;
   for (const h of holdings) {
     if (!h) continue;
-    if (String(h.symbol).toUpperCase() === s && String(h.market).toUpperCase() === m) return h;
+    // ★ `String(null)`은 `"NULL"`이다. 비교에 그대로 넣으면 종목명이
+    //   `NULL`인 줄이 생기고, 운 나쁘면 엉뚱한 줄과 맞는다. 신원이 없는
+    //   줄은 **어느 종목에도 귀속시키지 않는다** (라우트는 그런 줄이 하나라도
+    //   있으면 목록 자체를 주지 않으므로, 여기까지 오는 것은 옛 응답뿐이다).
+    if (typeof h.symbol !== 'string' || typeof h.market !== 'string') continue;
+    if (h.symbol.toUpperCase() === s && h.market.toUpperCase() === m) return h;
   }
   return null;
 }
@@ -129,6 +151,20 @@ export function sellGate(i: SellGateInput): SellGate {
     return {
       ready: false, block: 'HOLDING_UNKNOWN',
       reason: '보유를 읽지 못했습니다 — 보유가 없다는 뜻이 아닙니다',
+    };
+  }
+  // ★ **"못 읽었다"를 "없다"보다 먼저 본다.**
+  //
+  //   순서가 중요하다. 수량 칸을 못 읽으면 `i.holding.quantity`가 `null`이고,
+  //   아래 `Number(null) > 0`은 거짓이다 — 먼저 물으면 그 줄이 **"팔 수 있는
+  //   보유가 없습니다"**로 끝난다. 그것은 사용자에게 자산이 사라졌다는 말이다.
+  //
+  //   088의 `paper_sell_holding`은 같은 줄을 `UNREADABLE_LOT`으로 거부한다.
+  //   둘 중 한쪽만 알고 있으면 버튼은 열려 있고 DB만 거부한다.
+  if (holdingUnreadable(i.holding)) {
+    return {
+      ready: false, block: 'HOLDING_UNKNOWN',
+      reason: holdingUnreadableReason(i.holding),
     };
   }
   if (!i.holding || !(Number(i.holding.quantity) > 0)) {
