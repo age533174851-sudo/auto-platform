@@ -202,7 +202,14 @@ export async function POST(req: NextRequest) {
       const scope = await resolvePaperScope(sb, uid);
       if (paperScopeFailed(scope)) throw new Error(scope.reason);
       accountId = scope.accountId;
-      balance = Number(acct.balance) || 0;
+      // **챌린지 갈래와 같은 규칙이다.** 예전 한 줄은 `Number(acct.balance) || 0`
+      // 이었다. 못 읽은 잔고가 0이 되면 계획이 "잔고를 확인하지 못했습니다"
+      // 대신 "가상 잔고가 부족합니다 — 보유 0.00 USDT … 충전하세요"를 적는다.
+      // 읽기 실패를 충전하라는 지시로 바꾸지 않는다. `null`·`''`도 0이 아니다.
+      const raw = acct?.balance;
+      const b = raw == null || raw === '' ? NaN : Number(raw);
+      if (!Number.isFinite(b)) throw new Error('기본 계좌 잔고를 읽지 못했습니다');
+      balance = b;
     }
     // **조회 실패는 "열린 포지션 0건"이 아니다.**
     // 예전에는 `error`를 버리고 `data`만 썼다. SELECT가 실패하면 `open`이
