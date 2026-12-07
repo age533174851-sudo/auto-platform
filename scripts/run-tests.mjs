@@ -376,6 +376,7 @@ import { runGateCloseTests } from './src/test/integration/gateCloseIntegration.t
 import { runGateOrderReadTests } from './src/test/integration/gateOrderReadIntegration.test';
 import { runKillAlertTests } from './src/lib/risk/killAlert.test';
 import { runPaperAccountTests } from './src/lib/portfolio/paperAccount.test';
+import { runPositionCloseTests } from './src/lib/accounts/positionClose.test';
 import { runPaperWiringTests } from './src/lib/portfolio/paperWiring.test';
 import { runPaperOrderTelemetryTests } from './src/lib/engine/paperOrderTelemetry.test';
 import { runPaperUnifyTests } from './src/lib/portfolio/paperUnify.test';
@@ -550,6 +551,7 @@ runTradeVenueTests(); runHighWaterTests(); runOrphanSweepTests(); runPaperAccoun
 runScheduledExitRunnerTests(); runScalpSignalDiagnosisTests(); runRunStrategyDiagnosisTests(); runEntryWindowDueTests(); runForcedEntryWindowWakeTests(); runDailyForcedEntryTests(); runPaperBotPerfTests(); runPaperBotPerfViewTests();
 runNextRunTextTests(); runSyntheticSweepTests(); runCollectLimitsTests(); runVenuePositionOpsTests(); runCancelReceiptTests(); runKillSwitchSelfHealTests(); runProtectiveReadbackTests(); runStrategyFactoryTests();
 runRiskStoreTests();
+runPositionCloseTests();
 runGateSpotBalanceTests();
 // 비동기 테스트가 끝나기 전에 집계하면 실패가 통과로 잡힌다.
 // CommonJS로 컴파일되므로 최상위 await을 못 쓴다 — 즉시 실행 함수로 감싼다.
