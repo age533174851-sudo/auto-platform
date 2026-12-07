@@ -255,5 +255,12 @@ export function runStopPresetTests() {
     eq(r.body.refBasis, 'ENTRY');
     assert(/진입가 기준으로만/.test(String(r.body.message)), String(r.body.message));
   });
-}
 
+  test('★ 라우트: 기준가를 못 읽으면 보호값 지우기도 저장하지 않는다', async () => {
+    const r = await modifyRoute(OPEN_POS({ entry_price: 0 }),
+      { positionId: 'p1', stopLoss: null, takeProfit: null });
+    eq(r.status, 503);
+    eq(r.body.error, 'no_reference_price');
+    eq(r.wrote, null, '확인 불가 상태에서 기존 보호값을 지웠습니다');
+  });
+}

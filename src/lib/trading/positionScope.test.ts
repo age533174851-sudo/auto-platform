@@ -174,21 +174,28 @@ export function runPositionScopeTests() {
 
   // 각 GET에 lexical require를 주입한다. 다른 시험의 admin/route cache는 바꾸지 않는다.
   let chain: Promise<unknown> = Promise.resolve();
-  function callPositions(acctRead: 'ok' | 'error' | 'missing' | 'data-error', challenge = false) {
-    const run = chain.then(() => callPositionsOnce(acctRead, challenge));
+  function callPositions(acctRead: 'ok' | 'error' | 'missing' | 'data-error', challenge = false,
+                         closedRows: any[] = []) {
+    const run = chain.then(() => callPositionsOnce(acctRead, challenge, closedRows));
     chain = run.catch(() => undefined);
     return run;
   }
 
-  async function callPositionsOnce(acctRead: 'ok' | 'error' | 'missing' | 'data-error', challenge: boolean) {
+  async function callPositionsOnce(acctRead: 'ok' | 'error' | 'missing' | 'data-error', challenge: boolean,
+                                   closedRows: any[] = []) {
     const inserts: string[] = [];
     const reads: { table: string; cols: string; filters: Record<string, unknown> }[] = [];
     const fakeDb = {
       from(table: string) {
         let cols = '';
+        // 열린 포지션 조회에는 `.limit()`이 없고 청산 조회에만 있다 —
+        // 그 상한을 받아 **라우트가 보는 창**을 그대로 만든다.
+        let lim: number | null = null;
         const filters: Record<string, unknown> = {};
         const result = () => {
-          if (table === 'paper_positions') return { data: [], error: null };
+          if (table === 'paper_positions') {
+            return { data: lim == null ? [] : closedRows.slice(0, lim), error: null };
+          }
           if (table === 'paper_challenges') return {
             data: { id: FAKE_CHALLENGE, paper_account_id: 'acct_challenge', status: 'RUNNING' }, error: null,
           };
@@ -204,7 +211,8 @@ export function runPositionScopeTests() {
         };
         const q: any = {
           select(c: string) { cols = String(c); return q; },
-          eq(key: string, value: unknown) { filters[key] = value; return q; }, order() { return q; }, limit() { return q; },
+          eq(key: string, value: unknown) { filters[key] = value; return q; }, order() { return q; },
+          limit(n: number) { lim = Number(n); return q; },
           maybeSingle() { reads.push({ table, cols, filters: { ...filters } }); return Promise.resolve(result()); },
           insert() { inserts.push(table); return Promise.resolve({ data: null, error: null }); },
           then(res: any, rej: any) { return Promise.resolve(result()).then(res, rej); },
@@ -223,6 +231,7 @@ export function runPositionScopeTests() {
       '@/lib/trading/ledgerLiquidation': require('./ledgerLiquidation'),
       '@/lib/portfolio/paperAccount': require('../portfolio/paperAccount'),
       '@/lib/portfolio/stats': require('../portfolio/stats'),
+      '@/lib/portfolio/paperClosedWindow': require('../portfolio/paperClosedWindow'),
     };
     const fixtureRequire = (id: string) => {
       if (!(id in dependencies)) throw new Error('fixture dependency not allowed: ' + id);
@@ -297,6 +306,41 @@ export function runPositionScopeTests() {
     eq(r.body.error, 'account_unreadable');
     eq(r.body.account, undefined);
     eq(r.inserts.length, 0);
+  });
+
+  // ── `stats`는 **최근 20건 창**이다 — 전체로 적지 않는다 ──
+  //
+  // 예전에는 창의 요약을 그대로 내보냈고 필드 이름이 `closedCount` ·
+  // `winRate` · `totalPnl`이라 전체처럼 읽혔다. 청산 50건(30승 +100 ·
+  // 20패 −50)이고 최근 20건이 전부 패배인 장부에 이 라우트를 돌리면 한
+  // 응답이 **전체 실현손익을 두 부호로** 적었다 — `account.totalPnl`과
+  // `stats.totalPnl`이 서로 반대였다.
+  const loss20 = () => Array.from({ length: 20 }, () => ({
+    realized_pnl: -50, symbol: 'BTCUSDT', side: 'BUY', closed_at: '2026-12-01T00:00:00Z',
+  }));
+
+  test('★ 창이 상한에 닿으면 창의 합계를 전체 실현손익으로 적지 않는다', async () => {
+    const r = await callPositions('ok', false, loss20());
+    eq(r.status, 200);
+    eq(r.body.recentClosed.length, 20, '창은 20행이다');
+    eq(r.body.stats.windowPnl, -1000, '창의 합계는 창의 사실로 남는다');
+    eq(r.body.stats.totalPnl, null, '전체 실현손익을 창의 −1000으로 단정하지 않는다');
+    eq(r.body.stats.closedCount, null, '창의 20행을 청산 횟수로 적지 않는다');
+    eq(r.body.stats.winRate, null, '창의 0%를 전체 승률로 적지 않는다');
+    assert(String(r.body.stats.truncatedReason).includes('account.totalPnl'),
+      '전체를 모르면 어디를 읽어야 하는지 적는다');
+  });
+
+  test('★ 창이 상한 미만이면 그 조회가 전체다 — 전체값을 적는다', async () => {
+    const r = await callPositions('ok', false, [
+      { realized_pnl: 10, symbol: 'BTCUSDT', side: 'BUY', closed_at: '2026-12-01T00:00:00Z' },
+      { realized_pnl: -4, symbol: 'BTCUSDT', side: 'BUY', closed_at: '2026-11-30T00:00:00Z' },
+    ]);
+    eq(r.status, 200);
+    eq(r.body.stats.closedCount, 2);
+    eq(r.body.stats.totalPnl, 6);
+    eq(r.body.stats.winRate, 50);
+    eq(r.body.stats.truncatedReason, null);
   });
 
 }
