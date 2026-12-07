@@ -266,7 +266,7 @@ export async function runGateCloseTests() {
     const credsPath = require.resolve('../../lib/exchanges/loadCreds');
     const routePath = require.resolve('../../app/api/binance/futures/close-position/route');
 
-    async function callRoute(v: FakeVenue): Promise<{ status: number; body: any }> {
+    async function callRoute(v: FakeVenue, percent = 100, positionSide = 'LONG'): Promise<{ status: number; body: any }> {
       const old = {
         admin: require.cache[adminPath], creds: require.cache[credsPath], route: require.cache[routePath],
       };
@@ -278,7 +278,7 @@ export async function runGateCloseTests() {
       delete require.cache[routePath];
       const req: any = {
         headers: { get: () => null },
-        json: async () => ({ connectionId: 'c1', symbol: 'BTCUSDT', positionSide: 'LONG', percent: 100 }),
+        json: async () => ({ connectionId: 'c1', symbol: 'BTCUSDT', positionSide, percent }),
       };
       try {
         const mod = require(routePath);
@@ -346,6 +346,52 @@ export async function runGateCloseTests() {
       assert(/닫을 포지션이 없습니다/.test(String(numericResult.body.message)));
       eq(numericFlat.orderSends().length, 0);
     });
+
+    // A 2xx IOC acknowledgement is not evidence that the requested contracts filled.
+    // Run the real route and transport once; never resubmit an incomplete result.
+    const partialCases: Array<{ name: string; order: Record<string, unknown>;
+      qty: number | null; side?: 'SHORT' }> = [
+      { name: 'unfilled', order: { left: -5 }, qty: 0 },
+      { name: 'partial', order: { left: -2 }, qty: 3 },
+      { name: 'full', order: { left: 0 }, qty: 5 },
+      { name: 'missing left', order: { left: undefined }, qty: null },
+      { name: 'null left', order: { left: null }, qty: null },
+      { name: 'blank left', order: { left: ' ' }, qty: null },
+      { name: 'false left', order: { left: false }, qty: null },
+      { name: 'array left', order: { left: [] }, qty: null },
+      { name: 'excess left', order: { left: -6 }, qty: null },
+      { name: 'opposite left', order: { left: 2 }, qty: null },
+      { name: 'fractional left', order: { left: -1.5 }, qty: null },
+      { name: 'wrong size', order: { size: -4, left: 0 }, qty: null },
+      { name: 'opposite size', order: { size: 5, left: 0 }, qty: null },
+      { name: 'wrong contract', order: { contract: 'ETH_USDT', left: 0 }, qty: null },
+      { name: 'open order', order: { status: 'open', left: -2 }, qty: null },
+      { name: 'missing id', order: { id: undefined, left: 0 }, qty: null },
+      { name: 'decimal strings', order: { size: '-5', left: '-2' }, qty: 3 },
+      { name: 'short partial', order: { size: 5, left: 2 }, qty: 3, side: 'SHORT' },
+    ];
+    for (const c of partialCases) {
+      const venue = new FakeVenue().on(POSITIONS, { json: pos(c.side ? '-10' : '10') })
+        .on(ORDERS, { json: { id: 21, contract: C, size: -5,
+          status: 'finished', finish_as: 'ioc', ...c.order } }, 'POST');
+      const result = await callRoute(venue, 50, c.side || 'LONG');
+      test(`★ ⑰ partial route reports actual IOC evidence: ${c.name}`, () => {
+        eq(result.status, c.qty === 5 ? 200 : 502, String(result.body.message));
+        eq(result.body.ok, c.qty === 5);
+        eq(result.body.requestSubmitted, true);
+        eq(result.body.executed, c.qty !== null && c.qty > 0);
+        eq(result.body.closedQty, c.qty, 'requested quantity is not filled quantity');
+        eq(result.body.requestedQty, 5);
+        eq(result.body.fullClose, false);
+        eq(result.body.fillStatus, c.qty === null ? 'UNCONFIRMED'
+          : c.qty === 0 ? 'UNFILLED' : c.qty === 5 ? 'FILLED' : 'PARTIAL');
+        eq(venue.orderSends().length, 1, 'one request only; no automatic retry');
+        eq((result as any).body.exchange, 'gate');
+        if (c.qty === null) assert(/미확인/.test(result.body.message));
+        else assert(result.body.message.includes(`${c.qty}계약 체결`), result.body.message);
+        if (c.qty !== 5) assert(!/5계약 종료/.test(result.body.message));
+      });
+    }
 
     const filled = new FakeVenue().on(POSITIONS, { json: pos('5') })
       .on(ORDERS, { json: { id: 18, contract: C, size: -5, left: 0,
