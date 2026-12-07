@@ -555,6 +555,19 @@ export function runPaperWiringTests() {
     assert(/availableUsd\s*:\s*available\b/.test(code), '계획에 넘기는 가용 잔고가 그 값이 아니다');
   });
 
+  // `/api/paper/order`의 챌린지 갈래는 "못 읽은 잔고를 0으로 적지 않는다"를
+  // 이미 지켰는데, **기본 계좌 갈래만** `Number(acct.balance) || 0`이었다.
+  // 0이 들어가면 `buildPaperPlan`이 "잔고를 확인하지 못했습니다" 대신
+  // "가상 잔고가 부족합니다 — 보유 0.00 USDT … 충전하세요"를 적는다.
+  // 읽기 실패를 **충전하라는 지시**로 바꿔 내보낸 것이다.
+  test('/api/paper/order: 못 읽은 기본 계좌 잔고를 0으로 적지 않는다', () => {
+    const code = stripComments(readFileSync('src/app/api/paper/order/route.ts', 'utf8'));
+    assert(!/Number\(\s*\w+\??\.balance\s*\)\s*\|\|\s*0/.test(code),
+      '못 읽은 잔고를 0으로 세는 `Number(x.balance) || 0`이 남아 있다');
+    const guards = code.match(/if\s*\(\s*!Number\.isFinite\(\s*\w+\s*\)\s*\)\s*throw\s+new\s+Error\(\s*'[^']*잔고를 읽지 못했습니다/g) ?? [];
+    eq(guards.length, 2, '챌린지·기본 계좌 두 갈래 모두 못 읽은 잔고에서 멈춰야 한다');
+  });
+
   // ── ⑥ 라우트의 `account` 칸이 정본과 다른 답을 적지 않는다 ──
   //
   // `/api/paper/account`는 `readPaperEquity`(정본)를 부른 **직후**, 같은
