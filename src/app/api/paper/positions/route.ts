@@ -11,7 +11,9 @@
 // **청산은 여기에 없다.** `/api/paper/close` 하나뿐이다 (아래 POST 주석 참고).
 import { NextRequest, NextResponse } from 'next/server';
 import { paperReturnVerdict } from '@/lib/portfolio/paperAccount';
-import { paperClosedRowView, paperClosedSummary } from '@/lib/portfolio/stats';
+import { paperClosedRowView } from '@/lib/portfolio/stats';
+import { paperClosedWindowStats, PAPER_CLOSED_WINDOW }
+  from '@/lib/portfolio/paperClosedWindow';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -114,7 +116,8 @@ export async function GET(req: NextRequest) {
 
     const { data: closed, error: closedErr } = await sb.from('paper_positions')
       .select('*').eq('user_id', userId).eq('paper_account_id', accountId)
-      .eq('status', 'closed').order('closed_at', { ascending: false }).limit(20);
+      .eq('status', 'closed').order('closed_at', { ascending: false })
+      .limit(PAPER_CLOSED_WINDOW);
     if (closedErr || !Array.isArray(closed)) {
       return NextResponse.json({
         ok: false, error: 'positions_unreadable',
@@ -126,7 +129,14 @@ export async function GET(req: NextRequest) {
     const closedList = closed;
     // **손익을 못 읽은 청산을 본전(0)이나 패배로 세지 않는다** — 판단은
     // `paperClosedSummary`/`paperClosedRowView` 한 곳이다.
-    const summary = paperClosedSummary(closedList);
+    //
+    // 그리고 **이 목록은 최근 20건 창이다.** 예전에는 창의 요약을 그대로
+    // `stats`로 내보냈고, 필드 이름이 `closedCount`·`winRate`·`totalPnl`이라
+    // 전체처럼 읽혔다. 실제 라우트를 돌려 보면 청산 50건(30승)인 장부에서
+    // 같은 응답이 `account.totalPnl: +2000`과 `stats.totalPnl: −1000`을
+    // 동시에 적었다 — 창이 전체로 둔갑하면 손익의 부호까지 뒤집힌다.
+    // 창이 상한에 닿으면 전체는 이 조회로 모르는 것이고, 모르는 것은 null이다.
+    const summary = paperClosedWindowStats(closedList, PAPER_CLOSED_WINDOW);
 
     // 새 주문에 배정할 수 있는 잔고. 판단은 `/api/paper/account`와 **같은
     // 함수**다 — 사이징 슬라이더가 어느 라우트를 읽든 같은 답을 봐야 한다.
