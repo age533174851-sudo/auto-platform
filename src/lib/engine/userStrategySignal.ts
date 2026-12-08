@@ -50,6 +50,19 @@ export interface UserStrategySignalSpec {
   stopLossPct?: unknown;
   /** 사용자가 적은 익절(%) — 선택 */
   takeProfitPct?: unknown;
+  /**
+   * 사용자가 빌더에서 적은 **최대 배율**. 저장은 `api/strategies` 가
+   * `max_leverage` 로, `api/strategy-accounts` 는 `maxLeverage` 로 한다 —
+   * 그래서 두 표기를 다 받는다.
+   *
+   * **이 신호기는 이 값을 쓰지 않는다.** 수량·증거금은 `paperRunner` 가
+   * 정하고, 봇 배율과 이 상한이 어긋나는지도 거기서 판정한다
+   * (`ownLeverageCap`). 여기 칸이 있는 이유는 하나다 — 그 판정이
+   * 전략에서 값을 읽을 수 있어야 한다.
+   */
+  maxLeverage?: unknown;
+  /** 같은 값의 snake_case 표기 (`api/strategies/route.ts` 가 쓰는 쪽) */
+  max_leverage?: unknown;
 }
 
 export interface UserStrategySignalVerdict {
