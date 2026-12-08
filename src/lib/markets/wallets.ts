@@ -28,6 +28,10 @@
 // 줄어든 것처럼 보인다. 사용자는 손실이 났다고 오해한다.
 // 그래서 조회 실패는 null이고, null이 하나라도 있으면 합계도 null이다.
 
+// 체결 한 줄의 모양은 `costBasis` 가 정본이다. **타입만** 가져온다 —
+// 런타임 import 를 늘리지 않고도 칸이 갈리면 tsc 가 잡는다.
+import type { SpotTrade } from './costBasis';
+
 export interface SpotAsset {
   asset: string;
   free: number;
@@ -312,6 +316,128 @@ export function readSpotAmounts(rows: unknown): SpotAmountsRead {
 
 /** 못 읽은 잔고가 하나라도 있으면 총 평가액은 **모름**이다 */
 export function spotTotalKnown(read: SpotAmountsRead | null | undefined): boolean {
+  if (read == null) return false;
+  return read.unreadable === 0;
+}
+
+/**
+ * **체결 내역을 원가 계산에 넣을 수 있는 모양으로 읽는다.**
+ *
+ * `costBasis.computeCostBasis` 는 자기 주석에 계약을 적어 뒀다 —
+ * *"시간 오름차순 입력을 가정한다 — 순서가 뒤집히면 원가가 틀린다."*
+ * 그런데 호출부 네 곳이 전부 `time: Number(t.time) || 0` 로 읽어서,
+ * **시각을 못 읽은 체결이 가장 오래된 것**이 된다. 실측(2026-12-08):
+ *
+ *     매수 1@100 → 매도 1@200 → 매수 1@300
+ *       시각 정상        : 보유 1 · 평균가 300 · 실현손익 100
+ *       매도의 time=null : 보유 2 · 평균가 200 · 실현손익 0
+ *
+ * `isBuyer: !!t.isBuyer` 는 더 나쁘다 — 칸이 없으면 **매도로 단정**한다:
+ *
+ *     매수 2@100 → (isBuyer 칸 없음) 1@500
+ *       → 실현손익 400 을 지어낸다 (실제가 매수였다면 평균가 233.33 · 손익 0)
+ *
+ * `qty`·`price` 를 못 읽은 줄은 `computeCostBasis` 가 조용히 버리므로
+ * (그 함수의 52행 `continue`), 남은 줄로 낸 평균가가 **전체 평균가로
+ * 적힌다.** 2건 중 1건을 못 읽어도 응답은 평균가를 자신 있게 돌려준다.
+ *
+ * 그래서 이 함수는 **하나라도 못 읽으면 체결을 돌려주지 않는다.**
+ * 일부로 낸 평균 원가는 평균 원가가 아니다. 호출부는 `unreadable` 을
+ * 보고 평균가를 `null` 로 둬야 한다 — `spotTradesKnown` 이 그 판정이다.
+ *
+ * 수량을 낮추거나 사용자의 손절·익절을 건드리지 않는다. 바꾸는 것은
+ * **「확인하지 못한 것을 확인했다고 적지 않는다」** 하나뿐이다.
+ */
+export interface SpotTradeRow extends SpotTrade {
+  /** 거래소가 준 체결 시각(ms). 정렬에 쓰고, 못 읽으면 그 줄은 버려지지 않고 **거부된다** */
+  time: number;
+}
+
+export interface SpotTradesRead {
+  /** 시간 오름차순 체결. **하나라도 못 읽으면 빈 배열** */
+  trades: SpotTradeRow[];
+  /** 못 읽은 체결 줄 수. **목록 자체를 못 읽었으면 `null`**(0 이 아니다) */
+  unreadable: number | null;
+  /** 받은 줄 수. 목록을 못 읽었으면 0 */
+  total: number;
+  /** 못 읽은 이유. 전부 읽었으면 빈 문자열 */
+  reason: string;
+}
+
+/**
+ * 체결 칸은 거래소가 **문자열로 준다**(`myTrades` 의 `qty`·`price`·`commission`).
+ * `getSpotTrades` 는 원시 통과라 여기서 판정한다. `boolean`·`null`·객체는
+ * 수량이 아니다 — `Number(true) === 1` 이 가격 1 을 만들지 않게 막는다.
+ */
+function tradeNum(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (t === '') return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function readSpotTrades(rows: unknown, base: string): SpotTradesRead {
+  if (!Array.isArray(rows)) {
+    return { trades: [], unreadable: null, total: 0,
+      reason: '체결 내역을 읽지 못했습니다 — 거래가 없다는 뜻이 아닙니다' };
+  }
+  // 기초자산을 모르면 **수수료가 수량을 줄였는지** 판단할 수 없다.
+  // `computeCostBasis` 는 `commissionAsset === baseAsset` 일 때만 받은
+  // 수량에서 수수료를 뺀다 — 그 비교를 할 수 없으면 보유가 틀린다.
+  const baseAsset = String(base ?? '').trim().toUpperCase();
+  if (!baseAsset) {
+    return { trades: [], unreadable: null, total: rows.length,
+      reason: '기초자산 이름이 비어 있어 수수료가 수량을 줄였는지 판단할 수 없습니다' };
+  }
+
+  const read: { row: SpotTradeRow; id: number | null; at: number }[] = [];
+  let unreadable = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r == null || typeof r !== 'object') { unreadable++; continue; }
+    const o = r as Record<string, unknown>;
+    // **`!!o.isBuyer` 로 읽지 않는다.** 칸이 없는 것은 매도가 아니다.
+    if (typeof o.isBuyer !== 'boolean') { unreadable++; continue; }
+    const time = tradeNum(o.time);
+    const qty = tradeNum(o.qty);
+    const price = tradeNum(o.price);
+    const commission = tradeNum(o.commission);
+    const asset = typeof o.commissionAsset === 'string' ? o.commissionAsset.trim().toUpperCase() : '';
+    if (time == null || time <= 0) { unreadable++; continue; }
+    if (qty == null || qty <= 0) { unreadable++; continue; }
+    if (price == null || price <= 0) { unreadable++; continue; }
+    // 수수료 0 은 정상이다(면제·프로모션). 음수와 못 읽은 것만 거부한다.
+    if (commission == null || commission < 0) { unreadable++; continue; }
+    if (!asset) { unreadable++; continue; }
+    read.push({
+      row: { time, isBuyer: o.isBuyer, qty, price, commission, commissionAsset: asset, baseAsset },
+      id: tradeNum(o.id), at: i,
+    });
+  }
+
+  if (unreadable > 0) {
+    return { trades: [], unreadable, total: rows.length,
+      reason: `체결 ${unreadable}건을 읽지 못해 평균 매수가를 내지 않았습니다`
+            + ' — 일부로 낸 평균 원가는 평균 원가가 아닙니다' };
+  }
+
+  // 같은 밀리초에 분할 체결이 여럿 올 수 있다. 그때는 거래소가 올려 주는
+  // `id` 로 가른다 — 같은 ms 의 매수와 매도는 순서가 원가를 바꾼다.
+  // `id` 를 못 읽으면 받은 순서를 유지한다(지어낸 순서를 넣지 않는다).
+  const trades = read
+    .slice()
+    .sort((a, b) => (a.row.time - b.row.time)
+      || (a.id != null && b.id != null ? a.id - b.id : 0)
+      || (a.at - b.at))
+    .map(x => x.row);
+
+  return { trades, unreadable: 0, total: rows.length, reason: '' };
+}
+
+/** 체결을 하나라도 못 읽었으면 평균 매수가는 **모름**이다 */
+export function spotTradesKnown(read: SpotTradesRead | null | undefined): boolean {
   if (read == null) return false;
   return read.unreadable === 0;
 }
