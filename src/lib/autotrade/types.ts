@@ -38,6 +38,29 @@ export interface IndicatorSnapshot {
    */
   ichCloudTop?:    number;
   ichCloudBottom?: number;
+  /**
+   * 끝에서 **연속 상승**한 봉 수 (종가 기준). 마지막 봉까지 이어진 것만 센다.
+   * 직전 봉과 같거나 낮으면 0 이다.
+   */
+  upStreak?:   number;
+  /** 끝에서 **연속 하락**한 봉 수 */
+  downStreak?: number;
+  /**
+   * 못 읽은 종가에서 세기를 멈췄나.
+   *
+   * `true` 면 위의 두 수는 **"적어도 이만큼"** 이고 실제로는 더 길 수
+   * 있다. "N봉 연속" 이 거짓으로 나왔을 때 그것이 **FAIL 인지
+   * DATA_MISSING 인지**를 가르는 데 쓴다 — 못 읽은 봉 때문에 모르는 것을
+   * "안 맞았다"로 적지 않는다.
+   */
+  streakCapped?: boolean;
+  /**
+   * 마지막 봉의 True Range ÷ ATR. "변동성이 평소의 몇 배인가" 다.
+   *
+   * **고가·저가가 있을 때만 있다.** 종가 근사 ATR(`atrBasis:
+   * 'close_only'`)로 나누면 갭을 못 본 분모가 되어 배수가 부풀어 오른다.
+   */
+  trRatio?: number;
 }
 
 /**

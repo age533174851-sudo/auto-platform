@@ -17,9 +17,10 @@ import { test, eq, assert } from '../../test/harness';
 import {
   buildSnapshot, snapshotFromCandles, evaluateCondition, evaluateAll, checkComparison,
   calcMACD, calcBollinger, calcStochastic, emaSeries, COMPARISON_OPS,
+  calcStreak, calcTrRatio,
 } from './engine';
 import type { StrategyCondition } from '@/lib/strategies/types';
-import { INDICATOR_LABEL, OPERATOR_LABEL } from '@/lib/strategies/types';
+import { INDICATOR_LABEL, OPERATOR_LABEL, chosenOperator } from '@/lib/strategies/types';
 
 // ── 시계열 고정구 ────────────────────────────────────────────
 // 난수를 안 쓴다. 시험이 돌 때마다 다른 수가 나오면 빨간 줄을 재현할 수 없다.
@@ -472,4 +473,279 @@ export function runAutotradeEngineTests() {
     eq(r.unsupported.length, 0);
     eq(r.allPass, true);
   });
+
+  // ══ ⑤ 어느 지표에도 못 쓰던 연산자 셋 ══
+  //
+  // 기준 SHA `dfaa917e` 에서 지표 12개 × 연산자 15개를 전부 걸어 재 보니
+  // `streak_up` · `streak_down` · `volatility_spike` 는 **쓸 수 있는 지표가
+  // 0개**였다. 전략 빌더는 셋을 고르게 해 주므로, 그걸로 만든 전략은
+  // 일목구름과 같은 이유로 영원히 걸리지 않았다.
+
+  /** 단조 상승 종가 — 잡음 없이 연속을 세기 위해 sin 을 넣지 않는다 */
+  const mono = (n: number, step = 1) =>
+    Array.from({ length: n }, (_, i) => 100 + i * step);
+
+  test('★ 연산자 15개 중 어느 지표에도 못 쓰는 것이 없다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    const pickFor: Record<string, number> = { streak_up: 3, streak_down: 3, volatility_spike: 2 };
+    const dead: string[] = [];
+    for (const op of Object.keys(OPERATOR_LABEL)) {
+      const alive = Object.keys(INDICATOR_LABEL).some(ind => {
+        const r = evaluateCondition(
+          cond({ indicator: ind as any, operator: op as any, value: pickFor[op] ?? 1 }), snap);
+        return r.verdict !== 'UNSUPPORTED';
+      });
+      if (!alive) dead.push(op);
+    }
+    eq(dead.join(','), '');
+  });
+
+  test('★ 연속 상승 N봉을 센다', () => {
+    const up = buildSnapshot(mono(40), vols(40));
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 3 }), up).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_down', value: 3 }), up).verdict, 'FAIL');
+    const down = buildSnapshot(mono(40).slice().reverse(), vols(40));
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_down', value: 3 }), down).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 3 }), down).verdict, 'FAIL');
+  });
+
+  test('★ 연속이 요구한 만큼 안 되면 통과가 아니다', () => {
+    // 마지막 두 걸음만 오르고 그 앞은 내렸다 -> 2봉 연속
+    // (mono(10) 을 뒤집으면 끝이 100 이다. 94 로 내려갔다가 95·96 으로 오른다)
+    const closes = [...mono(10).slice().reverse(), 94, 95, 96];
+    const snap = buildSnapshot(closes, vols(closes.length));
+    eq(snap.upStreak, 2);
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 2 }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 3 }), snap).verdict, 'FAIL');
+  });
+
+  test('★ 종가가 같으면 연속이 끊긴다', () => {
+    const closes = [100, 101, 102, 102];
+    const snap = buildSnapshot(closes, vols(4));
+    eq(snap.upStreak, 0);
+    eq(snap.downStreak, 0);
+  });
+
+  test('★ 값을 안 적으면 3봉이 기본이고, 숫자가 아니면 지어내지 않는다', () => {
+    const closes = [...mono(10).slice().reverse(), 94, 95, 96, 97];   // 3봉 연속 상승
+    const snap = buildSnapshot(closes, vols(closes.length));
+    eq(snap.upStreak, 3);
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up' }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 'abc' as any }), snap).verdict, 'PASS');
+    // 0 이나 음수는 "1봉 이상"으로 올려 잡는다 — 조건 없는 통과를 만들지 않는다
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 0 }), snap).expected, '1봉 이상 연속 상승');
+  });
+
+  test('★ 못 읽은 종가에서 멈춘 것을 "안 맞았다"로 적지 않는다', () => {
+    // 앞쪽이 NaN 이라 세기가 거기서 멈춘다. 2봉까지는 확인됐다.
+    const closes = [100, Number.NaN, 95, 96, 97];
+    const snap = buildSnapshot(closes, vols(5));
+    eq(snap.streakCapped, true);
+    eq(snap.upStreak, 2);
+    // 2봉은 확인됐으니 그대로 통과다
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 2 }), snap).verdict, 'PASS');
+    // 5봉인지는 **모른다** — FAIL 이 아니라 DATA_MISSING 이다
+    const unknown = evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 5 }), snap);
+    eq(unknown.verdict, 'DATA_MISSING');
+    eq(unknown.pass, false);
+  });
+
+  test('★ 마지막 두 봉을 못 읽으면 방향을 0 으로 적지 않는다', () => {
+    eq(calcStreak([100, Number.NaN]), null);
+    eq(calcStreak([100]), null);
+    eq(calcStreak([]), null);
+    eq(calcStreak(null), null);
+    const snap = buildSnapshot([100, Number.NaN], [1, 1]);
+    const r = evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 2 }), snap);
+    eq(r.verdict, 'DATA_MISSING');
+  });
+
+  test('★ calcStreak 은 오른 쪽·내린 쪽을 섞지 않는다', () => {
+    eq(calcStreak([1, 2, 3, 4])!.up, 3);
+    eq(calcStreak([1, 2, 3, 4])!.down, 0);
+    eq(calcStreak([4, 3, 2, 1])!.down, 3);
+    eq(calcStreak([4, 3, 2, 1])!.up, 0);
+    eq(calcStreak([1, 2, 3, 4])!.capped, false);
+  });
+
+  // ── 변동성 확대 ──
+
+  /** 마지막 봉만 폭이 넓은 시계열 */
+  function spikeBars(wide: number) {
+    const closes = mono(40, 0.1);                  // 평소에는 거의 안 움직인다
+    const highs  = closes.map(c => c + 0.05);
+    const lows   = closes.map(c => c - 0.05);
+    highs[highs.length - 1] = closes[closes.length - 1] + wide;
+    lows[lows.length - 1]   = closes[closes.length - 1] - wide;
+    return { closes, highs, lows };
+  }
+
+  test('★ 변동성 확대는 지금 봉 폭을 ATR 과 비교한다', () => {
+    const w = spikeBars(5);
+    const snap = buildSnapshot(w.closes, vols(40), w.highs, w.lows);
+    assert(snap.trRatio != null && snap.trRatio > 2, `배수가 안 나왔다: ${snap.trRatio}`);
+    eq(evaluateCondition(cond({ indicator: 'ATR', operator: 'volatility_spike' }), snap).verdict, 'PASS');
+    // 평범한 봉은 통과가 아니다
+    const calm = buildSnapshot(mono(40, 0.1), vols(40),
+      mono(40, 0.1).map(c => c + 0.05), mono(40, 0.1).map(c => c - 0.05));
+    eq(evaluateCondition(cond({ indicator: 'ATR', operator: 'volatility_spike' }), calm).verdict, 'FAIL');
+  });
+
+  test('★ 배수는 사용자가 적은 값을 쓴다', () => {
+    const w = spikeBars(5);
+    const snap = buildSnapshot(w.closes, vols(40), w.highs, w.lows);
+    const ratio = snap.trRatio!;
+    eq(evaluateCondition(cond({ indicator: 'ATR', operator: 'volatility_spike', value: Math.floor(ratio) }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'ATR', operator: 'volatility_spike', value: Math.ceil(ratio) + 1 }), snap).verdict, 'FAIL');
+  });
+
+  test('★ 고가·저가가 없으면 부풀린 배수를 내지 않는다', () => {
+    // 종가 근사 ATR 을 분모로 쓰면 갭을 못 본 분모가 된다 -> 배수가 부푼다
+    const snap = buildSnapshot(mono(40, 0.1), vols(40));
+    eq(snap.atrBasis, 'close_only');
+    eq(snap.trRatio, undefined);
+    const r = evaluateCondition(cond({ indicator: 'ATR', operator: 'volatility_spike' }), snap);
+    eq(r.verdict, 'DATA_MISSING');
+    eq(r.pass, false);
+    assert(!!r.note && r.note.includes('고가'), `무엇이 없는지 안 적었다: ${r.note}`);
+  });
+
+  test('★ calcTrRatio 는 못 읽은 값에 숫자를 내지 않는다', () => {
+    const w = spikeBars(5);
+    eq(calcTrRatio(w.highs, w.lows, w.closes, 0), null);          // ATR 0 은 분모가 못 된다
+    eq(calcTrRatio(w.highs, w.lows, w.closes, undefined), null);
+    eq(calcTrRatio(undefined, undefined, w.closes, 1), null);
+    const bad = w.highs.slice(); bad[bad.length - 1] = Number.NaN;
+    eq(calcTrRatio(bad, w.lows, w.closes, 1), null);
+    eq(calcTrRatio(w.highs, w.lows.slice(0, 39), w.closes, 1), null);  // 길이 불일치
+  });
+
+  test('★ 모르는 연산자는 쓸 수 있는 것을 알려 준다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    const atr = evaluateCondition(cond({ indicator: 'ATR', operator: 'golden_cross' }), snap);
+    eq(atr.verdict, 'UNSUPPORTED');
+    assert(!!atr.note && atr.note.includes('volatility_spike'), `안 알려 준다: ${atr.note}`);
+    const pc = evaluateCondition(cond({ indicator: 'PriceChange', operator: 'volume_surge' }), snap);
+    eq(pc.verdict, 'UNSUPPORTED');
+    assert(!!pc.note && pc.note.includes('streak_up'), `안 알려 준다: ${pc.note}`);
+  });
+
+  test('★ 기존 PriceChange·ATR 비교는 그대로다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: '>=', value: 0 }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'ATR', operator: '>=', value: 0 }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'ATR' }), snap).verdict, 'UNSUPPORTED');
+  });
+
+  // ══ ⑨ 사용자가 고른 연산자가 **두 자리**에 저장된다 ══
+  //
+  // 빌더의 연산자 드롭다운은 `golden_cross` · `dead_cross` ·
+  // `volume_surge` · `volatility_spike` 네 개를 `signal` 에 적고
+  // `operator` 를 비운다. 자연어 해석기(`api/strategies/parse/route.ts`)는
+  // 같은 뜻을 `operator` 에 적는다.
+  //
+  // 기준 SHA `a4818eac`(main) 와 이 PR 의 `c6ccb5cf` 에서 직접 재서:
+  //
+  //   거래량이 평균의 **1.64배**인 봉에서 「거래량 급증」 조건은
+  //     빌더로 만들면  → `signal` 이 안 읽혀 기본값 1.5배 → **통과**
+  //     자연어로 만들면 → 2배 기준                → **미달**
+  //
+  //   같은 선택인데 어느 화면에서 만들었는지에 따라 진입이 갈렸다.
+  //   사용자가 고른 것은 「급증」 하나뿐이다.
+  //
+  //   「변동성 확대」는 더 심했다 — `operator` 자리에 적는 쓰는 곳이 하나도
+  //   없어서 빌더에서 고르면 **영원히 UNSUPPORTED** 였다. 분기를 넣어
+  //   놓고 배선을 안 한 것이다.
+  //
+  // 분기마다 두 자리를 기억하게 하지 않는다. `chosenOperator` 하나만 본다.
+
+  /** 저장 행에는 타입에 없는 값도 들어온다 — 빈 문자열이 그렇다 */
+  const rawCond = (c: Record<string, unknown>) => c as unknown as StrategyCondition;
+
+  /** 거래량이 평균의 1.64배 — 1.5배 기본값은 통과, 2배(급증)는 미달인 자리 */
+  function surge164() {
+    const closes  = mono(40, 0.1);
+    const volumes = Array.from({ length: 40 }, () => 1000);
+    volumes[volumes.length - 1] = 1700;
+    return buildSnapshot(closes, volumes,
+      closes.map(c => c + 0.05), closes.map(c => c - 0.05));
+  }
+
+  test('★ chosenOperator 는 두 자리를 한 답으로 합친다', () => {
+    eq(chosenOperator(cond({ operator: 'volume_surge' })), 'volume_surge');
+    eq(chosenOperator(cond({ signal: 'volume_surge' })), 'volume_surge');
+    eq(chosenOperator(cond({ operator: '>=' })), '>=');
+    eq(chosenOperator(cond({})), undefined);
+    // 빈 문자열은 "고르지 않았다"다 — `noOp` 과 같은 뜻으로 둔다.
+    // `??` 로 짜면 빈 `signal` 이 뒤 자리를 가려서 사용자가 고른 `>=` 가
+    // 사라진다. 그 경로를 여기서 묶어 둔다.
+    eq(chosenOperator(rawCond({ operator: '' })), undefined);
+    eq(chosenOperator(rawCond({ signal: '', operator: '>=' })), '>=');
+    // 엔진이 교차 연산자에 쓰던 우선순위(signal 먼저)를 바꾸지 않는다
+    eq(chosenOperator(cond({ signal: 'golden_cross', operator: '>=' })), 'golden_cross');
+  });
+
+  test('★ 거래량 급증은 어느 화면에서 만들어도 같은 기준이다', () => {
+    const snap = surge164();
+    const ratio = snap.volume! / snap.volumeAvg!;
+    assert(ratio > 1.5 && ratio < 2,
+      `1.5 와 2 를 가르는 자리가 아니면 이 시험은 아무것도 안 본다: ${ratio}`);
+
+    const byParser  = evaluateCondition(cond({ indicator: 'Volume', operator: 'volume_surge' }), snap);
+    const byBuilder = evaluateCondition(cond({ indicator: 'Volume', signal:   'volume_surge' }), snap);
+
+    // 빌더로 만든 쪽이 1.5배 기본값으로 통과하던 것이 고장이었다
+    eq(byBuilder.expected, '평균 대비 ≥ 2배');
+    eq(byBuilder.verdict, 'FAIL');
+    // 그리고 두 저장 모양의 판정이 **글자까지** 같아야 한다
+    eq(byBuilder.verdict,  byParser.verdict);
+    eq(byBuilder.expected, byParser.expected);
+    eq(byBuilder.current,  byParser.current);
+  });
+
+  test('★ 급증 기준을 넘으면 두 모양 다 통과한다 — 기준만 올린 게 아니다', () => {
+    const closes  = mono(40, 0.1);
+    const volumes = Array.from({ length: 40 }, () => 1000);
+    volumes[volumes.length - 1] = 5000;
+    const snap = buildSnapshot(closes, volumes,
+      closes.map(c => c + 0.05), closes.map(c => c - 0.05));
+    eq(evaluateCondition(cond({ indicator: 'Volume', signal:   'volume_surge' }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'Volume', operator: 'volume_surge' }), snap).verdict, 'PASS');
+  });
+
+  test('★ 변동성 확대를 빌더에서 고르면 실제로 판정된다', () => {
+    const w = spikeBars(5);
+    const snap = buildSnapshot(w.closes, vols(40), w.highs, w.lows);
+    const byBuilder = evaluateCondition(cond({ indicator: 'ATR', signal: 'volatility_spike' }), snap);
+    // 고치기 전에는 UNSUPPORTED 였다 — 쓸 데가 없는 분기였다
+    eq(byBuilder.verdict, 'PASS');
+    const byOperator = evaluateCondition(cond({ indicator: 'ATR', operator: 'volatility_spike' }), snap);
+    eq(byBuilder.verdict,  byOperator.verdict);
+    eq(byBuilder.expected, byOperator.expected);
+    eq(byBuilder.current,  byOperator.current);
+    // 평범한 봉은 빌더 모양에서도 통과가 아니다 (통과로 열어 준 게 아니다)
+    const calmC = mono(40, 0.1);
+    const calm = buildSnapshot(calmC, vols(40), calmC.map(c => c + 0.05), calmC.map(c => c - 0.05));
+    eq(evaluateCondition(cond({ indicator: 'ATR', signal: 'volatility_spike' }), calm).verdict, 'FAIL');
+  });
+
+  test('★ 다른 조건의 판정은 하나도 안 바뀐다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    // 비교 연산자는 `operator` 자리만 쓴다 — 건드리지 않았다
+    eq(evaluateCondition(cond({ indicator: 'RSI', operator: '>=', value: 0 }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'ATR', operator: '>=', value: 0 }), snap).verdict, 'PASS');
+    eq(evaluateCondition(cond({ indicator: 'ATR' }), snap).verdict, 'UNSUPPORTED');
+    // 교차 연산자는 두 자리 다 전부터 읽혔다 — 그대로다
+    const gcSig = evaluateCondition(cond({ indicator: 'MACD', signal:   'golden_cross' }), snap);
+    const gcOp  = evaluateCondition(cond({ indicator: 'MACD', operator: 'golden_cross' }), snap);
+    eq(gcSig.verdict, gcOp.verdict);
+    // Volume 에 엉뚱한 연산자를 넣은 조건의 판정도 전과 같다 (넓히지 않았다)
+    const volGc = evaluateCondition(cond({ indicator: 'Volume', signal: 'golden_cross' }), surge164());
+    eq(volGc.expected, '평균 대비 ≥ 1.5배');
+  });
+
 }
