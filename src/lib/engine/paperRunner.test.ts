@@ -11,9 +11,11 @@
 //   · 같은 봉에서 여러 개가 닿으면 **가장 나쁜 것**이 먼저다
 //   · 수량은 손절까지의 거리로 정한다 (잔고 × 배율은 위험을 정한 것이 아니다)
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, eq, assert } from '../../test/harness';
 import {
-  planExits, planEntry, readRunnerConfig,
+  planExits, planEntry, readRunnerConfig, readRunnerConfigRead,
   DEFAULT_RUNNER, type OpenPaperPos,
 } from './paperRunner';
 import {
@@ -248,6 +250,67 @@ export function runPaperRunnerTests() {
     const c = readRunnerConfig(envOf({ PAPER_STOP_PCT: 'abc', PAPER_RISK_PCT: '-1' }));
     eq(c.stopPct, DEFAULT_RUNNER.stopPct);
     eq(c.riskPctPerTrade, DEFAULT_RUNNER.riskPctPerTrade);
+  });
+
+  // ── 적어 놨는데 쓰이지 못한 설정을 **조용히 넘기지 않는다** ──
+  //
+  // 규칙은 그대로다(유한한 양수만). 바뀐 것은 되돌린 사실이 기록에
+  // 남는다는 것뿐이다 — 오타와 미설정이 같은 모양으로 남으면, 적은
+  // 사람은 자기 값이 먹었다고 생각한 채 다른 설정의 성적을 읽는다.
+
+  test('★ 숫자는 하나도 바뀌지 않았다 — readRunnerConfig 와 .cfg 가 같다', () => {
+    const envs: Record<string, string>[] = [
+      {},
+      { PAPER_RISK_PCT: '2', PAPER_STOP_PCT: '3', PAPER_TP_PCT: '9',
+        PAPER_LEVERAGE: '10', PAPER_MAX_POSITIONS: '3', PAPER_MAX_HOLD_HOURS: '12' },
+      { PAPER_STOP_PCT: 'abc', PAPER_RISK_PCT: '-1' },
+      { PAPER_MAX_HOLD_HOURS: '0' },
+      { PAPER_MAX_HOLD_HOURS: 'Infinity' },
+      { PAPER_LEVERAGE: '   ' },
+    ];
+    for (const e of envs) {
+      const a = readRunnerConfig(envOf(e));
+      const b = readRunnerConfigRead(envOf(e)).cfg;
+      eq(JSON.stringify(b), JSON.stringify(a), `설정이 달라졌다: ${JSON.stringify(e)}`);
+    }
+  });
+
+  test('★ 안 적은 것은 알리지 않는다 — 기본값으로 도는 것이 정상이다', () => {
+    eq(readRunnerConfigRead(envOf({})).unusable.length, 0, '미설정을 고장으로 적었다');
+    eq(readRunnerConfigRead(envOf({ PAPER_LEVERAGE: '' })).unusable.length, 0, '빈 값을 고장으로 적었다');
+    eq(readRunnerConfigRead(envOf({ PAPER_LEVERAGE: '   ' })).unusable.length, 0, '공백을 고장으로 적었다');
+    eq(readRunnerConfigRead(envOf({ PAPER_LEVERAGE: '10' })).unusable.length, 0, '쓸 수 있는 값을 고장으로 적었다');
+  });
+
+  test('★ 비어 있지 않게 적었는데 되돌아간 것은 적는다', () => {
+    const r = readRunnerConfigRead(envOf({ PAPER_STOP_PCT: 'abc', PAPER_RISK_PCT: '-1' }));
+    eq(r.unusable.length, 2, '되돌린 두 건을 적지 않았다');
+    eq(r.unusable.map(u => u.key).sort().join(','), 'PAPER_RISK_PCT,PAPER_STOP_PCT');
+    eq(r.unusable.find(u => u.key === 'PAPER_STOP_PCT')!.used, DEFAULT_RUNNER.stopPct);
+  });
+
+  test('★ 시간청산을 끄려는 두 값 모두 되돌아가고, 되돌아간 것이 적힌다', () => {
+    for (const v of ['0', 'Infinity']) {
+      const r = readRunnerConfigRead(envOf({ PAPER_MAX_HOLD_HOURS: v }));
+      eq(r.cfg.maxHoldHours, DEFAULT_RUNNER.maxHoldHours, `${v}가 그대로 들어갔다`);
+      eq(r.unusable.length, 1, `${v}를 되돌렸는데 적지 않았다`);
+      eq(r.unusable[0].key, 'PAPER_MAX_HOLD_HOURS');
+    }
+  });
+
+  test('★ 값 자체는 싣지 않는다 — 키 이름과 대신 쓴 값만', () => {
+    const r = readRunnerConfigRead(envOf({ PAPER_LEVERAGE: 'secret-looking-value' }));
+    eq(r.unusable.length, 1);
+    eq(JSON.stringify(Object.keys(r.unusable[0]).sort()), JSON.stringify(['key', 'used']));
+    eq(JSON.stringify(r.unusable).includes('secret-looking-value'), false, '적은 값이 실렸다');
+  });
+
+  test('★ /api/paper/run 이 이 기록을 실제로 내보낸다 (배선)', () => {
+    const src = readFileSync(
+      join(process.cwd(), 'src/app/api/paper/run/route.ts'), 'utf8');
+    eq(src.includes('readRunnerConfigRead'), true, '라우트가 정본 reader 를 부르지 않는다');
+    eq(/steps\.push\(\{\s*step: 'config'/.test(src), true, '쓰이지 못한 설정을 steps 에 넣지 않는다');
+    eq(src.includes('read.unusable'), true, 'unusable 을 응답에 싣지 않는다');
   });
 
   console.log('[진입 전략 — 방향은 전략이, 크기는 공유]');
