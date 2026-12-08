@@ -15,7 +15,7 @@
 //  · 다른 아홉 신호는 이 데이터를 **보지 않는다** (성적표 비교 가능성)
 import { test, eq, assert } from '../../test/harness';
 import {
-  userStrategySignal, USER_STRATEGY_MIN_BARS, trailingUsableRun,
+  userStrategySignal, USER_STRATEGY_MIN_BARS, trailingUsableRun, positiveNumber,
   type UserStrategySignalSpec,
 } from './userStrategySignal';
 import { entrySignal, ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL } from './entrySignals';
@@ -371,5 +371,82 @@ export function runUserStrategySignalTests() {
     const zeroVol = risingBars(10);
     zeroVol[5] = { ...zeroVol[5], volume: 0 };
     eq(trailingUsableRun(zeroVol).length, 10);
+  });
+
+  // ══ 수가 아니었던 것을 수로 만들지 않는다 ══
+  //
+  // 손절 % · 익절 % · 현재가를 읽는 자리가 한 함수다. 예전에는 `Number(v)`
+  // 하나로 판정했고, `Number(true)` 가 1 · `Number([5])` 가 5 라서 참/거짓과
+  // 배열이 **금액·퍼센트로 통과했다.** 기준 SHA `242a7deb` 코드에 직접
+  // 돌려 본 값이 이것이다:
+  //
+  //   markPrice: true    → side=LONG · stopPrice 0.98  (1원짜리 시세로 진입)
+  //   markPrice: [50000] → side=LONG · stopPrice 49000
+  //   stopLossPct: true  → 1% 손절로 통과
+  //
+  // 이 함수 머리말이 적어 둔 말이 "지어낸 가격으로 들어가지 않습니다" 인데
+  // 그 관문이 바로 여기서 뚫려 있었다.
+
+  test('★ positiveNumber: 수가 아니었던 것은 null — 참/거짓·배열을 숫자로 만들지 않는다', () => {
+    for (const bad of [true, false, [5], ['5'], [], {}, null, undefined, '', '   ',
+                       'abc', Number.NaN, Infinity, -Infinity, 0, -1, '0', '-1']) {
+      eq(positiveNumber(bad), null, `${JSON.stringify(bad)} 를 수로 읽었다`);
+    }
+  });
+
+  test('positiveNumber: 사람이 고른 값은 그대로 받는다 (동작 불변)', () => {
+    eq(positiveNumber(5), 5);
+    eq(positiveNumber(0.5), 0.5);
+    eq(positiveNumber('5'), 5);
+    eq(positiveNumber(' 5 '), 5);      // 폼·jsonb 에서 흔하다
+    eq(positiveNumber('2.5'), 2.5);
+    eq(positiveNumber(50000), 50000);
+  });
+
+  test('★ 시세 칸에 참/거짓·배열이 오면 진입하지 않는다 — 지어낸 가격으로 들어가지 않는다', () => {
+    const spec: UserStrategySignalSpec = {
+      name: 'T', action: 'buy',
+      conditions: [{ indicator: 'RSI', operator: '>=', value: 0 } as any],
+      stopLossPct: 2,
+    };
+    const bars = risingBars(200);
+    for (const bad of [true, [50000], ['50000'], {}, 'abc']) {
+      const v = userStrategySignal({ spec, bars, markPrice: bad as any });
+      eq(v.side, null, `markPrice=${JSON.stringify(bad)} 로 진입했다`);
+      eq(v.stopPrice, undefined, '지어낸 가격으로 손절가를 만들었다');
+      assert(String(v.reason).includes('시세를 확인하지 못'), `사유: ${v.reason}`);
+    }
+    // 읽을 수 있는 시세는 그대로 돈다
+    for (const ok of [50000, '50000', ' 50000 ']) {
+      const v = userStrategySignal({ spec, bars, markPrice: ok as any });
+      eq(v.side, 'LONG', `markPrice=${JSON.stringify(ok)} 가 막혔다`);
+      eq(v.stopPrice, 49000);
+    }
+  });
+
+  test('★ 손절·익절 칸에 참/거짓·배열이 오면 신호가 나오지 않는다', () => {
+    const bars = risingBars(200);
+    const base = {
+      name: 'T', action: 'buy',
+      conditions: [{ indicator: 'RSI', operator: '>=', value: 0 } as any],
+    };
+    // 손절: 못 읽으면 대신 정해 주지 않는다 → 진입 없음
+    for (const bad of [true, [2], ['2'], {}, 'abc', 0, -1]) {
+      const v = userStrategySignal({ spec: { ...base, stopLossPct: bad } as any, bars, markPrice: 50000 });
+      eq(v.side, null, `stopLossPct=${JSON.stringify(bad)} 로 진입했다`);
+      assert(String(v.reason).includes('손절'), `사유: ${v.reason}`);
+    }
+    // 익절: 못 읽으면 **익절 없이** 돈다 (손절은 있으므로 진입은 막지 않는다)
+    for (const bad of [true, [3], {}, 'abc']) {
+      const v = userStrategySignal({
+        spec: { ...base, stopLossPct: 2, takeProfitPct: bad } as any, bars, markPrice: 50000 });
+      eq(v.side, 'LONG', `takeProfitPct=${JSON.stringify(bad)} 가 진입을 막았다`);
+      eq(v.takeProfit, undefined, '못 읽은 익절로 익절가를 만들었다');
+    }
+    // 읽을 수 있는 익절은 그대로 쓰인다
+    const good = userStrategySignal({
+      spec: { ...base, stopLossPct: 2, takeProfitPct: '4' } as any, bars, markPrice: 50000 });
+    eq(good.side, 'LONG');
+    eq(good.takeProfit, 52000);
   });
 }
