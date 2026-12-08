@@ -451,23 +451,35 @@ export function evaluateCondition(
   cond: StrategyCondition,
   snap: IndicatorSnapshot,
 ): ConditionEvalResult {
-  const { indicator, operator, value } = cond;
+  const { indicator, value } = cond;
   // 화면은 '골든크로스'를 연산자 칸에도, signal 칸에도 넣을 수 있다.
   // 한쪽만 보면 같은 전략이 고른 자리에 따라 다르게 돈다.
   //
   // 그 합치는 판단을 여기서 짓지 않는다 — `chosenOperator` 가 정본이다.
-  // 교차 연산자만 합쳐 뒀던 것이 이 고장의 원인이었다: `volume_surge` 와
-  // `volatility_spike` 도 빌더가 `signal` 에 적는데 아래 분기들이
-  // `operator` 만 봤다. **새 연산자를 읽는 분기는 `picked` 를 쓴다.**
+  //
+  // **그 정본을 아래 분기들이 절반만 쓰고 있었다.** 정본은 있었는데
+  // `picked` 를 보는 분기가 5곳이고 나머지 33곳은 `cond.operator` 를
+  // 직접 읽었다. 그래서 같은 전략이 고른 자리에 따라 반대로 판정됐다
+  // (실행으로 재 본 값):
+  //
+  //   · `{ signal: 'golden_cross' }` + EMA·SMA·Volume·PriceChange
+  //       → **pass=true**. 사용자가 적지 않은 근거로 진입이 열린다
+  //   · 같은 값을 `operator` 칸에 넣으면 → UNSUPPORTED (옳다)
+  //   · `{ signal: '>=' , value: 50 }` + RSI
+  //       → 고른 `>=` 가 버려지고 기본값 `<=` 로 계산돼 FAIL
+  //
+  // 그래서 분기를 하나씩 고치지 않고 **이름을 하나로 줄였다.** 이 함수
+  // 안에는 `picked` 밖에 없다 — `cond.operator` 를 다시 읽을 자리가 없으면
+  // 다음에 분기를 더해도 한쪽만 고쳐질 수 없다. 두 이름이 이 고장을
+  // 만들었다.
   const picked = chosenOperator(cond);
-  const cross = picked;
   const num = (fallback: number) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
 
   // RSI
   if (indicator === 'RSI') {
     const v = snap.rsi;
     if (v == null) return missing('RSI', 'RSI 14 를 만들 봉이 모자랍니다');
-    return compared('RSI', v, operator, num(30), v.toFixed(1));
+    return compared('RSI', v, picked, num(30), v.toFixed(1));
   }
 
   // EMA / SMA — 가격이 EMA 위/아래
@@ -484,16 +496,16 @@ export function evaluateCondition(
     const ABOVE = ['cross_above', 'breakout_above', '>', '>='];
     const BELOW = ['cross_below', 'break_below', '<', '<='];
     let pass: boolean;
-    if (ABOVE.includes(String(operator)))      pass = snap.currentPrice > emaVal;
-    else if (BELOW.includes(String(operator))) pass = snap.currentPrice < emaVal;
-    else if (noOp(operator))                   pass = snap.currentPrice > emaVal;   // 기존 기본값
+    if (ABOVE.includes(String(picked)))      pass = snap.currentPrice > emaVal;
+    else if (BELOW.includes(String(picked))) pass = snap.currentPrice < emaVal;
+    else if (noOp(picked))                   pass = snap.currentPrice > emaVal;   // 기존 기본값
     else {
       return unsupported(label,
-        `연산자 '${operator}' 는 ${indicator} 에 쓸 수 없습니다`
+        `연산자 '${picked}' 는 ${indicator} 에 쓸 수 없습니다`
         + ` — 쓸 수 있는 것: ${[...ABOVE, ...BELOW].join(' ')}`);
     }
     return ok(label, pass, `가격 ${snap.currentPrice.toFixed(2)}`,
-      `${operator || '>'} ${label} ${emaVal.toFixed(2)}`);
+      `${picked || '>'} ${label} ${emaVal.toFixed(2)}`);
   }
 
   // MA_Cross — EMA20 vs EMA60
@@ -503,13 +515,13 @@ export function evaluateCondition(
     }
     const isGolden = snap.ema20 > snap.ema60;
     const current = `EMA20 ${snap.ema20.toFixed(2)} vs EMA60 ${snap.ema60.toFixed(2)}`;
-    if (cross === 'golden_cross') return ok('MA Cross', isGolden, current, '골든크로스');
-    if (cross === 'dead_cross')   return ok('MA Cross', !isGolden, current, '데드크로스');
+    if (picked === 'golden_cross') return ok('MA Cross', isGolden, current, '골든크로스');
+    if (picked === 'dead_cross')   return ok('MA Cross', !isGolden, current, '데드크로스');
     // 예전에는 여기서 조용히 false 였다 — "안 맞았다"로 보였지만 사실은
     // **무엇을 보라고 했는지 안 고른 것**이다.
     return unsupported('MA Cross',
       '골든크로스 / 데드크로스 중 하나를 골라야 합니다'
-      + (cross ? ` (받은 값: '${cross}')` : ''));
+      + (picked ? ` (받은 값: '${picked}')` : ''));
   }
 
   // MACD
@@ -518,23 +530,23 @@ export function evaluateCondition(
       return missing('MACD', 'MACD(12·26·9) 를 만들 봉이 모자랍니다 — 약 35봉 이상 필요합니다');
     }
     const current = `MACD ${snap.macd.toFixed(4)} vs 시그널 ${snap.macdSignal.toFixed(4)}`;
-    if (cross === 'golden_cross' || cross === 'cross_above') {
+    if (picked === 'golden_cross' || picked === 'cross_above') {
       return ok('MACD', snap.macd > snap.macdSignal, current, '골든크로스 (MACD > 시그널)');
     }
-    if (cross === 'dead_cross' || cross === 'cross_below') {
+    if (picked === 'dead_cross' || picked === 'cross_below') {
       return ok('MACD', snap.macd < snap.macdSignal, current, '데드크로스 (MACD < 시그널)');
     }
     // 숫자 비교는 **히스토그램**에 건다 — MACD 선 자체는 가격 단위라
     // 종목마다 자릿수가 달라 사용자가 값을 정하기 어렵다.
-    if (operator && (COMPARISON_OPS as readonly string[]).includes(operator)) {
-      return compared('MACD', snap.macdHist, operator, num(0),
-        `히스토그램 ${snap.macdHist.toFixed(4)}`, `히스토그램 ${operator}`);
+    if (picked && (COMPARISON_OPS as readonly string[]).includes(picked)) {
+      return compared('MACD', snap.macdHist, picked, num(0),
+        `히스토그램 ${snap.macdHist.toFixed(4)}`, `히스토그램 ${picked}`);
     }
-    if (noOp(operator)) {
+    if (noOp(picked)) {
       return ok('MACD', snap.macd > snap.macdSignal, current, '골든크로스 (MACD > 시그널)');
     }
     return unsupported('MACD',
-      `연산자 '${operator}' 는 MACD 에 쓸 수 없습니다 — 쓸 수 있는 것: golden_cross dead_cross ${COMPARISON_OPS.join(' ')}`);
+      `연산자 '${picked}' 는 MACD 에 쓸 수 없습니다 — 쓸 수 있는 것: golden_cross dead_cross ${COMPARISON_OPS.join(' ')}`);
   }
 
   // 볼린저밴드
@@ -546,17 +558,17 @@ export function evaluateCondition(
       + ` · 중심 ${snap.bbMid.toFixed(2)} · 상단 ${snap.bbUpper.toFixed(2)})`;
     const BB_ABOVE = ['cross_above', 'breakout_above', '>', '>='];
     const BB_BELOW = ['cross_below', 'break_below', '<', '<='];
-    if (BB_ABOVE.includes(String(operator))) {
+    if (BB_ABOVE.includes(String(picked))) {
       return ok('BB', snap.currentPrice > snap.bbUpper, current, '상단 돌파');
     }
-    if (BB_BELOW.includes(String(operator))) {
+    if (BB_BELOW.includes(String(picked))) {
       return ok('BB', snap.currentPrice < snap.bbLower, current, '하단 이탈');
     }
-    if (noOp(operator)) {
+    if (noOp(picked)) {
       return ok('BB', snap.currentPrice < snap.bbLower, current, '하단 이탈');
     }
     return unsupported('BB',
-      `연산자 '${operator}' 는 볼린저밴드에 쓸 수 없습니다`
+      `연산자 '${picked}' 는 볼린저밴드에 쓸 수 없습니다`
       + ` — 쓸 수 있는 것: ${[...BB_ABOVE, ...BB_BELOW].join(' ')}`);
   }
 
@@ -568,20 +580,20 @@ export function evaluateCondition(
         '스토캐스틱은 고가·저가가 있어야 합니다 — 이 시세 경로가 고가·저가를 주지 않았거나 봉이 모자랍니다');
     }
     const current = `%K ${snap.stochK.toFixed(1)} · %D ${snap.stochD.toFixed(1)}`;
-    if (cross === 'golden_cross' || cross === 'cross_above') {
+    if (picked === 'golden_cross' || picked === 'cross_above') {
       return ok('Stochastic', snap.stochK > snap.stochD, current, '%K 가 %D 위 (골든크로스)');
     }
-    if (cross === 'dead_cross' || cross === 'cross_below') {
+    if (picked === 'dead_cross' || picked === 'cross_below') {
       return ok('Stochastic', snap.stochK < snap.stochD, current, '%K 가 %D 아래 (데드크로스)');
     }
-    if (operator && (COMPARISON_OPS as readonly string[]).includes(operator)) {
-      return compared('Stochastic', snap.stochK, operator, num(20), current, `%K ${operator}`);
+    if (picked && (COMPARISON_OPS as readonly string[]).includes(picked)) {
+      return compared('Stochastic', snap.stochK, picked, num(20), current, `%K ${picked}`);
     }
-    if (noOp(operator)) {
+    if (noOp(picked)) {
       return ok('Stochastic', snap.stochK <= 20, current, '%K ≤ 20 (과매도)');
     }
     return unsupported('Stochastic',
-      `연산자 '${operator}' 는 스토캐스틱에 쓸 수 없습니다 — 쓸 수 있는 것: golden_cross dead_cross ${COMPARISON_OPS.join(' ')}`);
+      `연산자 '${picked}' 는 스토캐스틱에 쓸 수 없습니다 — 쓸 수 있는 것: golden_cross dead_cross ${COMPARISON_OPS.join(' ')}`);
   }
 
   // 일목균형표 — 계산은 `market/index.ts`에 있었고 읽는 분기만 없었다
@@ -601,16 +613,16 @@ export function evaluateCondition(
         + ' — 이 시세 경로가 고가·저가를 주지 않았거나 봉이 모자랍니다');
     }
     const crossText = `전환선 ${tenkan.toFixed(2)} vs 기준선 ${kijun.toFixed(2)}`;
-    if (cross === 'golden_cross' || cross === 'cross_above') {
+    if (picked === 'golden_cross' || picked === 'cross_above') {
       return ok('Ichimoku', tenkan > kijun, crossText, '전환선이 기준선 위 (골든크로스)');
     }
-    if (cross === 'dead_cross' || cross === 'cross_below') {
+    if (picked === 'dead_cross' || picked === 'cross_below') {
       return ok('Ichimoku', tenkan < kijun, crossText, '전환선이 기준선 아래 (데드크로스)');
     }
     const ICH_ABOVE = ['breakout_above', '>', '>='];
     const ICH_BELOW = ['break_below', '<', '<='];
-    const wantAbove = ICH_ABOVE.includes(String(operator));
-    const wantBelow = ICH_BELOW.includes(String(operator));
+    const wantAbove = ICH_ABOVE.includes(String(picked));
+    const wantBelow = ICH_BELOW.includes(String(picked));
     if (wantAbove || wantBelow) {
       const top    = snap.ichCloudTop;
       const bottom = snap.ichCloudBottom;
@@ -634,7 +646,7 @@ export function evaluateCondition(
       '일목구름은 교차(golden_cross · dead_cross)와 구름 위/아래'
       + ` (breakout_above · break_below · ${COMPARISON_OPS.filter(o => o !== '==').join(' ')})`
       + ' 중 무엇을 볼지 골라야 합니다'
-      + (cross ? ` (받은 값: '${cross}')` : ''));
+      + (picked ? ` (받은 값: '${picked}')` : ''));
   }
 
   // ATR — 계산은 예전에도 했고 읽는 분기만 없었다
@@ -657,19 +669,19 @@ export function evaluateCondition(
         `지금 봉 폭이 ATR 의 ${snap.trRatio.toFixed(2)}배 (${basisText})`,
         `ATR 대비 ≥ ${mult}배`);
     }
-    if (noOp(operator)) {
+    if (noOp(picked)) {
       // ATR 은 종목마다 자릿수가 다르다. 기본 비교값을 정할 근거가 없으므로
       // **짐작해서 통과시키지 않는다.**
       return unsupported('ATR',
         'ATR 은 비교 연산자와 값을 지정해야 합니다 (예: ≥ 1.5)'
         + ' — 배수로 보려면 변동성 확대(volatility_spike)를 고르세요');
     }
-    if (!(COMPARISON_OPS as readonly string[]).includes(String(operator))) {
+    if (!(COMPARISON_OPS as readonly string[]).includes(String(picked))) {
       return unsupported('ATR',
-        `연산자 '${operator}' 는 ATR 에 쓸 수 없습니다`
+        `연산자 '${picked}' 는 ATR 에 쓸 수 없습니다`
         + ` — 쓸 수 있는 것: ${COMPARISON_OPS.join(' ')} volatility_spike`);
     }
-    return compared('ATR', snap.atr, operator, num(0), current);
+    return compared('ATR', snap.atr, picked, num(0), current);
   }
 
   // Volume — 거래량 급증
@@ -683,16 +695,16 @@ export function evaluateCondition(
     const ratio = snap.volume / snap.volumeAvg;
     const current = `${ratio.toFixed(2)}배`;
     if (picked === 'volume_surge') return ok('Volume', ratio >= 2, current, '평균 대비 ≥ 2배');
-    if (noOp(operator)) return ok('Volume', ratio >= 1.5, current, '평균 대비 ≥ 1.5배');
-    return compared('Volume', ratio, operator, num(2), current, `평균 대비 ${operator}`);
+    if (noOp(picked)) return ok('Volume', ratio >= 1.5, current, '평균 대비 ≥ 1.5배');
+    return compared('Volume', ratio, picked, num(2), current, `평균 대비 ${picked}`);
   }
 
   // PriceChange — 가격 변동률 % · 연속 상승/하락
   if (indicator === 'PriceChange') {
     // 연속 상승·하락. 전략 빌더가 고르게 해 주는데 분기가 없어서
     // 어느 지표에 걸어도 UNSUPPORTED 였다(기준 SHA dfaa917e 실측).
-    const wantUp   = operator === 'streak_up';
-    const wantDown = operator === 'streak_down';
+    const wantUp   = picked === 'streak_up';
+    const wantDown = picked === 'streak_down';
     if (wantUp || wantDown) {
       const streak = wantUp ? snap.upStreak : snap.downStreak;
       if (streak == null) {
@@ -715,13 +727,13 @@ export function evaluateCondition(
       return ok('PriceChange', false, current, `${need}봉 이상 ${label}`);
     }
     if (snap.priceChange == null) return missing('PriceChange', '직전 봉이 없어 변동률을 낼 수 없습니다');
-    if (!noOp(operator) && !(COMPARISON_OPS as readonly string[]).includes(String(operator))) {
+    if (!noOp(picked) && !(COMPARISON_OPS as readonly string[]).includes(String(picked))) {
       return unsupported('PriceChange',
-        `연산자 '${operator}' 는 PriceChange 에 쓸 수 없습니다`
+        `연산자 '${picked}' 는 PriceChange 에 쓸 수 없습니다`
         + ` — 쓸 수 있는 것: ${COMPARISON_OPS.join(' ')} streak_up streak_down`);
     }
-    return compared('PriceChange', snap.priceChange, operator, num(5),
-      `${snap.priceChange.toFixed(2)}%`, operator ?? '≥');
+    return compared('PriceChange', snap.priceChange, picked, num(5),
+      `${snap.priceChange.toFixed(2)}%`, picked ?? '≥');
   }
 
   // 아직 **데이터 경로가** 없는 지표 — **곧 지원이라고 적지 않는다.**
