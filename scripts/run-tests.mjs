@@ -377,6 +377,7 @@ import { runGateOrderReadTests } from './src/test/integration/gateOrderReadInteg
 import { runKillAlertTests } from './src/lib/risk/killAlert.test';
 import { runPaperAccountTests } from './src/lib/portfolio/paperAccount.test';
 import { runPositionCloseTests } from './src/lib/accounts/positionClose.test';
+import { runPaperClosedWindowTests } from './src/lib/portfolio/paperClosedWindow.test';
 import { runPaperWiringTests } from './src/lib/portfolio/paperWiring.test';
 import { runPaperOrderTelemetryTests } from './src/lib/engine/paperOrderTelemetry.test';
 import { runPaperUnifyTests } from './src/lib/portfolio/paperUnify.test';
@@ -553,6 +554,7 @@ runNextRunTextTests(); runSyntheticSweepTests(); runCollectLimitsTests(); runVen
 runRiskStoreTests();
 runPositionCloseTests();
 runGateSpotBalanceTests();
+runPaperClosedWindowTests();
 // 비동기 테스트가 끝나기 전에 집계하면 실패가 통과로 잡힌다.
 // CommonJS로 컴파일되므로 최상위 await을 못 쓴다 — 즉시 실행 함수로 감싼다.
 (async () => {
