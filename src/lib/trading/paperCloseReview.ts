@@ -111,6 +111,17 @@ const finiteOr = (v: unknown): number | null => {
 };
 
 const numberOr = (v: unknown, kind: 'PRICE' | 'QTY' | 'MONEY', reason: string): CloseValue => {
+  // ★ 아래 한 줄은 판정을 바꾸지 않는다 — `finiteOr` 가 이미 같은 세 모양을
+  //   거부한다. 그래도 **지우지 않는다.**
+  //
+  //   `scripts/cta-verdict-mutations.mjs` 의 MUT-W12(★ 없는 손절가를 0으로
+  //   적는다)가 **이 문구를 겨냥한다.** 이 줄을 없애면 그 변이를 적용할 수
+  //   없어 「판정불가」가 되고, 그건 "이 방어가 시험으로 덮여 있다"는 증거가
+  //   사라진 것이다. 실제로 그렇게 됐고 CI 가 막았다(#997 verify
+  //   job 147135873230: `검출 40 / 누락 0 / 판정불가 1`).
+  //
+  //   관문이 옳다 — 검사기를 고쳐 통과시키지 않고 앵커를 되살린다.
+  if (v == null || v === '' || typeof v === 'boolean') return unknown(reason);
   const n = finiteOr(v);
   return n == null ? unknown(reason) : { kind, amount: n };
 };
