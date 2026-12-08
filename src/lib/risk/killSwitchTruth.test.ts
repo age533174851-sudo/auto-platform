@@ -794,4 +794,24 @@ export function runKillSwitchTruthTests() {
     assert(/equity:\s*null/.test(near) && /drawdownPct:\s*null/.test(near),
       'CLOSE_ALL 이 아직 0을 적는다');
   });
+
+  test('★ executeKillActions 의 감사 기록은 분기마다 자산을 0으로 적지 않는다 (C 분기 포함)', () => {
+    // 위 시험은 `CLOSE_ALL` 주변 글자만 봤다. 같은 함수의 `C` 분기
+    // (`CANCEL_ALL`)도 자산을 읽지 않는데 `equity: 0` 이 남아 있었다 —
+    // 경로가 둘인데 한쪽만 고친 것이다. 그래서 **함수 안의 호출 전부**를 센다.
+    const code = readFileSync('src/lib/risk/killSwitch.ts', 'utf8');
+    const start = code.indexOf('export async function executeKillActions(');
+    const end = code.indexOf('export async function reconcile(', start);
+    assert(start > 0 && end > start, 'executeKillActions 본문을 못 찾았다');
+    const body = code.slice(start, end);
+    const calls = body.split('logKillEvent(').slice(1)
+      .map(s => s.slice(0, s.indexOf('});') + 3));
+    assert(calls.length >= 2, `logKillEvent 호출이 ${calls.length}개 — 두 분기(CLOSE_ALL·CANCEL_ALL)를 다 못 찾았다`);
+    assert(calls.some(c => /action:\s*'CANCEL_ALL'/.test(c)), 'CANCEL_ALL 기록을 못 찾았다');
+    for (const c of calls) {
+      const act = (c.match(/action:\s*'([A-Z_]+)'/) ?? [])[1] ?? '?';
+      assert(/equity:\s*null/.test(c), `${act} 기록이 읽지 않은 자산을 null 이 아닌 값으로 적는다`);
+      assert(/drawdownPct:\s*null/.test(c), `${act} 기록이 읽지 않은 낙폭을 null 이 아닌 값으로 적는다`);
+    }
+  });
 }
