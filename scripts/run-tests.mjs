@@ -153,6 +153,8 @@ import { runProductRegistryTests } from './src/lib/products/registry.test';
 import { runVenueSpecTests } from './src/lib/markets/venueSpec.test';
 import { runSpotPrecisionTests } from './src/lib/exchanges/spotPrecision.test';
 import { runSellPlanTests } from './src/lib/trading/sellPlan.test';
+import { runPaperHoldingRowTests } from './src/lib/engine/paperHoldingRow.test';
+import { runPaperHoldingsRouteTests } from './src/lib/engine/paperHoldingRow.test';
 import { runGameMoneyTests } from './src/lib/trading/gameMoney.test';
 import { runCandleSeriesTests } from './src/lib/trading/candleSeries.test';
 import { runStreamEndpointTests } from './src/lib/trading/streamEndpoints.test';
@@ -536,6 +538,7 @@ runPaperCapabilityTests(); runLegacyLedgerTests(); runOrderBookTests(); runChall
 runStreamEndpointTests(); runMarketStatsTests(); runPaperAvailableTests(); runStopPresetTests(); runChartLoadStateTests(); runSubmitGateTests(); runTradeIntentTests(); runPositionScopeTests();
 runMarketDataContractTests(); runRankingTests(); runInstrumentFieldTests(); runInstrumentRouteTests(); runMarketInstrumentTests(); runSizeInputTests(); runCtaVerdictTests(); runPaperOrderReviewTests();
 runPaperCloseReviewTests(); runPaperChallengeSweepRouteTests(); runPaperDepositTests(); runPaperSpotHoldingsTests(); runTradeContextTests(); runSellPlanTests(); runProductRegistryTests(); runVenueSpecTests(); runSpotPrecisionTests();
+runPaperHoldingRowTests();
 runMigrationStatusTests(); runWalletTruthTests(); runSmokePlanTests(); runSmokeRunTests(); runCancelRunTests(); runPaperMultiBotTests(); runFeedbackRedactTests(); runFeedbackTicketTests();
 runCachedReadTests(); runFeedbackContextTests(); runProtectiveOrderSupportTests(); runRunSummaryTests(); runExposureAttestationTests(); runExitPolicyTests(); runRunRequestTests(); runBacktestVerdictTests();
 runAiResultSourceTests(); runReconcilePlanTests(); runPersistentRuntimeTests(); runWorkerPlanTests(); runWorkerIdentityTests(); runRuntimeHealthTests(); runSchedulerReportTests(); runDataLocationTests();
@@ -581,6 +584,7 @@ runPaperClosedWindowTests();
   await runPrecisionIntegrationTests();
   await runPrecisionMatrixTests();
   await runReconcileUnresolvedTests();
+  await runPaperHoldingsRouteTests();
   await runSmokeStartRouteTests(); runCryptoEnvHarnessTests();
   await runGateFindOrderTests();
   // smokeStartRoute registers asynchronous tests; finish them before swapping
