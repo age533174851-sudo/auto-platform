@@ -5,11 +5,13 @@ import { confirmDialog } from '@/lib/confirm/dialog';
 import { notifyInfo } from '@/lib/notify/center';
 import { T } from '@/lib/constants';
 import { Card } from './SharedUI';
+import { SliderField } from '@/components/ui/SettingField';
 import { Wallet, Plus, Trash2, Edit3, TrendingUp, TrendingDown, Info } from 'lucide-react';
 import {
   loadManualAccounts, saveManualAccount, deleteManualAccount,
   valuateAccount, valuateAll, muid,
   ACCOUNT_TYPE_LABEL, ACCOUNT_TYPE_COLOR,
+  MANUAL_ACCOUNT_CASH_DEFAULTS,
   type ManualAccount, type ManualAccountType, type ManualHolding,
 } from '@/lib/accounts/manual';
 
@@ -219,18 +221,30 @@ function AccountEditor({ account, onSave, onCancel }: {
           <div style={{ color: T.sub, fontSize: 11, marginBottom: 4 }}>기관명</div>
           <input value={a.institution} onChange={e => upd({ institution: e.target.value })} placeholder="예: 토스증권, 국민은행, Gate.io" style={inputStyle} />
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <div style={{ flex: 2 }}>
-            <div style={{ color: T.sub, fontSize: 11, marginBottom: 4 }}>현금/예수금</div>
-            <input type="number" value={a.cashBalance || ''} onChange={e => upd({ cashBalance: parseFloat(e.target.value) || 0 })} placeholder="0" style={inputStyle} />
-          </div>
-          <div style={{ flex: 1 }}>
-            <div style={{ color: T.sub, fontSize: 11, marginBottom: 4 }}>통화</div>
-            <select value={a.currency} onChange={e => upd({ currency: e.target.value as any })} style={inputStyle as any}>
-              <option value="KRW">KRW</option><option value="USD">USD</option><option value="USDT">USDT</option>
-            </select>
-          </div>
+        {/* 통화 먼저 — 현금 입력의 자릿수(만원/달러)가 통화로 정해진다 */}
+        <div>
+          <div style={{ color: T.sub, fontSize: 11, marginBottom: 4 }}>통화</div>
+          <select value={a.currency} onChange={e => upd({ currency: e.target.value as any })} style={inputStyle as any}>
+            <option value="KRW">KRW</option><option value="USD">USD</option><option value="USDT">USDT</option>
+          </select>
         </div>
+        {/* 현금/예수금 — 슬라이더+숫자칸+clamp.
+            자릿수 하나 어긋난 입력 (10만원을 100만원으로) 을 그대로 통과시키지
+            않는다. 통화별로 min/max/step 이 다르다. */}
+        {(() => {
+          const cashCfg = MANUAL_ACCOUNT_CASH_DEFAULTS[a.currency] ?? MANUAL_ACCOUNT_CASH_DEFAULTS.KRW;
+          return (
+            <SliderField
+              label="현금/예수금"
+              value={Number.isFinite(a.cashBalance) ? a.cashBalance : 0}
+              unit={` ${a.currency}`}
+              min={cashCfg.min}
+              max={cashCfg.max}
+              step={cashCfg.step}
+              onChange={v => upd({ cashBalance: v })}
+            />
+          );
+        })()}
 
         {/* 보유 종목 */}
         <div>
