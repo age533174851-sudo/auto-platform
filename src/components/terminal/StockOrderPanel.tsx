@@ -21,12 +21,20 @@
 import React, { memo, useEffect, useState } from 'react';
 import { errorTextOf } from '@/lib/http/errorText';
 import { C, FS, NUM, input } from './theme';
+import { isStockBrokerConnection } from '@/lib/markets/tradeMode';
 import { useTerminal } from './TerminalContext';
 import { notifyError, notifySuccess } from '@/lib/notify/center';
 
-/** 증권사 연결인가. 주식 주문은 이 연결로만 나간다. */
+/**
+ * 증권사 연결인가. 주식 주문은 이 연결로만 나간다.
+ *
+ * **판정을 여기 다시 적지 않는다.** `=== 'kis'`를 이 파일 안에 적어 두면
+ * 증권사가 하나 더 열리는 날 정본만 바뀌고 이 드롭다운은 계속 막는다 —
+ * `marketSupportsExchange`의 머리말이 "이 저장소에서 가장 자주 반복된
+ * 실패"라고 적은 그 모양이다. 실측으로도 두 판정이 이미 6건 갈려 있었다.
+ */
 function isBrokerConn(c: any): boolean {
-  return String(c?.exchange_id || '').toLowerCase() === 'kis';
+  return isStockBrokerConnection(c?.exchange_id);
 }
 
 export const StockOrderPanel = memo(function StockOrderPanel({ dense }: { dense?: boolean }) {
