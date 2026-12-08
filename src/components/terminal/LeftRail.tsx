@@ -11,6 +11,9 @@ import React, { memo, useEffect, useState } from 'react';
 import { C, FS, NUM, tabStyle, chip, fmtPrice, pnlColor } from './theme';
 import { useTerminal } from './TerminalContext';
 import { SymbolSearch } from './SymbolSearch';
+// **청산가·청산거리 판정은 한 곳이다.** 0 은 "못 구했다"이고
+// 가격이 아니다 — 화면이 그 약속을 안 지켜 "0.00" 을 적고 있었다.
+import { liquidationShown } from '@/lib/ui/display';
 
 type Tab = '시장' | 'AI' | '뉴스' | '일정';
 const TABS: Tab[] = ['시장', 'AI', '뉴스', '일정'];
@@ -95,9 +98,16 @@ function StrategyView() {
               <Row k="배율" v={`${d.plan.leverage}x`}/>
               <Row k="증거금" v={`$${Number(d.plan.requiredMargin).toFixed(2)}`}/>
               <Row k="명목가" v={`$${Number(d.plan.positionSize).toFixed(0)}`}/>
-              <Row k="청산가" v={Number(d.plan.liquidationPrice).toFixed(2)}/>
-              <Row k="청산거리" v={`${Number(d.plan.liquidationDistancePct).toFixed(2)}%`}
-                   warn={Number(d.plan.liquidationDistancePct) < 1}/>
+              {(() => {
+                // 정본이 셋을 같이 정한다 — 가격 글자 · 거리 글자 · 경고.
+                // 둘을 따로 적으면 "청산가 확인 불가 · 청산거리 0.00%" 처럼
+                // 한 화면이 두 말을 하게 된다.
+                const liq = liquidationShown(d.plan.liquidationPrice, d.plan.liquidationDistancePct);
+                return <>
+                  <Row k="청산가" v={liq.price.text}/>
+                  <Row k="청산거리" v={liq.distance.text} warn={liq.warn}/>
+                </>;
+              })()}
             </div>
           )}
           <div style={{ marginTop: 8, color: C.faint, fontSize: FS.micro }}>
