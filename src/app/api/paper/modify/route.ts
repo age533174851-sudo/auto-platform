@@ -15,7 +15,10 @@
 // 막지 않으면 사용자는 자기가 무엇을 걸었는지 모른 채 청산된다.
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
-import { readTpslEditValue, type TpslEditValue } from '@/lib/trading/tpslEdit';
+import {
+  readTpslEditValue, tpslReference, tpslReferenceMessage,
+  type TpslEditValue,
+} from '@/lib/trading/tpslEdit';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -104,8 +107,29 @@ export async function POST(req: NextRequest) {
   // 시세를 못 읽었으면 방향 검사를 **건너뛰지 않는다** — 진입가로라도 본다.
   // 아무 검사 없이 통과시키면, 조회가 실패한 순간에만 즉시 발동하는 값이
   // 걸리는 길이 생긴다.
-  const ref = mark ?? (Number(pos.entry_price) || null);
-  if (ref != null) {
+  //
+  // **진입가 칸도 못 읽을 수 있다.** 예전 이 자리는
+  // `Number(pos.entry_price) || null`이었다. 스키마가 0을 허용하므로
+  // (`NUMERIC NOT NULL`, CHECK 없음 — 010) `0`·`null`·`''`·`'abc'`에서
+  // 기준가가 사라져 **검사가 아예 돌지 않았는데** 아래 응답은
+  // "진입가 기준으로만 확인했습니다"를 적었다. `Number(true)`가 1이라
+  // 참/거짓은 **기준가 1**을 지어내기도 했다.
+  //
+  // 판정은 본문 칸을 읽는 규칙과 **같은 파일**에 있다(`tpslReference`) —
+  // 규칙이 칸마다 다르면 언젠가 갈린다.
+  const refOf = tpslReference(mark, pos.entry_price);
+
+  // 기준가가 없으면 **저장하지 않는다.** 확인하지 못한 것을
+  // "확인했습니다"로 적지 않는다.
+  if (refOf.kind === 'NONE') {
+    return NextResponse.json({
+      ok: false, error: 'no_reference_price',
+      message: tpslReferenceMessage(refOf),
+      refPrice: null, refIsMark: false,
+    }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  }
+  const ref: number = refOf.price;
+  {
     if (stopLoss != null) {
       const bad = long ? stopLoss >= ref : stopLoss <= ref;
       if (bad) {
@@ -113,7 +137,7 @@ export async function POST(req: NextRequest) {
           ok: false, error: 'stop_wrong_side',
           message: `${long ? '롱' : '숏'} 손절 ${stopLoss}은 기준가 ${ref}의 `
             + `${long ? '위' : '아래'}입니다 — 걸자마자 발동합니다`,
-          refPrice: ref, refIsMark: mark != null,
+          refPrice: ref, refIsMark: refOf.kind === 'MARK', refBasis: refOf.kind,
         }, { status: 400 });
       }
     }
@@ -124,7 +148,7 @@ export async function POST(req: NextRequest) {
           ok: false, error: 'tp_wrong_side',
           message: `${long ? '롱' : '숏'} 익절 ${takeProfit}은 기준가 ${ref}의 `
             + `${long ? '아래' : '위'}입니다 — 걸자마자 발동합니다`,
-          refPrice: ref, refIsMark: mark != null,
+          refPrice: ref, refIsMark: refOf.kind === 'MARK', refBasis: refOf.kind,
         }, { status: 400 });
       }
     }
@@ -165,9 +189,10 @@ export async function POST(req: NextRequest) {
     takeProfit: takeProfit === undefined ? undefined : takeProfit,
     // 무엇을 기준으로 판단했는지 남긴다. 시세를 못 읽었으면 진입가로 본
     // 것이고, 그건 느슨한 검사다.
-    refPrice: ref, refIsMark: mark != null,
-    message: mark == null
-      ? '저장했습니다 — 시세를 못 읽어 진입가 기준으로만 확인했습니다'
-      : '저장했습니다',
+    refPrice: ref, refIsMark: refOf.kind === 'MARK',
+    // 어느 기준으로 봤는지 값으로 들고 다닌다. 문구는 판정과 **같은 함수**가
+    // 만든다 — 문구와 판정이 두 곳에 있으면 언젠가 갈린다.
+    refBasis: refOf.kind,
+    message: tpslReferenceMessage(refOf),
   }, { headers: { 'Cache-Control': 'no-store' } });
 }
