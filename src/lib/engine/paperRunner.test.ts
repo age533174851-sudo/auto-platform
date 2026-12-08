@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { test, eq, assert } from '../../test/harness';
 import {
   planExits, planEntry, readRunnerConfig, readRunnerConfigRead,
-  DEFAULT_RUNNER, type OpenPaperPos,
+  ownLeverageCap, DEFAULT_RUNNER, type OpenPaperPos,
 } from './paperRunner';
 import {
   ENTRY_SIGNAL_IDS, DEFAULT_ENTRY_SIGNAL, BREAKOUT_BUFFER_ATR,
@@ -458,5 +458,102 @@ export function runPaperRunnerTests() {
         }
       }
     }
+  });
+  console.log('[사용자 전략 — 적어 놓은 최대 배율]');
+
+  // 수량 식은 손절 거리로 정해진다. 상한이 **실제로 물리게** 하려면
+  // 위험 기준 수량이 상한을 넘겨야 한다 — 그래서 riskPctPerTrade 를 올린다.
+  // (기본값으로는 수량이 두 상한 아래라 차이가 안 나고, 그 상태의
+  //  통과는 아무것도 증명하지 않는다.)
+  const BARS60 = Array.from({ length: 60 }, (_, k) => ({
+    time: 1700000000000 + k * 60000,
+    open: 100, high: 101, low: 99, close: 100 + k * 0.01, volume: 10,
+  }));
+  const userEntry = (spec: any, lev: number) => planEntry({
+    symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '', trend: null, view: null,
+    bars: BARS60, nowMs: 1700000000000 + 60 * 60000,
+    signal: 'user-strategy', userStrategy: spec,
+    markPrice: 100, availableUsd: 1000, openCount: 0,
+    cfg: { leverage: lev, riskPctPerTrade: 10 },
+  } as any);
+  const baseSpec = (over: any = {}) => ({
+    id: 's1', name: '내 전략', action: 'buy', stopLossPct: 0.5,
+    conditions: [{ indicator: 'RSI', operator: '>=', value: 50 }], ...over,
+  });
+
+  test('판정만 한다 — 봇 배율이 전략 상한보다 높으면 어긋남이다', () => {
+    const v = ownLeverageCap(baseSpec({ maxLeverage: 2 }), 5);
+    eq(v.declared, 2);
+    eq(v.exceeds, true);
+    eq(v.unreadable, false);
+    assert(v.note.includes('2배') && v.note.includes('5배'), v.note);
+  });
+
+  test('snake_case max_leverage 도 같은 값으로 읽는다 — 저장 경로가 둘이다', () => {
+    eq(ownLeverageCap(baseSpec({ max_leverage: 3 }), 5).declared, 3);
+    eq(ownLeverageCap(baseSpec({ max_leverage: 3 }), 5).exceeds, true);
+  });
+
+  test('봇 배율이 상한 안이면 할 말이 없다 — 사유를 더럽히지 않는다', () => {
+    const v = ownLeverageCap(baseSpec({ maxLeverage: 10 }), 5);
+    eq(v.exceeds, false);
+    eq(v.note, '');
+  });
+
+  test('같으면 어긋남이 아니다 (경계)', () => {
+    eq(ownLeverageCap(baseSpec({ maxLeverage: 5 }), 5).exceeds, false);
+  });
+
+  test('칸이 없으면 아무 말도 하지 않는다 — 안 적은 것은 어긋남이 아니다', () => {
+    const v = ownLeverageCap(baseSpec(), 5);
+    eq(v.declared, null);
+    eq(v.unreadable, false);
+    eq(v.exceeds, null);
+    eq(v.note, '');
+  });
+
+  test('★ 못 읽은 상한을 0·무한으로 적지 않는다 — 읽지 못했다고 말한다', () => {
+    for (const bad of ['', '  ', 'abc', true, {}, [], NaN, Infinity, 0, -2, null]) {
+      const v = ownLeverageCap(baseSpec({ maxLeverage: bad }), 5);
+      eq(v.declared, null);
+      eq(v.exceeds, null);
+      if (bad === null) { eq(v.unreadable, false); eq(v.note, ''); continue; }
+      eq(v.unreadable, true);
+      assert(v.note.includes('읽지 못'), `${String(bad)} → ${v.note}`);
+      // 「지켰다」고 **단정**하지 않는지 본다. 정직한 문장은
+      // "지켰다고 적지 않습니다" 이므로 '지켰' 글자 자체는 들어 있다 —
+      // 없는지 봐야 하는 것은 단정형이다.
+      assert(!v.note.includes('지켰습니다') && !v.note.includes('상한 안입니다'), v.note);
+    }
+  });
+
+  test('★ 봇 배율을 못 읽으면 맞는지 확인하지 못했다고 적는다', () => {
+    const v = ownLeverageCap(baseSpec({ maxLeverage: 2 }), NaN);
+    eq(v.declared, 2);
+    eq(v.exceeds, null);
+    assert(v.note.includes('확인하지 못'), v.note);
+  });
+
+  test('★ 배선 — 어긋나면 진입 사유에 그 문장이 들어간다', () => {
+    const a = userEntry(baseSpec({ maxLeverage: 2 }), 5);
+    eq(a.kind, 'OPEN');
+    assert(a.reason.includes('전략에 적은 최대 2배'), a.reason);
+    assert(a.reason.includes('봇 배율 5배'), a.reason);
+  });
+
+  test('★ 동작은 바뀌지 않는다 — 상한을 적어도 수량·손절·익절이 같다', () => {
+    const withCap = userEntry(baseSpec({ maxLeverage: 2 }), 5);
+    const without = userEntry(baseSpec(), 5);
+    eq(withCap.quantity, without.quantity);
+    eq(withCap.stopPrice, without.stopPrice);
+    eq(withCap.takeProfit, without.takeProfit);
+    eq(withCap.side, without.side);
+    // 실질 배율도 그대로다 — 이 변경은 적기만 한다.
+    eq((withCap.quantity! * 100) / 1000, 5);
+  });
+
+  test('어긋나지 않으면 사유가 예전과 같다', () => {
+    eq(userEntry(baseSpec({ maxLeverage: 10 }), 5).reason,
+       userEntry(baseSpec(), 5).reason);
   });
 }
