@@ -41,7 +41,9 @@ export type ShortRiskCode =
   /** 펀딩을 내는 쪽이다 */
   | 'FUNDING_COST'
   /** 상위 시간봉이 하락이 아니다 */
-  | 'TREND_NOT_DOWN';
+  | 'TREND_NOT_DOWN'
+  /** 상위 시간봉을 **못 읽었다** — 모르는 채로 숏을 잡지 않는다 */
+  | 'TREND_UNKNOWN';
 
 export interface ShortFinding {
   code: ShortRiskCode;
@@ -69,8 +71,20 @@ export interface ShortGuardInput {
    * **음수면 숏이 낸다** — 그때만 비용이다.
    */
   fundingRatePct8h?: number | null;
-  /** 상위 시간봉 추세. 모르면 null */
-  higherTrend?: 'UP' | 'DOWN' | 'RANGE' | null;
+  /**
+   * 상위 시간봉 추세. **못 읽었으면 `null`.**
+   *
+   * `null` 은 "모른다"이고, 그때 **숏을 막는다**(`TREND_UNKNOWN`).
+   *
+   * 예전에는 `null` 이면 이 검사를 건너뛰었다. 그 선택의 이유도 적혀
+   * 있었다 — "못 읽었다고 막으면 상위 시간봉 조회가 흔들릴 때마다 숏이
+   * 멈춘다". 소유자가 그 맞교환을 보고 **막는 쪽**을 골랐다(2026-12-02).
+   * 모르는 방향으로 숏을 잡는 것보다 멈추는 쪽이 싸다는 판단이다.
+   *
+   * **선택 항목이 아니다.** 안 넘기면 컴파일이 안 된다 — 배선을 잊으면
+   * 조용히 통과하던 자리였고, 그 실패 지점을 타입으로 없앤다.
+   */
+  higherTrend: 'UP' | 'DOWN' | 'RANGE' | null;
 }
 
 export interface ShortGuardResult {
@@ -212,6 +226,14 @@ export function shortGuard(input: ShortGuardInput): ShortGuardResult {
     findings.push({
       code: 'TREND_NOT_DOWN', blocking: true,
       reason: '상위 시간봉이 상승 추세입니다 — 흐름을 거슬러 숏을 잡지 않습니다',
+    });
+  } else if (input.higherTrend == null) {
+    // **모르면 막는다.** `trendOf` 는 못 읽은 봉이 섞이면 방향을 내지
+    // 않는다(`src/lib/markets/trend.ts`). 그 null 이 여기로 와서 검사를
+    // 건너뛰면, 구멍 난 시세로도 숏이 나가는 것과 결과가 같아진다.
+    findings.push({
+      code: 'TREND_UNKNOWN', blocking: true,
+      reason: '상위 시간봉 추세를 읽지 못했습니다 — 모르는 방향으로 숏을 잡지 않습니다',
     });
   }
 
