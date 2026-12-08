@@ -77,9 +77,15 @@ export interface EmergencyResult {
   closedPerpPositions: number; // 종료된 선물 포지션 수
   closedLeveraged: number;     // 종료된 레버리지 포지션 수
   closedSpot: number;          // 매도된 현물 수
-  notClosed: number;           // 사용자 선택으로 유지된 수
-  realizedPnl: number;         // 실현 손익
-  cashRecovered: number;       // 현금으로 회수된 금액
+  notClosed: number;           // 닫지 않고 유지된 수 (사용자 선택 + 못 읽어서 보류)
+  /**
+   * 그중 **못 읽어서** 손대지 않은 수. 사용자가 고른 유지와 구분한다 —
+   * 못 읽은 것은 선택이 아니라 확인 실패다. 0 이 아니면 아래 합계는
+   * 그 포지션들을 **제외한** 값이다.
+   */
+  unreadable?: number;
+  realizedPnl: number;         // 실현 손익 (읽힌 포지션만)
+  cashRecovered: number;       // 현금으로 회수된 금액 (읽힌 포지션만)
 }
 
 // 전체 Hub 상태 (localStorage 저장 대상)
