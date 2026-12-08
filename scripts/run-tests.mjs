@@ -153,6 +153,8 @@ import { runProductRegistryTests } from './src/lib/products/registry.test';
 import { runVenueSpecTests } from './src/lib/markets/venueSpec.test';
 import { runSpotPrecisionTests } from './src/lib/exchanges/spotPrecision.test';
 import { runSellPlanTests } from './src/lib/trading/sellPlan.test';
+import { runPaperHoldingRowTests } from './src/lib/engine/paperHoldingRow.test';
+import { runPaperHoldingsRouteTests } from './src/lib/engine/paperHoldingRow.test';
 import { runGameMoneyTests } from './src/lib/trading/gameMoney.test';
 import { runCandleSeriesTests } from './src/lib/trading/candleSeries.test';
 import { runStreamEndpointTests } from './src/lib/trading/streamEndpoints.test';
@@ -376,6 +378,7 @@ import { runGateCloseTests } from './src/test/integration/gateCloseIntegration.t
 import { runGateOrderReadTests } from './src/test/integration/gateOrderReadIntegration.test';
 import { runKillAlertTests } from './src/lib/risk/killAlert.test';
 import { runPaperAccountTests } from './src/lib/portfolio/paperAccount.test';
+import { runPositionCloseTests } from './src/lib/accounts/positionClose.test';
 import { runPaperClosedWindowTests } from './src/lib/portfolio/paperClosedWindow.test';
 import { runPaperWiringTests } from './src/lib/portfolio/paperWiring.test';
 import { runPaperOrderTelemetryTests } from './src/lib/engine/paperOrderTelemetry.test';
@@ -535,6 +538,7 @@ runPaperCapabilityTests(); runLegacyLedgerTests(); runOrderBookTests(); runChall
 runStreamEndpointTests(); runMarketStatsTests(); runPaperAvailableTests(); runStopPresetTests(); runChartLoadStateTests(); runSubmitGateTests(); runTradeIntentTests(); runPositionScopeTests();
 runMarketDataContractTests(); runRankingTests(); runInstrumentFieldTests(); runInstrumentRouteTests(); runMarketInstrumentTests(); runSizeInputTests(); runCtaVerdictTests(); runPaperOrderReviewTests();
 runPaperCloseReviewTests(); runPaperChallengeSweepRouteTests(); runPaperDepositTests(); runPaperSpotHoldingsTests(); runTradeContextTests(); runSellPlanTests(); runProductRegistryTests(); runVenueSpecTests(); runSpotPrecisionTests();
+runPaperHoldingRowTests();
 runMigrationStatusTests(); runWalletTruthTests(); runSmokePlanTests(); runSmokeRunTests(); runCancelRunTests(); runPaperMultiBotTests(); runFeedbackRedactTests(); runFeedbackTicketTests();
 runCachedReadTests(); runFeedbackContextTests(); runProtectiveOrderSupportTests(); runRunSummaryTests(); runExposureAttestationTests(); runExitPolicyTests(); runRunRequestTests(); runBacktestVerdictTests();
 runAiResultSourceTests(); runReconcilePlanTests(); runPersistentRuntimeTests(); runWorkerPlanTests(); runWorkerIdentityTests(); runRuntimeHealthTests(); runSchedulerReportTests(); runDataLocationTests();
@@ -551,6 +555,7 @@ runTradeVenueTests(); runHighWaterTests(); runOrphanSweepTests(); runPaperAccoun
 runScheduledExitRunnerTests(); runScalpSignalDiagnosisTests(); runRunStrategyDiagnosisTests(); runEntryWindowDueTests(); runForcedEntryWindowWakeTests(); runDailyForcedEntryTests(); runPaperBotPerfTests(); runPaperBotPerfViewTests();
 runNextRunTextTests(); runSyntheticSweepTests(); runCollectLimitsTests(); runVenuePositionOpsTests(); runCancelReceiptTests(); runKillSwitchSelfHealTests(); runProtectiveReadbackTests(); runStrategyFactoryTests();
 runRiskStoreTests();
+runPositionCloseTests();
 runGateSpotBalanceTests();
 runPaperClosedWindowTests();
 // 비동기 테스트가 끝나기 전에 집계하면 실패가 통과로 잡힌다.
@@ -581,6 +586,7 @@ runPaperClosedWindowTests();
   await runPrecisionIntegrationTests();
   await runPrecisionMatrixTests();
   await runReconcileUnresolvedTests();
+  await runPaperHoldingsRouteTests();
   await runSmokeStartRouteTests(); runCryptoEnvHarnessTests();
   await runGateFindOrderTests();
   // smokeStartRoute registers asynchronous tests; finish them before swapping

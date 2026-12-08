@@ -47,6 +47,17 @@ interface ChallengeRow {
   initialEquity: number; targetEquity: number; failureEquity: number | null;
   startsAt: string | null; endsAt: string | null; closedAt: string | null;
   balance: number | null; returnPct: number | null; ordersAllowed: boolean;
+  /**
+   * **거래로 번 돈** (실현 + 미실현). 진행 바가 이것으로 그려진다.
+   *
+   * 전에는 막대가 `balance`(현금)로 그려졌다. 그래서 거래를 한 번도 안 하고
+   * 충전만 해도 막대가 가득 찼다 — `(61258.32 − 10000) / 2000` 이 100% 로
+   * 잘린다(기준 main `42e1ee90` 실측). 못 구하면 `null` 이고, 그때는
+   * 막대를 그리지 않는다 (아래 `pct != null` 가 그것을 지킨다).
+   */
+  netPnl: number | null;
+  /** `returnPct` 가 null 인 이유 — 화면이 「계산 불가」를 적을 때 쓴다 */
+  returnPctReason?: string;
 }
 
 export function PaperChallengePanel({ selected, onSelect }: {
