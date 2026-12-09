@@ -16,16 +16,19 @@ import type { AiTier } from './gateway';
 import {
   ALL_PROVIDERS, PROVIDER_LABEL, MODELS, isCheap,
   resolveRoute, availableProviders, providerRoutes,
+  providerAvailability, availabilityMessage, READINESS_LABEL,
   OPENAI_COMPATIBLE,
   type AiProvider, type AiVia, type ProviderRoute,
+  type ProviderAvailability, type ProviderReadiness,
 } from './routing';
 
 // 부르는 쪽이 두 파일을 알 필요는 없다 — 지금까지 쓰던 이름 그대로 내보낸다.
 export {
   ALL_PROVIDERS, PROVIDER_LABEL,
   resolveRoute, availableProviders, providerRoutes,
+  providerAvailability, availabilityMessage, READINESS_LABEL,
 };
-export type { AiProvider, AiVia, ProviderRoute };
+export type { AiProvider, AiVia, ProviderRoute, ProviderAvailability, ProviderReadiness };
 
 
 export interface AiCallInput {

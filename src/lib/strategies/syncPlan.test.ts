@@ -10,7 +10,7 @@
 //  3. 양쪽이 다 바뀌었는데 조용히 최신 것을 고르는 것 — 진 쪽의 변경은
 //     흔적도 없이 사라지고, 사용자는 자기가 바꾼 게 안 먹혔다고만 안다
 import { test, assert, eq } from '../../test/harness';
-import { syncPlan, listVerdict, fingerprintOf, fromRow } from './syncPlan';
+import { syncPlan, listVerdict, fingerprintOf, fromRow, updatedAtUnreadable } from './syncPlan';
 
 const S = (id: string, over: any = {}): any =>
   ({ id, name: id, enabled: false, tp: 1, updatedAt: 1000, createdAt: 0, ...over });
@@ -200,5 +200,107 @@ export function runStrategySyncTests() {
   test('ISO 시각을 읽는다', () => {
     const r = fromRow({ id: 'a', updated_at: '2026-01-01T00:00:00Z' });
     eq(r!.updatedAt, Date.parse('2026-01-01T00:00:00Z'));
+  });
+
+  console.log('[전략 동기화 — 못 읽은 수정 시각을 1970년으로 적지 않는다]');
+
+  // 2026-12-05 실측 RED. `fromRow` 는 바로 위 주석에 **"모르는 칸을
+  // 그럴듯한 기본값으로 채우지 않는다"** 고 적어 두고, 그 아래에서
+  // `ms(...) ?? 0` 으로 시각을 채웠다. 돌려서 받은 답:
+  //
+  //   updated_at: undefined · null · '' · '  ' · 'not-a-date'
+  //               · '2026-13-45' · true · {} · []  → 전부 updatedAt: 0
+  //
+  // 그 0 이 세 곳으로 흘렀다:
+  //   ① listVerdict 의 최신순 → **가장 옛날**로 놓이고 warning 은 ''
+  //   ② sync.ts:52 의 `r.updatedAt > l.updatedAt` → **항상 false** →
+  //      다른 기기에서 고친 전략이 흔적 없이 밀린다
+  //   ③ api/strategies/sync/route.ts:54 →
+  //      `new Date(0).toISOString()` = **1970-01-01T00:00:00.000Z** 가
+  //      DB 에 다시 쓰인다. 그러면 이후 모든 충돌에서 진다
+  //
+  // ②③ 은 점유된 파일이라 이 PR 에서 못 고친다. 여기서 고칠 수 있는
+  // 것은 **0 이 사실인지 자리인지 구분하고, 화면에 말하는 것**이다.
+
+  const BAD_TIMES: any[] = [undefined, null, '', '  ', 'not-a-date',
+    '2026-13-45', true, false, {}, [], NaN, Infinity];
+
+  test('★ 못 읽은 시각을 "읽었다"로 적지 않는다', () => {
+    for (const bad of BAD_TIMES) {
+      const r = fromRow({ id: 'a', updated_at: bad, created_at: bad }) as any;
+      eq(r.updatedAtReadable, false, `updated_at ${JSON.stringify(bad)}`);
+      eq(r.createdAtReadable, false, `created_at ${JSON.stringify(bad)}`);
+      // 숫자 칸의 **모양은 바꾸지 않는다** — 점유된 호출부가 number 로 읽는다
+      eq(typeof r.updatedAt, 'number', `타입 ${JSON.stringify(bad)}`);
+    }
+  });
+
+  test('★ 읽은 시각은 읽었다고 적는다 (대조군)', () => {
+    const r = fromRow({ id: 'a', updated_at: '2026-01-01T00:00:00Z', created_at: 5 }) as any;
+    eq(r.updatedAtReadable, true);
+    eq(r.createdAtReadable, true);
+    eq(r.updatedAt, Date.parse('2026-01-01T00:00:00Z'));
+    eq(r.createdAt, 5);
+  });
+
+  test('★ 판정자는 fromRow 를 거치지 않은 줄도 본다', () => {
+    // 브라우저 저장소에서 온 줄에는 깃발이 없다. 원래 값을 직접 읽는다.
+    eq(updatedAtUnreadable({ id: 'a', updatedAt: 'not-a-date' }), true);
+    eq(updatedAtUnreadable({ id: 'a', updatedAt: undefined }), true);
+    eq(updatedAtUnreadable({ id: 'a' }), true);
+    // 멀쩡한 로컬 전략은 Date.now() 로 저장된다 — 걸리지 않는다
+    eq(updatedAtUnreadable({ id: 'a', updatedAt: Date.now() }), false);
+    eq(updatedAtUnreadable({ id: 'a', updated_at: '2026-01-01T00:00:00Z' }), false);
+    // 깃발이 거짓이면 숫자가 멀쩡해 보여도 모름이다
+    eq(updatedAtUnreadable({ id: 'a', updatedAt: 0, updatedAtReadable: false }), true);
+  });
+
+  test('★ 시각을 못 읽은 전략이 있으면 화면에 말한다', () => {
+    // 예전에는 warning 이 '' 였다 — 사용자는 아무것도 못 봤다.
+    const v = listVerdict([], [
+      fromRow({ id: 'a', name: '읽힘', updated_at: '2026-12-01T00:00:00Z' }),
+      fromRow({ id: 'b', name: '못 읽음', updated_at: 'not-a-date' }),
+    ], true);
+    assert(v.warning.includes('1개'), v.warning);
+    assert(v.warning.includes('시각'), v.warning);
+    assert(v.warning.includes('밀릴 수 있습니다'), v.warning);
+    // 목록에서 빼지 않는다 — 안 보이면 사용자가 다시 만들고 중복이 된다
+    eq(v.strategies.length, 2);
+    eq(v.complete, true);
+  });
+
+  test('★ 여러 개면 개수를 센다', () => {
+    const v = listVerdict([], [
+      fromRow({ id: 'a', updated_at: 'nope' }),
+      fromRow({ id: 'b', updated_at: null }),
+      fromRow({ id: 'c', updated_at: '2026-12-01T00:00:00Z' }),
+    ], true);
+    assert(v.warning.includes('2개'), v.warning);
+    eq(v.strategies.length, 3);
+  });
+
+  test('★ 로컬 전용 경고와 시각 경고가 둘 다 나온다', () => {
+    const local = [S('L1', { updatedAt: Date.now() })];
+    const v = listVerdict(local, [fromRow({ id: 'R1', updated_at: 'nope' })], true);
+    assert(v.warning.includes('서버에 올라가지 않은'), v.warning);
+    assert(v.warning.includes('시각'), v.warning);
+    eq(v.source, 'MERGED');
+  });
+
+  test('★ 대조군 — 다 읽혔으면 경고가 없고 최신순이 그대로다', () => {
+    const v = listVerdict([], [
+      fromRow({ id: 'old', updated_at: '2026-01-01T00:00:00Z' }),
+      fromRow({ id: 'new', updated_at: '2026-12-01T00:00:00Z' }),
+    ], true);
+    eq(v.warning, '');
+    eq(v.source, 'SERVER');
+    eq(v.strategies.map((s: any) => s.id).join(','), 'new,old');
+  });
+
+  test('★ 대조군 — 서버를 못 읽은 경우의 기존 경고를 덮지 않는다', () => {
+    const v = listVerdict([S('L1')], null, false);
+    eq(v.complete, false);
+    eq(v.source, 'BROWSER');
+    assert(v.warning.includes('서버 목록을 읽지 못해'), v.warning);
   });
 }

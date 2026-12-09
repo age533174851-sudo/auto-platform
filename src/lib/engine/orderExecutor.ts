@@ -15,7 +15,7 @@ import type { PositionPlan } from './riskManager';
 import type { ExitPlan } from './exitPlan';
 import { applyTransition, type OrderState as LifecycleState } from './orderLifecycle';
 import { fillBasis, exitFromFill, roundTrigger } from './fillBasedExit';
-import { readbackProtective, type ProtectiveEvidence } from './protectiveReadback';
+import { readbackProtective, triggerMatches, type ProtectiveEvidence } from './protectiveReadback';
 import { protectiveClientOrderId } from './orderOwnership';
 import { ownedOrderIds, cancelLedger, rollbackNote, type CancelAttempt } from './protectionLedger';
 import { futuresApplyLeverage, unknownResultVerdict } from '../exchanges/futuresExec';
@@ -2192,6 +2192,32 @@ async function attachStopIfMissing(
       const spec = await gf.getGateContractSpec(contract, creds.testnet);
       const stopSpec = gp.gateStopSpec(posSide, stop, null, spec);
       if (!stopSpec.ok) return `손절 복구 실패 — ${stopSpec.reason}`;
+
+      // **이미 걸려 있는지 먼저 본다** (#491).
+      //
+      // `sl_order_id`가 비어 있는 것은 "손절이 없다"가 아닐 수 있다 —
+      // 거래소에는 걸렸는데 장부 쓰기가 실패했을 수 있다. 목록을 안 보고
+      // 보내면 손절이 두 개가 되고, 하나가 발동한 뒤 남은 것은 고아로
+      // 다음 진입을 친다. 판별은 진입 되읽기와 같은 `readbackProtective`
+      // 하나로 한다(익절은 손절이 아니다 · 판별 불가 줄은 '없음'이 아니다).
+      // 가격은 여기서 묻지 않는다 — 가격이 다른 손절도 '이미 있음'이다.
+      const existing = readbackProtective({
+        orders: await gf.getPriceOrdersGateFutures(creds.apiKey, creds.apiSecret, contract, creds.testnet),
+        venue: 'gate', positionSide: posSide,
+      });
+      if (!existing.readOk) {
+        return `손절 복구 확인 불가 — ${existing.stop.reason} · 새 손절을 보내지 않았습니다`;
+      }
+      if (existing.stop.found) {
+        if (existing.stop.orderId && triggerMatches(existing.stop.triggerPrice, stopSpec.triggerPrice)) {
+          await updateOrderRow(sb, o.id, { sl_order_id: existing.stop.orderId });
+          return `손절 이미 걸려 있음 — 거래소 주문 ${existing.stop.orderId}를 장부에 연결 (${existing.stop.triggerPrice})`;
+        }
+        // 계획과 다른 가격(또는 번호 없음)의 손절이다. 내 것으로 잇지도,
+        // 겹쳐 걸지도, 지우지도 않는다 — 어느 쪽이 맞는지 여기서 모른다.
+        return `손절 복구 안 함 — 거래소에 이미 ${posSide} 손절 ${existing.stop.orderId ?? '(번호 없음)'}`
+          + ` (트리거 ${existing.stop.triggerPrice})이 있고 계획 ${stopSpec.triggerPrice}와 다릅니다 · 겹쳐 걸지 않았습니다`;
+      }
 
       const sl = await gf.placeStopGateFutures(creds.apiKey, creds.apiSecret, {
         contract, spec: stopSpec, clientOrderId: `${o.client_order_id}R`,

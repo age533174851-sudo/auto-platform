@@ -200,13 +200,23 @@ export interface TradingHistory {
   lastLossMs?: number | null;
   /** 지금까지 연속 손실 */
   consecutiveLosses?: number | null;
+  /**
+   * 사실을 모으는 동안 **읽지 못해 판단에서 빠진 주문 줄 수.**
+   *
+   * 0은 "전부 읽었다"는 확인이고, null·undefined는 "세어 보지 않았다"다.
+   * 0보다 크면 `entriesToday`는 **적게 센 값**이므로 상한을 그만큼 열어
+   * 준다 — 그 상태를 통과로 적지 않는다.
+   */
+  unreadableRows?: number | null;
 }
 
 export type OvertradingBlock =
   | 'DAILY_CAP'
   | 'SYMBOL_COOLDOWN'
   | 'LOSS_COOLDOWN'
-  | 'LOSS_STREAK';
+  | 'LOSS_STREAK'
+  /** 셀 사실을 읽지 못했다 — 상한이 열린 채로 통과시키지 않는다 */
+  | 'UNREADABLE';
 
 export interface OvertradingVerdict {
   allowed: boolean;
@@ -228,7 +238,7 @@ export function overtradingGate(
   hist: TradingHistory,
 ): OvertradingVerdict {
   const p = policy ?? {};
-  const now = num(hist?.nowMs) ?? 0;
+  const now = num(hist?.nowMs);
   const ok: OvertradingVerdict = { allowed: true, blocked: null, reason: '', retryAtMs: null };
 
   const streakCap = num(p.maxConsecutiveLosses);
@@ -240,9 +250,40 @@ export function overtradingGate(
     };
   }
 
+  // ── 셀 사실을 못 읽었으면 통과가 아니다 ──
+  //
+  // **확인하지 못한 것은 통과가 아니다.** 상한을 켜 두고 집계가 흔들릴
+  // 때마다 통째로 열리면, 검사를 켜 놓고 안 거는 것과 같다. 부르는 쪽은
+  // 조회가 **아예** 실패한 경우를 이미 막는데(`HistoryRead.known`), 조회는
+  // 되고 **일부 줄만** 못 읽힌 경우가 여기까지 통과하고 있었다.
+  //
+  // 세기와 무관한 상한(손절 쿨다운·연패)은 여기서 막지 않는다 — 그 둘은
+  // 줄을 세어 만든 값이 아니다.
+  const dayCapOn = (num(p.maxEntriesPerDay) ?? 0) > 0;
+  const symCapOn = (num(p.sameSymbolCooldownMin) ?? 0) > 0;
+  const countedCapOn = dayCapOn || symCapOn;
+
+  const unreadable = num(hist?.unreadableRows);
+  if (countedCapOn && unreadable != null && unreadable > 0) {
+    return {
+      allowed: false, blocked: 'UNREADABLE', retryAtMs: null,
+      reason: `최근 주문 ${unreadable}건을 읽지 못해 진입 횟수를 확인할 수 없습니다 — 상한이 열린 채로 통과시키지 않습니다`,
+    };
+  }
+
+  // 지금 시각을 못 읽으면 쿨다운을 계산할 수 없다. 예전에는 0(1970년)으로
+  // 두어 **쿨다운이 늘 지나 있거나** "28818720분 남았습니다"가 나왔다.
+  const timeCapOn = symCapOn || (num(p.afterLossCooldownMin) ?? 0) > 0;
+  if (timeCapOn && now == null) {
+    return {
+      allowed: false, blocked: 'UNREADABLE', retryAtMs: null,
+      reason: '지금 시각을 읽지 못해 재진입 냉각 시간을 계산할 수 없습니다',
+    };
+  }
+
   const lossCd = num(p.afterLossCooldownMin);
   const lastLoss = num(hist?.lastLossMs);
-  if (lossCd != null && lossCd > 0 && lastLoss != null) {
+  if (lossCd != null && lossCd > 0 && lastLoss != null && now != null) {
     const until = lastLoss + lossCd * 60_000;
     if (now < until) {
       return {
@@ -254,7 +295,7 @@ export function overtradingGate(
 
   const symCd = num(p.sameSymbolCooldownMin);
   const lastSym = num(hist?.lastEntryOnSymbolMs);
-  if (symCd != null && symCd > 0 && lastSym != null) {
+  if (symCd != null && symCd > 0 && lastSym != null && now != null) {
     const until = lastSym + symCd * 60_000;
     if (now < until) {
       return {
@@ -265,8 +306,16 @@ export function overtradingGate(
   }
 
   const dayCap = num(p.maxEntriesPerDay);
-  const today = num(hist?.entriesToday) ?? 0;
-  if (dayCap != null && dayCap > 0 && today >= dayCap) {
+  const today = num(hist?.entriesToday);
+  // 상한을 켜 놓고 오늘 진입 수를 못 읽으면 0으로 눕히지 않는다 —
+  // 0은 '오늘 한 번도 안 들어갔다'는 확인이고, 그것과 '모른다'는 다르다.
+  if (dayCap != null && dayCap > 0 && today == null) {
+    return {
+      allowed: false, blocked: 'UNREADABLE', retryAtMs: null,
+      reason: '오늘 진입 횟수를 읽지 못해 하루 상한을 확인할 수 없습니다',
+    };
+  }
+  if (dayCap != null && dayCap > 0 && today != null && today >= dayCap) {
     return {
       allowed: false, blocked: 'DAILY_CAP', retryAtMs: null,
       reason: `오늘 진입 ${today}/${dayCap}회를 다 썼습니다 — 다음 진입은 내일 가능합니다`,

@@ -155,4 +155,192 @@ export function runPositionScopeTests() {
     assert(!/liquidationPrice:\s*Number\(p\.liquidation_price\)/.test(route),
       '/api/paper/positions가 청산가를 Number(...)로 바꿔 0을 만듭니다');
   });
+
+  // ── ★ 기본 장부의 잔고는 **방금 정한 그 계좌**에서, 오류를 받아 읽는다 ──
+  //
+  // 무엇이 틀려 있었나
+  // ──────────────────
+  // 기본 장부 경로는 `resolvePaperScope`로 계좌 id를 정한 뒤 잔고를
+  // `getPaperAccount`로 **다시** 읽었다. 그 함수는 조회 `error`를 받지
+  // 않고, 못 읽으면 **잔고 10,000짜리 새 계좌 행을 지어내 돌려준다.**
+  // 그래서 두 번째 조회만 잠깐 실패하면 응답은 200 · ok:true에
+  // `balance: 10000`, `available: 10000`이었다 — 사이징 슬라이더가 그
+  // 숫자를 나눠 주문 수량을 정한다. 못 읽은 잔고가 "1만 달러 있음"이 된다.
+  //
+  // 실제 라우트 핸들러 + 가짜 Supabase. 실제 DB·외부 호출 없음.
+  const routePath = resolve(__dirname, '../../app/api/paper/positions/route.js');
+  const FAKE_UID = '00000000-0000-4000-8000-0000000000b7';
+  const FAKE_CHALLENGE = '00000000-0000-4000-8000-0000000000c7';
+
+  // 각 GET에 lexical require를 주입한다. 다른 시험의 admin/route cache는 바꾸지 않는다.
+  let chain: Promise<unknown> = Promise.resolve();
+  function callPositions(acctRead: 'ok' | 'error' | 'missing' | 'data-error', challenge = false,
+                         closedRows: any[] = []) {
+    const run = chain.then(() => callPositionsOnce(acctRead, challenge, closedRows));
+    chain = run.catch(() => undefined);
+    return run;
+  }
+
+  async function callPositionsOnce(acctRead: 'ok' | 'error' | 'missing' | 'data-error', challenge: boolean,
+                                   closedRows: any[] = []) {
+    const inserts: string[] = [];
+    const reads: { table: string; cols: string; filters: Record<string, unknown> }[] = [];
+    const fakeDb = {
+      from(table: string) {
+        let cols = '';
+        // 열린 포지션 조회에는 `.limit()`이 없고 청산 조회에만 있다 —
+        // 그 상한을 받아 **라우트가 보는 창**을 그대로 만든다.
+        let lim: number | null = null;
+        const filters: Record<string, unknown> = {};
+        const result = () => {
+          if (table === 'paper_positions') {
+            return { data: lim == null ? [] : closedRows.slice(0, lim), error: null };
+          }
+          if (table === 'paper_challenges') return {
+            data: { id: FAKE_CHALLENGE, paper_account_id: 'acct_challenge', status: 'RUNNING' }, error: null,
+          };
+          // 계좌 id 해석(`select('id')`)은 성공한다 — 실패는 그 다음 읽기에서만.
+          if (cols === 'id') return { data: { id: 'acct_default' }, error: null };
+          if (acctRead === 'error') return { data: null, error: { message: 'fake db failure' } };
+          if (acctRead === 'missing') return { data: null, error: null };
+          return {
+            data: { id: challenge ? 'acct_challenge' : 'acct_default', user_id: FAKE_UID, balance: 4321, initial_balance: 5000,
+                    total_pnl: -679, total_fees: 0, trade_count: 3, win_count: 1, is_default: !challenge },
+            error: acctRead === 'data-error' ? { message: 'data with read error' } : null,
+          };
+        };
+        const q: any = {
+          select(c: string) { cols = String(c); return q; },
+          eq(key: string, value: unknown) { filters[key] = value; return q; }, order() { return q; },
+          limit(n: number) { lim = Number(n); return q; },
+          maybeSingle() { reads.push({ table, cols, filters: { ...filters } }); return Promise.resolve(result()); },
+          insert() { inserts.push(table); return Promise.resolve({ data: null, error: null }); },
+          then(res: any, rej: any) { return Promise.resolve(result()).then(res, rej); },
+        };
+        return q;
+      },
+    };
+    // 기존 러너가 컴파일한 실제 route.js를 실행한다. TS/devDependency는 요구하지 않는다.
+    const dependencies: Record<string, unknown> = {
+      'next/server': require('next/server'),
+      '@/lib/supabase/admin': { getSupabaseAdmin: () => fakeDb, resolveUserId: async () => FAKE_UID },
+      '@/lib/engine/paperStore': require('../engine/paperStore'),
+      '@/lib/engine/paperScope': require('../engine/paperScope'),
+      '@/lib/engine/paperChallengeScope': require('../engine/paperChallengeScope'),
+      '@/lib/engine/paperAvailable': require('../engine/paperAvailable'),
+      '@/lib/trading/ledgerLiquidation': require('./ledgerLiquidation'),
+      '@/lib/portfolio/paperAccount': require('../portfolio/paperAccount'),
+      '@/lib/portfolio/stats': require('../portfolio/stats'),
+      '@/lib/portfolio/paperClosedWindow': require('../portfolio/paperClosedWindow'),
+    };
+    const fixtureRequire = (id: string) => {
+      if (!(id in dependencies)) throw new Error('fixture dependency not allowed: ' + id);
+      return dependencies[id];
+    };
+    const mod = { exports: {} as any };
+    new Function('require', 'module', 'exports', readFileSync(routePath, 'utf8'))(
+      fixtureRequire, mod, mod.exports);
+    const url = new URL('https://example.test/api/paper/positions');
+    if (challenge) url.searchParams.set('challengeId', FAKE_CHALLENGE);
+    const request: any = {
+      nextUrl: url, url: url.toString(),
+      headers: { get(n: string) { return n.toLowerCase() === 'authorization' ? 'Bearer fake' : null; } },
+    };
+    const res = await mod.exports.GET(request);
+    return { status: res.status, body: await res.json(), inserts, reads };
+  }
+
+  test('★ 기본 장부 잔고를 못 읽으면 지어낸 10,000이 아니라 503이다', async () => {
+    const r = await callPositions('error');
+    eq(r.body.ok, false, 'ok:false');
+    eq(r.status, 503, '503');
+    eq(r.body.account, undefined, '잔고·가용을 싣지 않는다');
+    eq(r.inserts.length, 0, '못 읽었다고 계좌를 새로 만들지 않는다');
+  });
+
+  test('★ 정한 계좌가 다시 읽을 때 없으면 새 계좌를 만들지 않고 503이다', async () => {
+    const r = await callPositions('missing');
+    eq(r.body.ok, false, 'ok:false');
+    eq(r.status, 503, '503');
+    eq(r.inserts.length, 0, '조회 라우트는 계좌를 만들지 않는다');
+  });
+
+  test('기본 장부 잔고를 읽으면 그 값 그대로 나간다', async () => {
+    const r = await callPositions('ok');
+    eq(r.status, 200, '200');
+    eq(r.body.ok, true, 'ok:true');
+    eq(r.body.account.balance, 4321, '읽은 잔고');
+    eq(r.body.account.available, 4321, '열린 포지션이 없으면 가용 = 잔고');
+    const accountReads = r.reads.filter(x => x.table === 'paper_accounts' && x.cols === '*');
+    eq(accountReads.length, 1, '해석한 계좌의 요약을 한 번 읽는다');
+    eq(accountReads[0].filters.id, 'acct_default', '해석한 계좌 id로 읽는다');
+    eq(accountReads[0].filters.user_id, FAKE_UID, '호출자 소유 범위로 읽는다');
+  });
+
+  test('★ 계좌 data와 error가 함께 오면 data를 성공으로 내보내지 않는다', async () => {
+    const r = await callPositions('data-error');
+    eq(r.status, 503, '조회 오류가 유효해 보이는 data보다 우선이다');
+    eq(r.body.error, 'account_unreadable');
+    eq(r.body.account, undefined, '불확실한 계좌 요약을 내보내지 않는다');
+    eq(r.inserts.length, 0, '읽기 실패를 계좌 생성으로 복구하지 않는다');
+  });
+
+  test('챌린지 장부도 호출자와 전용 계좌 범위로만 요약을 읽는다', async () => {
+    const r = await callPositions('ok', true);
+    eq(r.status, 200);
+    eq(r.body.challengeId, FAKE_CHALLENGE);
+    eq(r.body.account.balance, 4321);
+    const challengeRead = r.reads.find(x => x.table === 'paper_challenges');
+    eq(challengeRead?.filters.id, FAKE_CHALLENGE);
+    eq(challengeRead?.filters.user_id, FAKE_UID);
+    const accountReads = r.reads.filter(x => x.table === 'paper_accounts');
+    eq(accountReads.length, 1, '기본 계좌를 별도로 읽지 않는다');
+    eq(accountReads[0].filters.id, 'acct_challenge');
+    eq(accountReads[0].filters.user_id, FAKE_UID);
+    eq(r.inserts.length, 0);
+  });
+
+  test('★ 챌린지 계좌도 data와 error가 함께 오면 요약을 내보내지 않는다', async () => {
+    const r = await callPositions('data-error', true);
+    eq(r.status, 503);
+    eq(r.body.error, 'account_unreadable');
+    eq(r.body.account, undefined);
+    eq(r.inserts.length, 0);
+  });
+
+  // ── `stats`는 **최근 20건 창**이다 — 전체로 적지 않는다 ──
+  //
+  // 예전에는 창의 요약을 그대로 내보냈고 필드 이름이 `closedCount` ·
+  // `winRate` · `totalPnl`이라 전체처럼 읽혔다. 청산 50건(30승 +100 ·
+  // 20패 −50)이고 최근 20건이 전부 패배인 장부에 이 라우트를 돌리면 한
+  // 응답이 **전체 실현손익을 두 부호로** 적었다 — `account.totalPnl`과
+  // `stats.totalPnl`이 서로 반대였다.
+  const loss20 = () => Array.from({ length: 20 }, () => ({
+    realized_pnl: -50, symbol: 'BTCUSDT', side: 'BUY', closed_at: '2026-12-01T00:00:00Z',
+  }));
+
+  test('★ 창이 상한에 닿으면 창의 합계를 전체 실현손익으로 적지 않는다', async () => {
+    const r = await callPositions('ok', false, loss20());
+    eq(r.status, 200);
+    eq(r.body.recentClosed.length, 20, '창은 20행이다');
+    eq(r.body.stats.windowPnl, -1000, '창의 합계는 창의 사실로 남는다');
+    eq(r.body.stats.totalPnl, null, '전체 실현손익을 창의 −1000으로 단정하지 않는다');
+    eq(r.body.stats.closedCount, null, '창의 20행을 청산 횟수로 적지 않는다');
+    eq(r.body.stats.winRate, null, '창의 0%를 전체 승률로 적지 않는다');
+    assert(String(r.body.stats.truncatedReason).includes('account.totalPnl'),
+      '전체를 모르면 어디를 읽어야 하는지 적는다');
+  });
+
+  test('★ 창이 상한 미만이면 그 조회가 전체다 — 전체값을 적는다', async () => {
+    const r = await callPositions('ok', false, [
+      { realized_pnl: 10, symbol: 'BTCUSDT', side: 'BUY', closed_at: '2026-12-01T00:00:00Z' },
+      { realized_pnl: -4, symbol: 'BTCUSDT', side: 'BUY', closed_at: '2026-11-30T00:00:00Z' },
+    ]);
+    eq(r.status, 200);
+    eq(r.body.stats.closedCount, 2);
+    eq(r.body.stats.totalPnl, 6);
+    eq(r.body.stats.winRate, 50);
+    eq(r.body.stats.truncatedReason, null);
+  });
+
 }

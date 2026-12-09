@@ -50,6 +50,19 @@ export interface UserStrategySignalSpec {
   stopLossPct?: unknown;
   /** 사용자가 적은 익절(%) — 선택 */
   takeProfitPct?: unknown;
+  /**
+   * 사용자가 빌더에서 적은 **최대 배율**. 저장은 `api/strategies` 가
+   * `max_leverage` 로, `api/strategy-accounts` 는 `maxLeverage` 로 한다 —
+   * 그래서 두 표기를 다 받는다.
+   *
+   * **이 신호기는 이 값을 쓰지 않는다.** 수량·증거금은 `paperRunner` 가
+   * 정하고, 봇 배율과 이 상한이 어긋나는지도 거기서 판정한다
+   * (`ownLeverageCap`). 여기 칸이 있는 이유는 하나다 — 그 판정이
+   * 전략에서 값을 읽을 수 있어야 한다.
+   */
+  maxLeverage?: unknown;
+  /** 같은 값의 snake_case 표기 (`api/strategies/route.ts` 가 쓰는 쪽) */
+  max_leverage?: unknown;
 }
 
 export interface UserStrategySignalVerdict {
@@ -60,9 +73,37 @@ export interface UserStrategySignalVerdict {
 }
 
 /** 유한한 양수만. `null`·`''`·`NaN`·음수는 "모름"이다 */
-function pos(v: unknown): number | null {
-  if (v == null || v === '') return null;
-  const n = Number(v);
+/**
+ * **진짜 수였던 양수** 하나. 아니면 `null`.
+ *
+ * 예전에는 `Number(v)` 하나로 판정했다. `Number()` 는 수가 아닌 것도 수로
+ * 만든다 — 기준 SHA `242a7deb` 코드에 직접 돌려 본 값:
+ *
+ *   `true`   → `Number(true)` 가 1
+ *   `[5]`    → `Number([5])` 가 5
+ *   `['5']`  → 5
+ *
+ * 이 함수는 세 곳에서 쓰인다: **손절 %** · **익절 %** · **현재가**. 그래서
+ * 이 구멍은 세 가지로 터진다 — 참/거짓이 손절 칸에 있으면 사용자가 고르지
+ * 않은 **1% 손절**로 진입하고, 현재가 칸에 있으면 **1원짜리 시세**로
+ * 판정한다. 참/거짓이나 배열이 금액·퍼센트 칸에 있다는 것은 값이 아니다.
+ *
+ * 숫자 문자열(`'5'` · `' 5 '`)은 그대로 받는다 — jsonb·폼에서 흔하고,
+ * 사람이 고른 값이다. 바꾼 것은 **수가 아니었던 것**뿐이다.
+ *
+ * **같은 판정이 한 곳 더 있다.** `paperAutomation.readBotUserStrategy` 가
+ * 봇 설정의 손절·익절을 `Number()` 로 따로 보고, 그쪽에도 같은 구멍이
+ * 있다. 이 함수를 쓰게 바꿔야 둘이 갈리지 않지만 그 파일은 열린 PR
+ * **#503** 이 잡고 있어 이 변경에서 건드리지 않았다. 지금은 설정 관문이
+ * 더 느슨하고 **신호 쪽이 막으므로**(진입 안 함) 안전한 방향으로 갈린다 —
+ * 사용자에게 가는 문장만 덜 정확하다.
+ */
+export function positiveNumber(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? v : null;
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (t === '') return null;
+  const n = Number(t);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
@@ -80,6 +121,32 @@ function usableBar(b: unknown): b is Bar {
 
 /** 조건을 평가할 만한 봉 수. MACD(12·26·9) 가 가장 길어서 그 기준이다 */
 export const USER_STRATEGY_MIN_BARS = 40;
+
+/**
+ * 끝에서부터 **끊기지 않고 읽히는** 봉만 돌려준다.
+ *
+ * 예전에는 `i.bars.filter(usableBar)` 였다. 못 읽은 봉을 **빼고 남은 것을
+ * 이어 붙이는** 것이라, 가운데에 구멍이 있어도 그냥 짧아진 시계열이 되고
+ * RSI·MACD·일목이 그 구멍을 건너뛴 창에서 계산된다. 기준 SHA `5c29f5d2`
+ * 에서 실제로 돌려 보면:
+ *
+ *   120봉 중 60번째 봉의 고가만 못 읽음 -> side = LONG · 사유에 아무 표시 없음
+ *   **마지막 봉**을 못 읽음              -> side = LONG (118번째 봉으로 판정)
+ *
+ * 마지막 봉이 가장 중요하다 — "지금 들어갈까"를 정하는 봉이다. 그것이
+ * 빠진 것을 모르고 들어가면 사용자가 고른 조건과 다른 봉을 본 것이다.
+ *
+ * 그래서 **구멍 앞은 버리고 뒤쪽 연속 구간만 쓴다.** 구멍이 오래된
+ * 것이면 뒤쪽 구간이 충분히 길어 그대로 평가되고, 최근이면 짧아져서
+ * 아래의 최소 봉 수에 걸려 쉰다. 어느 쪽이든 **구멍을 건너뛴 창에서
+ * 지표를 내지 않는다.**
+ */
+export function trailingUsableRun(supplied: readonly unknown[] | null | undefined): Bar[] {
+  if (!Array.isArray(supplied)) return [];
+  let start = supplied.length;
+  while (start > 0 && usableBar(supplied[start - 1])) start--;
+  return supplied.slice(start) as Bar[];
+}
 
 /**
  * 사용자 전략 하나를 지금 봉에 걸어 본다.
@@ -114,21 +181,33 @@ export function userStrategySignal(i: {
 
   // **손절은 필수다.** 사용자가 안 적었으면 대신 정해 주지 않는다 —
   // 그건 그 사람의 전략을 바꾸는 것이다(`CLAUDE.md`).
-  const stopPct = pos(spec.stopLossPct);
+  const stopPct = positiveNumber(spec.stopLossPct);
   if (stopPct == null) {
     return { side: null,
       reason: `'${name}' 에 손절(%)이 없습니다 — 모의 주문도 손절이 필수입니다. 대신 정해 주지 않습니다` };
   }
-  const tpPct = pos(spec.takeProfitPct);
+  const tpPct = positiveNumber(spec.takeProfitPct);
 
   // 봉이 없으면 **종가로 지어내지 않는다.** 이 신호는 쉰다.
-  const bars = Array.isArray(i.bars) ? i.bars.filter(usableBar) : [];
+  //
+  // 못 읽은 봉을 빼고 이어 붙이지도 않는다 — `trailingUsableRun` 머리말에
+  // 측정값이 있다. 끝에서부터 끊기지 않는 구간만 쓴다.
+  const supplied = Array.isArray(i.bars) ? i.bars : [];
+  const bars = trailingUsableRun(supplied);
+  const dropped = supplied.length - bars.length;
   if (bars.length < USER_STRATEGY_MIN_BARS) {
     return { side: null,
-      reason: `'${name}' 을 평가할 봉이 모자랍니다 (${bars.length}/${USER_STRATEGY_MIN_BARS})` };
+      reason: `'${name}' 을 평가할 봉이 모자랍니다 (${bars.length}/${USER_STRATEGY_MIN_BARS})`
+        + (dropped > 0
+          ? ` — 넘어온 ${supplied.length}봉 중 ${dropped}봉이 못 읽히거나 그 앞이라 끊겼습니다`
+          : '') };
   }
+  // 잘렸으면 **잘린 사실을 사유에 남긴다.** 조용히 짧아지면 왜 판정이
+  // 달라졌는지 아무도 모른다.
+  const trimNote = dropped > 0
+    ? ` · 봉 ${supplied.length}→${bars.length} (구멍 앞을 버렸습니다)` : '';
 
-  const price = pos(i.markPrice);
+  const price = positiveNumber(i.markPrice);
   if (price == null) {
     return { side: null, reason: '시세를 확인하지 못했습니다 — 지어낸 가격으로 들어가지 않습니다' };
   }
@@ -154,22 +233,63 @@ export function userStrategySignal(i: {
     const miss = ev.dataMissing;
     return { side: null,
       reason: `'${name}' 조건 ${ev.passCount}/${ev.details.length} 통과`
-            + (miss.length ? ` · 봉 부족으로 못 본 지표: ${miss.join(', ')}` : '') };
+            + (miss.length ? ` · 봉 부족으로 못 본 지표: ${miss.join(', ')}` : '')
+            + trimNote };
   }
 
   // 손절·익절은 **사용자가 적은 퍼센트 그대로** 가격으로 바꾼다.
   // `planEntry` 가 `stopPrice`·`takeProfit` 을 받아 그대로 쓴다.
-  const stopPrice = side === 'LONG'
+  //
+  // **퍼센트가 100 을 넘으면 그 결과는 가격이 아니다.** 빼는 방향(롱의
+  // 손절 · 숏의 익절)에서 기준가보다 큰 퍼센트는 0 이나 음수가 된다.
+  // 기준 SHA `0a8080eb` 코드에 기준가 100 으로 직접 돌려 본 값:
+  //
+  //   롱 손절 100%    -> stopPrice 0        숏 익절 100%    -> takeProfit 0
+  //   롱 손절 150%    -> stopPrice -50      숏 익절 150%    -> takeProfit -50
+  //   롱 손절 1000%   -> stopPrice -900     숏 익절 1000%   -> takeProfit -900
+  //
+  // 그 값을 그대로 넘기면 `planEntry` 는 폭을 `Math.abs(price - stop)` 로
+  // 재기 때문에 **OPEN** 을 돌려준다(같은 SHA 에서 실행 확인: 롱 손절
+  // 150% -> kind OPEN · stop -50). 그러면 음수 손절이 모의 장부에
+  // 적히고, 청산 판정의 정본(`exitRules.barPrice`)은 0·음수를 "없음"으로
+  // 읽으므로 그 포지션은 **무보호**다 — 사용자는 "손절 150%"를 보고
+  // 보호받는 줄 안다.
+  //
+  // 반올림 뒤를 본다. 같은 SHA 에서 손절 `99.999999999%` 는 toFixed(8)
+  // 이 0 으로 만들고, `99.99999999%` 는 1e-8 로 남는다 — 경계는 퍼센트가
+  // 아니라 **넘기는 값**에 있다.
+  //
+  // **사용자가 적은 값을 대신 낮추지 않는다**(`CLAUDE.md`). 들어가지 않고
+  // 왜인지 적는다 — 고쳐야 하는 것은 전략에 적힌 숫자다.
+  const rawStop = side === 'LONG'
     ? price * (1 - stopPct / 100)
     : price * (1 + stopPct / 100);
-  const takeProfit = tpPct == null ? undefined
+  const rawTp = tpPct == null ? undefined
     : (side === 'LONG' ? price * (1 + tpPct / 100) : price * (1 - tpPct / 100));
+
+  // 양수 판정은 이 파일의 정본(`positiveNumber`)을 그대로 쓴다 — 같은
+  // 판정을 또 적으면 언젠가 둘이 갈린다.
+  const stopPrice = positiveNumber(Number(rawStop.toFixed(8)));
+  if (stopPrice == null) {
+    return { side: null,
+      reason: `'${name}' 의 손절 ${stopPct}% 는 기준가 ${price} 에서 손절가 `
+            + `${Number(rawStop.toFixed(8))} 가 됩니다 — 가격이 아니어서 진입하지 않습니다.`
+            + ' 전략의 손절(%)을 고쳐 주세요 — 대신 낮추지 않습니다' + trimNote };
+  }
+  const takeProfit = rawTp === undefined ? undefined : positiveNumber(Number(rawTp.toFixed(8)));
+  if (rawTp !== undefined && takeProfit == null) {
+    return { side: null,
+      reason: `'${name}' 의 익절 ${tpPct}% 는 기준가 ${price} 에서 익절가 `
+            + `${Number(rawTp.toFixed(8))} 가 됩니다 — 가격이 아니어서 진입하지 않습니다.`
+            + ' 전략의 익절(%)을 고쳐 주세요 — 대신 낮추지 않습니다' + trimNote };
+  }
 
   return {
     side,
     reason: `'${name}' 조건 ${ev.passCount}/${ev.details.length} 충족 — ${side}`
-          + ` (손절 ${stopPct}%${tpPct == null ? '' : ` · 익절 ${tpPct}%`})`,
-    stopPrice: Number(stopPrice.toFixed(8)),
-    ...(takeProfit == null ? {} : { takeProfit: Number(takeProfit.toFixed(8)) }),
+          + ` (손절 ${stopPct}%${tpPct == null ? '' : ` · 익절 ${tpPct}%`})`
+          + trimNote,
+    stopPrice,
+    ...(takeProfit == null ? {} : { takeProfit }),
   };
 }

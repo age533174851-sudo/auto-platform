@@ -49,7 +49,30 @@ export interface CandidateAsset {
   rsi?:         number;
 }
 
-/** 다단계 필터 통과 종목 반환 */
+/**
+ * 비교할 수 있는 수인가. 못 읽은 것은 `null` 이다.
+ *
+ * **왜 필요한가.** `NaN` 과의 비교는 전부 `false` 다. 그래서
+ * `a.price < c.minPrice` 는 가격을 못 읽었을 때 "조건을 어기지 않았다"가
+ * 되어 **그 종목이 필터를 통과했다**(기준 SHA `5c29f5d2` 실측: 가격 NaN
+ * 종목이 minPrice·maxPrice 를 둔 필터를 통과 1개). 시총을 안 넘긴
+ * 종목도 같았다.
+ *
+ * 바로 아랫줄의 재무 필터는 `(a.roe ?? -999)` 로 **못 읽은 것을
+ * 제외**한다. 같은 함수 안에서 방향이 달랐던 것이다.
+ */
+function cmpNum(v: unknown): number | null {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 다단계 필터 통과 종목 반환.
+ *
+ * **기준을 건 항목을 못 읽으면 통과가 아니다.** 기준을 안 건 항목은
+ * 못 읽어도 제외하지 않는다 — 사용자가 묻지 않은 것으로 걸러 내면
+ * 목록이 조용히 비어 버린다.
+ */
 export function filterCandidates(
   assets: CandidateAsset[],
   c: FilterCriteria,
@@ -58,11 +81,14 @@ export function filterCandidates(
   return safeAssets.filter(a => {
     // 1차: 시장/시총/거래대금/가격
     if (c.market && c.market !== 'ALL' && a.market !== c.market) return false;
-    if (c.minMarketCap != null && a.marketCap < c.minMarketCap)  return false;
-    if (c.maxMarketCap != null && a.marketCap > c.maxMarketCap)  return false;
-    if (c.minVolume    != null && a.volume    < c.minVolume)     return false;
-    if (c.minPrice     != null && a.price     < c.minPrice)      return false;
-    if (c.maxPrice     != null && a.price     > c.maxPrice)      return false;
+    const cap   = cmpNum(a.marketCap);
+    const vol   = cmpNum(a.volume);
+    const price = cmpNum(a.price);
+    if (c.minMarketCap != null && (cap   == null || cap   < c.minMarketCap)) return false;
+    if (c.maxMarketCap != null && (cap   == null || cap   > c.maxMarketCap)) return false;
+    if (c.minVolume    != null && (vol   == null || vol   < c.minVolume))    return false;
+    if (c.minPrice     != null && (price == null || price < c.minPrice))     return false;
+    if (c.maxPrice     != null && (price == null || price > c.maxPrice))     return false;
 
     // 2차: 재무건전성
     if (c.minRoe       != null && (a.roe       ?? -999) < c.minRoe)       return false;
@@ -91,27 +117,69 @@ export interface PullbackInput {
 
 export interface PullbackSignal {
   hit:          boolean;     // 진입 시그널
-  currentPrice: number;
-  ma:           number;
-  deviation:    number;      // currentPrice / ma
+  /** 못 쟀으면 `null`. **0 으로 메우지 않는다** */
+  currentPrice: number | null;
+  ma:           number | null;
+  /** currentPrice / ma. 못 쟀으면 `null` — **1(=MA에 붙어 있다)이 아니다** */
+  deviation:    number | null;
   reason:       string;
 }
 
-/** 이격도 기반 눌림목 포착 — 추세 안에서 단기 역배열 진입 */
+/**
+ * 이격도 기반 눌림목 포착 — 추세 안에서 단기 역배열 진입.
+ *
+ * **못 쟀을 때 숫자를 내지 않는다.** 기준 SHA `5c29f5d2` 에서 직접 재서:
+ *
+ *   detectPullback({ closes: [100, 101, 102] })        // 20MA 에 모자란다
+ *     -> {"hit":false,"currentPrice":0,"ma":0,"deviation":1,"reason":"데이터 부족"}
+ *
+ * `deviation: 1` 은 **"현재가가 MA 에 정확히 붙어 있다"** 는 뜻이고,
+ * 화면(`AutoBotLabPage` 눌림목 탭)이 그것을 **이격도 100.00%** 로 그린다.
+ * 재지도 못한 값이 사실처럼 보인다 — 값을 비우면 바로 그 화면이 된다.
+ *
+ * 종가에 못 읽은 값이 섞여도 같았다: `ma` 가 `NaN` 이 되고 `ma > 0` 이
+ * 거짓이라 `deviation` 이 fallback `1` 로 떨어져 역시 **이격도 100.00%**
+ * 였다. 이제 둘 다 `null` 이고, 무엇이 없었는지 적는다.
+ */
 export function detectPullback(input: PullbackInput): PullbackSignal {
-  const closes = Array.isArray(input.closes) ? input.closes : [];
-  const period = input.maPeriod ?? 20;
-  const minDev = input.minDeviation ?? 0.95;
-  const maxDev = input.maxDeviation ?? 0.98;
+  const closes = Array.isArray(input?.closes) ? input.closes : [];
+  const period = Number(input?.maPeriod ?? 20);
+  const minDev = Number(input?.minDeviation ?? 0.95);
+  const maxDev = Number(input?.maxDeviation ?? 0.98);
+  const none = { hit: false, currentPrice: null, ma: null, deviation: null };
 
+  if (!Number.isFinite(period) || period < 1) {
+    return { ...none, reason: `MA 기간이 수가 아닙니다 (받은 값: ${String(input?.maPeriod)})` };
+  }
+  if (!Number.isFinite(minDev) || !Number.isFinite(maxDev)) {
+    return { ...none, reason: '이격도 구간이 수가 아닙니다' };
+  }
   if (closes.length < period) {
-    return { hit:false, currentPrice:0, ma:0, deviation:1, reason:'데이터 부족' };
+    return { ...none,
+      reason: `종가 ${closes.length}개 — ${period}MA 를 만들려면 ${period}개가 필요합니다` };
   }
 
-  const last = closes[closes.length - 1];
   const slice = closes.slice(-period);
-  const ma = slice.reduce((s, v) => s + v, 0) / period;
-  const dev = ma > 0 ? last / ma : 1;
+  let sum = 0;
+  for (const v of slice) {
+    const n = Number(v);
+    // **못 읽은 종가를 건너뛰지 않는다.** 빼고 평균을 내면 그것은
+    // period 개의 평균이 아닌데 period MA 라고 내놓는 것이 된다.
+    if (!Number.isFinite(n)) {
+      return { ...none,
+        reason: `최근 ${period}개 종가에 못 읽은 값이 섞여 있습니다 — 이격도를 내지 않습니다` };
+    }
+    sum += n;
+  }
+  const last = Number(closes[closes.length - 1]);
+  const ma = sum / period;
+  if (!Number.isFinite(ma) || !(ma > 0)) {
+    return { ...none, reason: `${period}MA 가 0 이하입니다 — 이격도를 낼 수 없습니다` };
+  }
+  const dev = last / ma;
+  if (!Number.isFinite(dev)) {
+    return { ...none, reason: '이격도가 유한한 수가 아닙니다' };
+  }
 
   if (dev >= minDev && dev <= maxDev) {
     return {

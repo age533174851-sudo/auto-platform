@@ -153,6 +153,8 @@ import { runProductRegistryTests } from './src/lib/products/registry.test';
 import { runVenueSpecTests } from './src/lib/markets/venueSpec.test';
 import { runSpotPrecisionTests } from './src/lib/exchanges/spotPrecision.test';
 import { runSellPlanTests } from './src/lib/trading/sellPlan.test';
+import { runPaperHoldingRowTests } from './src/lib/engine/paperHoldingRow.test';
+import { runPaperHoldingsRouteTests } from './src/lib/engine/paperHoldingRow.test';
 import { runGameMoneyTests } from './src/lib/trading/gameMoney.test';
 import { runCandleSeriesTests } from './src/lib/trading/candleSeries.test';
 import { runStreamEndpointTests } from './src/lib/trading/streamEndpoints.test';
@@ -325,6 +327,8 @@ import { runPaperDailyLossTests } from './src/lib/risk/dailyLossCheck.test';
 import { runRegimeCollectTests } from './src/lib/risk/regimeCheck.test';
 import { runBarMarketTests } from './src/lib/risk/barMarket.test';
 import { runCollectLimitsTests } from './src/lib/risk/collectLimits.test';
+import { runRiskStoreTests } from './src/lib/risk/store.test';
+import { runGateSpotBalanceTests } from './src/lib/exchanges/gateSpot.test';
 import { runSleeveLedgerTests } from './src/lib/strategies/sleeveLedger.test';
 import { runOrderIntentTests } from './src/lib/engine/orderIntent.test';
 import { runProtectionRepairTests } from './src/lib/engine/protectionRepair.test';
@@ -374,6 +378,8 @@ import { runGateCloseTests } from './src/test/integration/gateCloseIntegration.t
 import { runGateOrderReadTests } from './src/test/integration/gateOrderReadIntegration.test';
 import { runKillAlertTests } from './src/lib/risk/killAlert.test';
 import { runPaperAccountTests } from './src/lib/portfolio/paperAccount.test';
+import { runPositionCloseTests } from './src/lib/accounts/positionClose.test';
+import { runPaperClosedWindowTests } from './src/lib/portfolio/paperClosedWindow.test';
 import { runPaperWiringTests } from './src/lib/portfolio/paperWiring.test';
 import { runPaperOrderTelemetryTests } from './src/lib/engine/paperOrderTelemetry.test';
 import { runPaperUnifyTests } from './src/lib/portfolio/paperUnify.test';
@@ -519,7 +525,7 @@ runWorkerCoverageTests(); runPositionParseTests(); runTraderScoreTests(); runCon
 runCreatorLedgerTests();
 runCreatorIntakeTests();
 runSignalPathTests(); runVenueBarsTests(); runLoginDiagnosticTests(); runPairTests(); runVolatilityBaselineTests(); runRiskVetoTests(); runAutotradeEngineTests(); runMarketIchimokuTests(); runLadderSizingTests(); runUserStrategySignalTests();
-runPaperSymbolsTests(); runTpslPlanTests(); runPreferencesTests(); runPanelPrefsTests(); runGlobalStopTests(); runNewsFeedTests(); runRichTextTests(); runTokensTests(); runTradingLayoutTests(); runAutoCockpitTests(); runExecutionProfileTests(); runDedicated100xTests(); runScalpSignalTests(); runRiskContextTests(); runConnectionTests(); runScalpRunTests(); runScheduleExitTests(); runOAuthProvidersTests(); runSignupOutcomeTests(); runProfileSimTests();
+runPaperSymbolsTests(); runTpslPlanTests(); runPreferencesTests(); runPanelPrefsTests(); runGlobalStopTests(); runNewsFeedTests(); runRichTextTests(); runTokensTests(); runTradingLayoutTests(); runAutoCockpitTests(); runExecutionProfileTests(); runScalpSignalTests(); runRiskContextTests(); runConnectionTests(); runScalpRunTests(); runScheduleExitTests(); runOAuthProvidersTests(); runSignupOutcomeTests(); runProfileSimTests();
 runMonteCarloTests(); runRoundLedgerTests(); runIdempotencyTests(); runPendingReconcileTests(); runAutotradeTimingTests(); runEvaluationLoopTests(); runSchedulePollTests(); runScheduleToggleTests();
 runPickConnectionTests(); runOrderCycleTests(); runLeverageSyncTests(); runMismatchRecoveryTests(); runTabGroupsTests(); runOrderSizingTests(); runOwnerBootstrapTests(); runConvictionTests();
 runPaperStreakTests(); runRegimeCollectTests(); runBarMarketTests(); runPaperDailyLossTests(); runSleeveLedgerTests(); runOrderIntentTests(); runProtectionRepairTests(); runPriceBasisTests(); runContextSwitchTests();
@@ -532,6 +538,7 @@ runPaperCapabilityTests(); runLegacyLedgerTests(); runOrderBookTests(); runChall
 runStreamEndpointTests(); runMarketStatsTests(); runPaperAvailableTests(); runStopPresetTests(); runChartLoadStateTests(); runSubmitGateTests(); runTradeIntentTests(); runPositionScopeTests();
 runMarketDataContractTests(); runRankingTests(); runInstrumentFieldTests(); runInstrumentRouteTests(); runMarketInstrumentTests(); runSizeInputTests(); runCtaVerdictTests(); runPaperOrderReviewTests();
 runPaperCloseReviewTests(); runPaperChallengeSweepRouteTests(); runPaperDepositTests(); runPaperSpotHoldingsTests(); runTradeContextTests(); runSellPlanTests(); runProductRegistryTests(); runVenueSpecTests(); runSpotPrecisionTests();
+runPaperHoldingRowTests();
 runMigrationStatusTests(); runWalletTruthTests(); runSmokePlanTests(); runSmokeRunTests(); runCancelRunTests(); runPaperMultiBotTests(); runFeedbackRedactTests(); runFeedbackTicketTests();
 runCachedReadTests(); runFeedbackContextTests(); runProtectiveOrderSupportTests(); runRunSummaryTests(); runExposureAttestationTests(); runExitPolicyTests(); runRunRequestTests(); runBacktestVerdictTests();
 runAiResultSourceTests(); runReconcilePlanTests(); runPersistentRuntimeTests(); runWorkerPlanTests(); runWorkerIdentityTests(); runRuntimeHealthTests(); runSchedulerReportTests(); runDataLocationTests();
@@ -547,9 +554,15 @@ runExitLifecycleTests(); runStopMoveTests(); runScheduleCancelTests(); runDeploy
 runTradeVenueTests(); runHighWaterTests(); runOrphanSweepTests(); runPaperAccountTests(); runPaperWiringTests(); runPaperOrderTelemetryTests(); runPaperUnifyTests(); runIngestPipelineTests();
 runScheduledExitRunnerTests(); runScalpSignalDiagnosisTests(); runRunStrategyDiagnosisTests(); runEntryWindowDueTests(); runForcedEntryWindowWakeTests(); runDailyForcedEntryTests(); runPaperBotPerfTests(); runPaperBotPerfViewTests();
 runNextRunTextTests(); runSyntheticSweepTests(); runCollectLimitsTests(); runVenuePositionOpsTests(); runCancelReceiptTests(); runKillSwitchSelfHealTests(); runProtectiveReadbackTests(); runStrategyFactoryTests();
+runRiskStoreTests();
+runPositionCloseTests();
+runGateSpotBalanceTests();
+runPaperClosedWindowTests();
 // 비동기 테스트가 끝나기 전에 집계하면 실패가 통과로 잡힌다.
 // CommonJS로 컴파일되므로 최상위 await을 못 쓴다 — 즉시 실행 함수로 감싼다.
 (async () => {
+  // This suite drains the shared async batch; finish it before integrations replace fetch.
+  await runDedicated100xTests();
   await flushAsync();
   // ── 통합 시험은 **단독으로** 돌린다 ──
   //
@@ -573,6 +586,7 @@ runNextRunTextTests(); runSyntheticSweepTests(); runCollectLimitsTests(); runVen
   await runPrecisionIntegrationTests();
   await runPrecisionMatrixTests();
   await runReconcileUnresolvedTests();
+  await runPaperHoldingsRouteTests();
   await runSmokeStartRouteTests(); runCryptoEnvHarnessTests();
   await runGateFindOrderTests();
   // smokeStartRoute registers asynchronous tests; finish them before swapping

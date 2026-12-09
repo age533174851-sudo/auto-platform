@@ -160,4 +160,53 @@ export function runCandleSeriesTests() {
     c.splice(4, 1);                          // 거래소 점검으로 한 봉이 빈 상황
     eq(candlesMatchInterval(c, 60_000), true);
   });
+
+  // ── Number() 가 지어내는 가격 ──
+  // `Number()` 는 읽지 못한 것을 **숫자처럼 보이게** 만든다:
+  //   Number([100]) = 100 · Number('0x10') = 16 · Number(true) = 1
+  // 0 과 음수는 아래 `<= 0` 으로 걸러지지만 위 셋은 전부 **양수로** 통과한다.
+  // 그 값이 봉이 되면 사용자는 있지도 않았던 가격을 보고 진입한다.
+  test('★ 한 칸짜리 배열을 가격으로 읽지 않는다 — Number([100]) 이 100 이다', () => {
+    const b: any = bars(3);
+    b.closes[1] = [999];
+    const c = barsToCandles(b);
+    assert(c.every(x => x.close !== 999), '배열을 종가로 읽었습니다');
+    eq(c.length, 2);                         // 그 줄은 버린다
+  });
+
+  test('★ 16진수 문자열을 가격으로 읽지 않는다 — Number("0x10") 이 16 이다', () => {
+    const b: any = bars(3);
+    b.closes[1] = '0x10';
+    const c = barsToCandles(b);
+    assert(c.every(x => x.close !== 16), '16진수 문자열을 종가로 읽었습니다');
+    eq(c.length, 2);
+  });
+
+  test('★ 참·거짓을 가격으로 읽지 않는다 — Number(true) 가 1 이다', () => {
+    const b: any = bars(3);
+    b.opens[1] = true;
+    const c = barsToCandles(b);
+    assert(c.every(x => x.open !== 1), 'true 를 시가로 읽었습니다');
+    eq(c.length, 2);
+  });
+
+  test('★ 읽지 못한 거래량을 배열로 받아 막대를 그리지 않는다', () => {
+    const b: any = bars(3);
+    b.volumes[1] = [7];
+    const v = barsToVolumes(b);
+    assert(v.every(x => x.value !== 7), '배열을 거래량으로 읽었습니다');
+    eq(v.length, 2);
+  });
+
+  test('★ 현재가가 배열·16진수·참이면 봉을 그대로 둔다', () => {
+    const c = { time: 100, open: 10, high: 12, low: 9, close: 11 };
+    eq(applyLivePrice(c, [50] as any), c, '배열 현재가가 종가가 되었습니다');
+    eq(applyLivePrice(c, '0x10' as any), c, '16진수 현재가가 종가가 되었습니다');
+    eq(applyLivePrice(c, true as any), c, 'true 가 종가가 되었습니다');
+  });
+
+  test('★ 봉 간격을 배열로 받으면 판단하지 않는다 — 통과로도 거부로도 적지 않는다', () => {
+    const c = barsToCandles(bars(10));
+    eq(candlesMatchInterval(c, [60_000] as any), null);
+  });
 }

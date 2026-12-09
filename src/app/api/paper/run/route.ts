@@ -31,7 +31,7 @@
 import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
-import { planExits, planEntry, readRunnerConfig, type OpenPaperPos } from '@/lib/engine/paperRunner';
+import { planExits, planEntry, readRunnerConfigRead, type OpenPaperPos } from '@/lib/engine/paperRunner';
 import {
   ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL, DEFAULT_ENTRY_SIGNAL,
   parseEntrySignal, type EntrySignalId,
@@ -91,10 +91,28 @@ function toOpenPos(r: any): OpenPaperPos {
 }
 
 async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: boolean) {
-  const cfg = readRunnerConfig((k) => process.env[k]);
+  const read = readRunnerConfigRead((k) => process.env[k]);
+  const cfg = read.cfg;
   const symbols = symbolsFrom(body);
   const now = Date.now();
   const steps: any[] = [];
+
+  // 적어 놨는데 **쓰이지 못한 설정**을 이 회차 기록에 남긴다.
+  //
+  // 안 적은 것은 알리지 않는다 — 기본값으로 도는 것이 정상이다. 비어
+  // 있지 않게 적었는데 되돌아간 것만 적는다. 그러지 않으면 오타 하나가
+  // "기본값으로 잘 돌았다"와 같은 모양으로 남아, 적은 사람은 자기 값이
+  // 먹었다고 생각한 채 다른 설정의 성적을 읽는다.
+  //
+  // **값은 싣지 않는다.** 키 이름과 대신 쓴 값만 적는다.
+  if (read.unusable.length > 0) {
+    steps.push({
+      step: 'config',
+      unusable: read.unusable,
+      reason: `적어 놓은 설정 ${read.unusable.length}건을 쓰지 못해 기본값으로 돌았습니다`
+        + ' — 적지 않은 것이 아니라 쓸 수 없는 값이었습니다',
+    });
+  }
 
   // ── 1. 열린 포지션 점검 ────────────────────────────────────────
   //

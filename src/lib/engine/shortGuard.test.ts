@@ -14,6 +14,11 @@ const BASE = {
   entryPrice: 64000,
   stopPrice: 64640,          // 진입가 +1%
   liquidationPrice: 70000,   // 손절보다 멀다
+  // **다른 규칙을 보는 시험들의 기본값.** `higherTrend` 는 선택 항목이
+  // 아니다 — `null`(모름)이면 숏이 막히므로, 상위 시간봉을 보지 않는
+  // 시험에서는 막지 않는 값('DOWN')을 넣어 둔다. 그래야 그 시험이
+  // 재려는 것만 재진다.
+  higherTrend: 'DOWN' as const,
 };
 
 export function runShortGuardTests() {
@@ -75,7 +80,7 @@ export function runShortGuardTests() {
   });
 
   test('진입가가 없으면 아무것도 계산하지 않는다', () => {
-    const r = shortGuard({ entryPrice: 0, stopPrice: 100 });
+    const r = shortGuard({ entryPrice: 0, stopPrice: 100, higherTrend: 'DOWN' });
     eq(r.allowed, false);
   });
 
@@ -155,9 +160,32 @@ export function runShortGuardTests() {
     eq(shortGuard({ ...BASE, higherTrend: 'RANGE' }).allowed, true);
   });
 
-  test('추세를 모르면 막지 않는다', () => {
-    // 못 읽었다고 막으면 상위 시간봉 조회가 흔들릴 때마다 숏이 멈춘다.
-    eq(shortGuard({ ...BASE, higherTrend: null }).allowed, true);
+  test('★ 추세를 모르면 막는다', () => {
+    // **이 시험은 뒤집혔다.** 예전에는 "모르면 막지 않는다"였고 이유도
+    // 적혀 있었다 — "못 읽었다고 막으면 상위 시간봉 조회가 흔들릴 때마다
+    // 숏이 멈춘다". 그 맞교환을 소유자가 보고 **막는 쪽**을 골랐다
+    // (2026-12-02). 모르는 방향으로 숏을 잡는 것보다 멈추는 쪽이 싸다.
+    //
+    // 바뀐 비용을 적어 둔다: 상위 시간봉 조회가 흔들리면 숏이 멈춘다.
+    // 그게 보이면 `trendOf` 쪽(봉 구멍)이나 시세 경로를 봐야 한다.
+    const r = shortGuard({ ...BASE, higherTrend: null });
+    eq(r.allowed, false);
+    eq(r.findings.filter(f => f.code === 'TREND_UNKNOWN' && f.blocking).length, 1);
+    assert(r.summary.includes('읽지 못'), r.summary);
+  });
+
+  test('★ 모름과 하락을 구분한다 — 모름만 막힌다', () => {
+    eq(shortGuard({ ...BASE, higherTrend: 'DOWN' }).allowed, true);
+    eq(shortGuard({ ...BASE, higherTrend: 'RANGE' }).allowed, true);
+    eq(shortGuard({ ...BASE, higherTrend: null }).allowed, false);
+    eq(shortGuard({ ...BASE, higherTrend: 'UP' }).allowed, false);
+    // 막는 이유가 서로 다르다 — 화면이 같은 말을 하면 원인을 못 찾는다
+    const unknown = shortGuard({ ...BASE, higherTrend: null }).findings
+      .find(f => f.blocking)!.code;
+    const up = shortGuard({ ...BASE, higherTrend: 'UP' }).findings
+      .find(f => f.blocking)!.code;
+    eq(unknown, 'TREND_UNKNOWN');
+    eq(up, 'TREND_NOT_DOWN');
   });
 
   console.log('[숏 — 막는 것과 알리는 것을 구분한다]');
