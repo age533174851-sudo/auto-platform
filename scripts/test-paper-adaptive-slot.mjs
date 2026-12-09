@@ -238,3 +238,42 @@ test('partial risk exit then cancelled remainder never reopens building when ent
  const resumed=decide(s,market(2));assert.equal(resumed.decision.kind,'EXIT');
  assert.equal(resumed.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);assert.equal(resumed.state.entries,s.entries);
 });
+
+// Price evidence and decision facts have separate authority. A broken fact
+// timestamp blocks new exposure, while confirmed ownership and fresh prices
+// still authorize protective work in this isolated research reducer.
+for(const factsAt of [NaN,undefined,f.at+86400000]){
+ const label=String(factsAt);
+ test(`unusable facts ${label}: fresh price still closes a confirmed stop after restart`,()=>{
+  const s=clone(opened()),m=market(1,{factsAt,price:s.initialStop});
+  const d=decide(s,m);assert.equal(d.decision.kind,'EXIT');
+  assert.equal(d.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);
+  const closed=ack(d.state,report(d.state)).state;
+  assert.equal(closed.sleeve.positions.SYNTHETIC??0,0);assert.equal(closed.closed,true);
+ });
+ test(`unusable facts ${label}: initial protection is not blocked by entry facts`,()=>{
+  const s=clone(execute(start(),market())),d=decide(s,market(1,{factsAt}));
+  assert.equal(d.decision.kind,'MOVE_STOP');assert.equal(d.decision.intent.price,s.initialStop);
+  assert.equal(d.decision.intent.quantity,s.sleeve.positions.SYNTHETIC);
+  assert.equal(d.state.entries,s.entries);assert.equal(d.state.sleeve.fees,s.sleeve.fees);
+  assert.equal(decide(d.state,market(1,{factsAt})).decision.kind,'WAIT');
+  assert.equal(ack(d.state,{...report(d.state),protectedQuantity:999}).code,'PROTECTION_READBACK_REQUIRED');
+ });
+ test(`unusable facts ${label}: failed protection still exits without borrowing future thesis`,()=>{
+  let s=execute(start(),market());s=decide(s,market()).state;
+  s=ack(s,report(s,{status:'REJECTED',filled:0,averagePrice:null,fee:0})).state;
+  assert.equal(decide(clone(s),market(1,{factsAt})).decision.kind,'EXIT');
+ });
+ test(`unusable facts ${label}: no entry, add, thesis exit or speculative profit taking`,()=>{
+  for(const s of [start(),opened()]){
+   for(const over of [{price:102},{price:108,resistance:102},{thesisValid:false}]){
+    const d=decide(s,market(1,{factsAt,...over}));assert.equal(d.decision.kind,'WAIT');
+    assert.equal(d.state,s);assert.match(d.decision.reason,/DATA_REQUIRED/);
+   }
+  }
+ });
+ test(`unusable facts ${label}: stale price still blocks a protective exit`,()=>{
+  const s=opened(),d=decide(s,market(1,{factsAt,price:s.initialStop,priceAt:f.at-60001}));
+  assert.equal(d.decision.kind,'WAIT');assert.equal(d.state,s);assert.match(d.decision.reason,/DATA_REQUIRED/);
+ });
+}
