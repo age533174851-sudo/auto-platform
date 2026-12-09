@@ -1441,6 +1441,20 @@ export async function getFuturesPositionMode(
 
 export interface FuturesOrderResult {
   success: boolean; message: string; orderId?: number | string;
+  /**
+   * **Algo Order 경로**(`/fapi/v1/algoOrder`)로 성공했을 때의 식별자. 레거시
+   * `orderId`와는 **다른 namespace**다 — 이 ID로 취소하려면 `DELETE
+   * /fapi/v1/algoOrder`를 써야지 `DELETE /fapi/v1/order`를 쓰면 404로 실패하고
+   * 활성 보호주문이 그대로 남는다.
+   *
+   * 이 칸이 set이면 downstream readback/cancel 경로가 **Algo 전용 경로**를
+   * 골라야 한다. 섞으면 2026-11 저장소에서 반복됐던 "Algo ID를 일반 DELETE로
+   * 보내 취소 성공으로 적음" 사고가 다시 난다. 응답에서 algoId가 오면 이
+   * 칸에만 넣고 `orderId`는 undefined로 둔다 — 두 ID를 한 자리에 넣지 않는다.
+   *
+   * 공식 응답 필드명: `algoId`.
+   */
+  algoId?: number | string;
   symbol?: string; side?: string; qty?: number; price?: number; raw?: any;
   /**
    * **지금 쓰는 일반 주문 경로**(`/fapi/v1/order`)가 그 주문 유형을
@@ -1530,14 +1544,42 @@ export function tpslFailureVerdict(i: {
    * 보내는 곳과 적는 곳이 갈리면 경로를 바꿨을 때 문장만 옛것으로 남는다.
    */
   endpoint: string;
+  /**
+   * 바이낸스 2025-12-09 cutover 이후 **Algo Order 엔드포인트도 시도**한 결과.
+   * 시도 못 했거나 안 했으면 null.
+   */
+  algoEndpoint?: string | null;
+  algoError?: string | null;
 }): { envUnsupported: boolean; message: string } {
   const BLOCKED = /-4120|not supported for this endpoint|Algo Order/i;
   const env = i.testnet ? '바이낸스 데모(demo-fapi)' : '이 환경';
   const ALGO = '거래소는 Algo 주문 API를 쓰라고 답했습니다';
   const second = i.secondError ?? null;
+  const algo = i.algoError ?? null;
 
   if (second !== null) {
     if (BLOCKED.test(i.firstError) && BLOCKED.test(second)) {
+      // 두 모양 다 일반 경로에서 -4120. **Algo 경로**까지 거절됐으면
+      // 환경 전체가 보호주문을 안 받는 것이고, Algo를 시도도 못 했거나
+      // 다른 이유로 실패했으면 그 사실을 분리해서 적는다.
+      if (algo !== null) {
+        if (BLOCKED.test(algo)) {
+          return {
+            envUnsupported: true,
+            message: `${i.label}을(를) 걸 수 없습니다 — ${env}의 일반 주문 경로(${i.endpoint})에서 `
+              + `전량 청산·수량 지정 두 모양을 모두 시도했고, Algo Order 경로`
+              + `(${i.algoEndpoint ?? '/fapi/v1/algoOrder'})에서도 첫 모양으로 한 번 더 시도했습니다. `
+              + `세 번 다 ${i.type}을(를) 받지 않았습니다(-4120). `
+              + `키·권한·수량 문제는 아닙니다. Binance 2025-12-09 cutover 뒤에도 이 환경이 보호주문을 `
+              + `아예 받지 않거나, 세 조합 모두로는 안 받는다는 뜻입니다.`,
+          };
+        }
+        return {
+          envUnsupported: false,
+          message: `${i.label} 부착 실패 — 일반 경로 두 모양은 -4120, Algo Order 경로는 다른 이유로 실패. `
+            + `원문: ${i.firstError} / ${second} / Algo: ${algo}`,
+        };
+      }
       return {
         envUnsupported: true,
         message: `${i.label}을(를) 지금 경로로는 걸 수 없습니다 — ${env}의 일반 주문 경로`
@@ -1570,6 +1612,21 @@ export function tpslFailureVerdict(i: {
 
 /** 보호주문이 실제로 나가는 경로. 사유 문장도 이 값을 쓴다 — 갈리지 않게. */
 const TPSL_ORDER_PATH = '/fapi/v1/order';
+/**
+ * 바이낸스 2025-12-09 cutover: STOP_MARKET/TAKE_PROFIT_MARKET 등 조건부 주문을
+ * `/fapi/v1/order`가 아니라 `/fapi/v1/algoOrder`로 받는다. 옛 경로가 -4120으로
+ * 거절하면 "Please use the Algo Order API endpoints instead."라고 **거래소가
+ * 알려 준다.** 그 지시를 코드가 따라간다.
+ *
+ * 공식 문서: https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Algo-Order
+ *
+ * 필드명 매핑 (일반 → Algo):
+ *   stopPrice  → triggerPrice
+ *   orderId    → algoId    (응답)
+ *   newClientOrderId → clientAlgoId
+ *   + algoType: "CONDITIONAL" (필수)
+ */
+const TPSL_ALGO_PATH = '/fapi/v1/algoOrder';
 
 export async function placeFuturesTPSL(
   key: string, secret: string,
@@ -1594,6 +1651,13 @@ export async function placeFuturesTPSL(
      * 원해도 방법이 없었다.
      */
     workingType?: 'MARK_PRICE' | 'CONTRACT_PRICE';
+    /**
+     * 멱등 키. 같은 clientOrderId로 재시도하면 거래소가 이미 들어온 주문을
+     * 중복 생성하지 않는다. 일반 경로로는 `newClientOrderId`, Algo 경로로는
+     * `clientAlgoId` 파라미터로 나간다 (필드명이 다를 뿐 같은 뜻).
+     * 거래소 제약: 최대 36자, `^[\.A-Z\:/a-z0-9_-]{1,36}$`.
+     */
+    clientOrderId?: string;
   },
   testnet = true,
 ): Promise<FuturesOrderResult> {
@@ -1605,6 +1669,7 @@ export async function placeFuturesTPSL(
       symbol: sym, side: opts.side, type: opts.type, stopPrice: opts.stopPrice,
       workingType: opts.workingType || 'MARK_PRICE',
     };
+    if (opts.clientOrderId) params.newClientOrderId = opts.clientOrderId;
     if (shape === 'quantity') {
       const q = opts.quantity ?? opts.fallbackQuantity;
       if (q == null || !Number.isFinite(Number(q)) || Number(q) <= 0) {
@@ -1616,6 +1681,34 @@ export async function placeFuturesTPSL(
       params.closePosition = 'true';
     }
     return fapiSigned('POST', TPSL_ORDER_PATH, key, secret, testnet, params);
+  };
+
+  /**
+   * 2025-12-09 cutover 뒤 바이낸스가 지정하는 경로. 일반 경로가 -4120으로
+   * 거절한 뒤에만 시도한다 — 아직 안 바뀐 환경에서는 일반 경로가 성공할
+   * 수 있으므로 **일반 경로부터**다.
+   *
+   * 필드명이 다르다: stopPrice→triggerPrice, newClientOrderId→clientAlgoId,
+   * 응답의 orderId→algoId. algoType은 "CONDITIONAL" 필수.
+   */
+  const attemptAlgo = async (shape: 'closePosition' | 'quantity') => {
+    const params: Record<string, string | number> = {
+      algoType: 'CONDITIONAL',
+      symbol: sym, side: opts.side, type: opts.type, triggerPrice: opts.stopPrice,
+      workingType: opts.workingType || 'MARK_PRICE',
+    };
+    if (opts.clientOrderId) params.clientAlgoId = opts.clientOrderId;
+    if (shape === 'quantity') {
+      const q = opts.quantity ?? opts.fallbackQuantity;
+      if (q == null || !Number.isFinite(Number(q)) || Number(q) <= 0) {
+        throw new Error('수량을 모르면 이 방식으로 걸 수 없습니다');
+      }
+      params.quantity = Number(q);
+      params.reduceOnly = 'true';
+    } else {
+      params.closePosition = 'true';
+    }
+    return fapiSigned('POST', TPSL_ALGO_PATH, key, secret, testnet, params);
   };
 
   // 원래 쓰던 모양. 수량을 알면 reduceOnly, 모르면 closePosition.
@@ -1634,8 +1727,9 @@ export async function placeFuturesTPSL(
     // **반대 모양으로 한 번 더 시도한다** — closePosition으로 막혔으면
     // 수량+reduceOnly로, 그 반대도 마찬가지.
     //
-    // 엔드포인트 주소를 추측해서 바꾸지는 않는다. 어디로 나갈지 확실하지
-    // 않은 주문을 실계좌에 보내는 것이 이 오류보다 훨씬 나쁘다.
+    // 2026-11 추가: 두 모양 다 -4120이면 **Algo Order 엔드포인트**로 세 번째
+    // 시도를 한다. 2025-12-09 cutover 뒤 바이낸스가 STOP_MARKET 등을 거기로
+    // 받고, 그 사실을 거래소가 에러 메시지로 직접 안내한다. 추측이 아니다.
     const other: 'closePosition' | 'quantity' = first === 'quantity' ? 'closePosition' : 'quantity';
     const retriable = /-4120|not supported for this endpoint|Algo Order/i.test(msg);
     const canRetryWithQty = (opts.quantity ?? opts.fallbackQuantity) != null;
@@ -1644,22 +1738,61 @@ export async function placeFuturesTPSL(
         const d2 = await attempt(other);
         return { success: true, message: `${label} 설정 (대체 방식)`, orderId: d2.orderId, symbol: d2.symbol, raw: d2 };
       } catch (e2: any) {
-        // 두 모양 다 -4120이면 파라미터 문제가 아니라 **환경 문제**다.
-        // 문장을 여기서 짓지 않는다 — 판정은 tpslFailureVerdict 한 곳에 있다.
+        const msg2 = String(e2?.message || e2);
+        const retriable2 = /-4120|not supported for this endpoint|Algo Order/i.test(msg2);
+
+        // ── 세 번째 시도: Algo Order 엔드포인트 ──
+        //
+        // 두 모양 모두 일반 경로에서 -4120이면 **경로**를 바꾸는 것이 맞다.
+        // first shape(사용자가 넘긴 수량/모양)을 그대로 Algo로 보낸다.
+        if (retriable2) {
+          try {
+            const d3: any = await attemptAlgo(first);
+            // ── namespace를 섞지 않는다 ──
+            //
+            // 응답의 `algoId`는 Algo 전용 식별자다 — `DELETE /fapi/v1/algoOrder`
+            // 로만 취소할 수 있다. 일반 `orderId`와 한 자리에 넣으면 downstream
+            // readback/cancel이 일반 경로로 보내서 404로 실패하고 활성 보호주문이
+            // 그대로 남는다 (2026-11 저장소에서 반복된 사고의 패턴).
+            //
+            // 그래서 `algoId`는 전용 칸에 넣고 `orderId`는 그대로 비워 둔다.
+            // 아주 드물게 응답에 `orderId`가 섞여 오면(향후 거래소가 둘 다 주면)
+            // 그것만 orderId에 반영한다.
+            const algoId = d3.algoId;
+            const regularId = d3.orderId;
+            return {
+              success: true,
+              message: `${label} 설정 (Algo 엔드포인트)`,
+              algoId: algoId,
+              orderId: regularId,
+              symbol: d3.symbol, raw: d3,
+            };
+          } catch (e3: any) {
+            // Algo도 거절 → 환경 전체가 보호주문을 안 받는다 (혹은 그 조합을 안 받음)
+            const v = tpslFailureVerdict({
+              label, type: opts.type, testnet, endpoint: TPSL_ORDER_PATH,
+              firstError: msg, secondError: msg2,
+              algoEndpoint: TPSL_ALGO_PATH,
+              algoError: String(e3?.message || e3),
+            });
+            return { success: false, envUnsupported: v.envUnsupported, message: v.message };
+          }
+        }
+
+        // 두 번째가 -4120이 아닌 다른 이유 → Algo를 시도하지 않는다.
+        // (예: 수수료 부족 같은 실체 있는 거부. 그건 경로 바꾼다고 안 풀린다.)
         const v = tpslFailureVerdict({
           label, type: opts.type, testnet, endpoint: TPSL_ORDER_PATH,
-          firstError: msg, secondError: String(e2?.message || e2),
+          firstError: msg, secondError: msg2,
         });
         return { success: false, envUnsupported: v.envUnsupported, message: v.message };
       }
     }
 
-    // 대체를 **시도하지 못한** 갈래. 예전에는 여기서 거래소 원문만 던졌고,
-    // 바로 윗줄이 할 줄 아는 판단이 통째로 사라졌다. 사용자는 그 영어를
-    // 보고 키 권한과 IP를 뒤졌다 — 거기엔 고칠 것이 없었다.
-    //
-    // 같은 판정기를 지난다. 한 모양만 시도했으니 환경 탓으로 단정하지는
-    // 않고, **무엇을 못 했고 왜 못 했는지**를 남긴다.
+    // 대체를 **시도하지 못한** 갈래. 수량을 몰라 두 번째를 못 하면 Algo도
+    // 같은 이유로 못 한다. 예전에는 여기서 거래소 원문만 던졌고, 바로 윗줄이
+    // 할 줄 아는 판단이 통째로 사라졌다 — 사용자가 영어를 보고 키 권한과
+    // IP를 뒤지게 만든 자리다.
     const skipped = retriable && other === 'quantity' && !canRetryWithQty;
     const v = tpslFailureVerdict({
       label, type: opts.type, testnet, endpoint: TPSL_ORDER_PATH,
