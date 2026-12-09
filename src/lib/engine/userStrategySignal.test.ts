@@ -424,7 +424,7 @@ export function runUserStrategySignalTests() {
     }
   });
 
-  test('★ 손절·익절 칸에 참/거짓·배열이 오면 신호가 나오지 않는다', () => {
+  test('★ 비숫자 손절은 진입을 막고, 비숫자 선택 익절은 익절가를 만들지 않는다', () => {
     const bars = risingBars(200);
     const base = {
       name: 'T', action: 'buy',
@@ -448,5 +448,36 @@ export function runUserStrategySignalTests() {
       spec: { ...base, stopLossPct: 2, takeProfitPct: '4' } as any, bars, markPrice: 50000 });
     eq(good.side, 'LONG');
     eq(good.takeProfit, 52000);
+  });
+
+  test('★ 설정 읽기부터 PAPER 진입 계획까지 비숫자 가격·손절을 거절한다', () => {
+    const run = (spec: UserStrategySignalSpec, markPrice: unknown) => {
+      const configured = readBotUserStrategy({ userStrategy: spec });
+      return planEntry({
+        symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '',
+        trend: 'uptrend', view: null, bars: risingBars(200),
+        markPrice, availableUsd: 10_000, openCount: 0,
+        signal: 'user-strategy', userStrategy: configured.spec,
+        nowMs: 1_700_003_600_000,
+        cfg: { ...DEFAULT_RUNNER, takeProfitPct: 0 },
+      } as any);
+    };
+    for (const action of ['buy', 'sell'] as const) {
+      for (const stopLossPct of [true, [2], ['2']]) {
+        eq(run(buyRsi({ action, stopLossPct }), 50000).kind, 'NONE',
+          `${action}: 비숫자 손절이 진입 계획으로 통과했다`);
+      }
+      for (const price of [true, [50000], ['50000']]) {
+        eq(run(buyRsi({ action }), price).kind, 'NONE',
+          `${action}: 비숫자 시세가 진입 계획으로 통과했다`);
+      }
+      for (const stopLossPct of [2, '2']) {
+        const good = run(buyRsi({ action, stopLossPct }), '50000');
+        assert(good.kind === 'OPEN', `${action}: 읽을 수 있는 설정이 막혔다`);
+        if (good.kind !== 'OPEN') continue;
+        eq(good.stopPrice, action === 'buy' ? 49000 : 51000);
+        assert(good.quantity > 0, '정상 설정의 수량이 사라졌다');
+      }
+    }
   });
 }
