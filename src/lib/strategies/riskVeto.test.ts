@@ -25,7 +25,11 @@
 // 기준 SHA와 같은지 못박는 시험을 둔다 — 누군가 "고치는 김에" 차단까지
 // 켜면 그 자리에서 빨개진다.
 import { test, eq, assert } from '../../test/harness';
-import { evaluateVeto, DEFAULT_VETO_RULES, type VetoCode, type VetoInput } from './riskVeto';
+import {
+  evaluateVeto, vetoUnverifiedNote, DEFAULT_VETO_RULES,
+  type VetoCode, type VetoInput,
+} from './riskVeto';
+import { evaluateBattle } from './dailyBattle';
 
 const ALL = DEFAULT_VETO_RULES.length;          // 11
 const un = (i: VetoInput) => evaluateVeto(i).unverified;
@@ -182,4 +186,93 @@ export function runRiskVetoTests() {
     assert(r.warnings.length > 0, '경고가 없다');
     assert(r.summary.includes('통과가 아닙니다'), r.summary);
   });
+
+  // ══════════ 같은 사실을 세 곳이 같게 말하는가 ══════════
+  //
+  // `evaluateVeto`의 `summary`는 확인 못 한 규칙을 적는데,
+  // `dailyBattle.evaluateBattle`의 `reason`은 적지 않았다. 그 문장이
+  // 화면(`autoOverview`)이 읽는 문장이다. 실행으로 확인한 RED:
+  //
+  //   riskVeto  → "0개만 판정했습니다 · 확인 못 한 11개는 통과가 아닙니다: …"
+  //   battle    → "LONG 우세 (64 : 36) · 5개 축 중 3개 동의 · 점수차 27점"
+  //
+  // 숫자가 정상일 때의 문장도 **글자 하나까지 같았다** — 즉 "11개 확인"과
+  // "하나도 확인 못 함"이 화면에서 구별되지 않았다.
+
+  test('★ 문구 정본: 미판정이 없으면 null — 문장을 만들지 않는다', () => {
+    eq(vetoUnverifiedNote({ unverified: [] }), null);
+    eq(vetoUnverifiedNote({}), null);
+    eq(vetoUnverifiedNote(null), null);
+    eq(vetoUnverifiedNote(undefined), null);
+  });
+
+  test('★ 문구 정본: 미판정이 있으면 개수와 이름을 적는다', () => {
+    const note = vetoUnverifiedNote({ unverified: ['DATA_STALE', 'GAP_RISK'] });
+    assert(note != null, '문장을 만들지 않았습니다');
+    assert(/통과가 아닙니다/.test(note!), note!);
+    assert(note!.includes('2개'), note!);
+    assert(note!.includes('데이터 노후') && note!.includes('갭 위험'), note!);
+  });
+
+  test('★ summary 와 battle.reason 이 같은 문장을 쓴다 (정본 하나)', () => {
+    const r = evaluateVeto({ dataAgeMinutes: NaN });
+    const note = vetoUnverifiedNote(r);
+    assert(note != null && r.summary.includes(note), `${r.summary} / ${note}`);
+  });
+
+  // ── 5v5 가 한 방향을 가리키는 입력 (실제 파이프라인이 넘기는 칸들) ──
+  const upCloses = Array.from({ length: 60 }, (_, i) => 100 + i * 1.5);
+  const decisiveBattle = {
+    dailyCloses: upCloses,
+    dailyHighs: upCloses.map(c => c * 1.01),
+    dailyLows: upCloses.map(c => c * 0.99),
+    dailyVolumes: Array.from({ length: 60 }, (_, i) => 1000 + i * 40),
+    currentVolume: 5000, avgVolume: 1000,
+    derivativesSignal: { longConfirmation: 95, shortConfirmation: 5,
+      patternLabel: '롱 우위', crowdingNote: '', reliability: 90 },
+    fundingRate: 0.005, openInterestChangePct: 12,
+    fearGreed: 75, newsSentiment: 60,
+  };
+  const brokenVetoInput: VetoInput = {
+    side: 'LONG', currentLeverage: 10,
+    currentAtrPct: NaN, baselineAtrPct: NaN, gapPct: NaN, dataAgeMinutes: NaN,
+  };
+  const soundVetoInput: VetoInput = {
+    side: 'LONG', currentLeverage: 10, upcomingEvents: [],
+    calendarAvailable: true, volatilityDataAvailable: true,
+    currentAtrPct: 1, baselineAtrPct: 1, fundingRate: 0.01,
+    currentVolume: 100, avgVolume: 100, gapPct: 0,
+    hoursSinceLiquidation: 999, consecutiveLosses: 0, dataAgeMinutes: 1,
+  };
+
+  test('★ 거래 가능 보고에도 「확인 못 함」이 적힌다 — 화면이 읽는 문장이다', () => {
+    const b = evaluateBattle(decisiveBattle, { minMargin: 12, veto: brokenVetoInput });
+    // 방향은 바꾸지 않는다 — 고치는 것은 "무엇을 확인했다고 말하는가"다
+    assert(b.side === 'LONG' || b.side === 'SHORT', `방향이 바뀌었습니다: ${b.side}`);
+    assert(b.veto != null && b.veto.unverified.length > 0, '미판정이 없습니다');
+    assert(/통과가 아닙니다/.test(b.reason),
+      `거래 가능 보고에 미판정이 빠졌습니다: ${b.reason}`);
+    const note = vetoUnverifiedNote(b.veto!);
+    assert(note != null && b.reason.includes(note), `정본 문장과 다릅니다: ${b.reason}`);
+  });
+
+  test('★ 숫자가 정상이면 그 문장은 붙지 않는다 — 이 변경이 막는 것이 아니다', () => {
+    const b = evaluateBattle(decisiveBattle, { minMargin: 12, veto: soundVetoInput });
+    eq(b.veto!.unverified.length, 0);
+    assert(!/통과가 아닙니다/.test(b.reason), `정상인데 미판정을 적었습니다: ${b.reason}`);
+  });
+
+  test('★ 깨진 입력과 정상 입력의 보고 문장이 달라야 한다', () => {
+    const broken = evaluateBattle(decisiveBattle, { minMargin: 12, veto: brokenVetoInput });
+    const sound = evaluateBattle(decisiveBattle, { minMargin: 12, veto: soundVetoInput });
+    assert(broken.reason !== sound.reason,
+      `"11개 확인"과 "하나도 확인 못 함"이 같은 문장입니다: ${sound.reason}`);
+  });
+
+  test('veto 를 넘기지 않으면 문장이 바뀌지 않는다 (기존 호출부)', () => {
+    const b = evaluateBattle(decisiveBattle, { minMargin: 12 });
+    eq(b.veto, undefined);
+    assert(!/통과가 아닙니다/.test(b.reason), b.reason);
+  });
 }
+

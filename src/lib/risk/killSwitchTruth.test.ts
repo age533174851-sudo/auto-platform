@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 // src/lib/risk/killSwitchTruth.test.ts
 //
 // **급할 때 누른 버튼의 응답 문구를 사람이 읽고 손을 뗀다.**
@@ -10,6 +11,7 @@ import {
   targetedCloseVerdict, discoveryVerdict, effectiveModeOf, retriggerDecision, targetedStateOf,
 } from './killSwitchTruth';
 import { LEVELS, actionModeOf } from './emergencyLevel';
+import { logKillEvent } from './killSwitch';
 
 const CLEAR = leftoverVerdict({ leftover: { positions: 0, orders: 0 }, expectedClosed: true });
 const REMAINS = leftoverVerdict({ leftover: { positions: 1, orders: 0 }, expectedClosed: true });
@@ -722,5 +724,74 @@ export function runKillSwitchTruthTests() {
     });
     assert(!g.allowed, 'legacy는 막는다');
     eq(g.code, 'TARGETED_UNKNOWN', '사유');
+  });
+
+  // ── 감사 기록이 모르는 것을 0으로 적었다 ──────────────────
+  //
+  // 이 파일 머리말: "킬스위치에서 가장 위험한 실패는 '안 됐다'가 아니라
+  // **'됐다고 말하는 것'**이다." 장부도 같다 — 자산을 못 읽었는데
+  // `0 USDT` 로 적으면 그 행은 "계좌가 비었다"고 말한다.
+  //
+  // 2026-12-04 실측(기준 main `e75974e0`, 가짜 `sb` 로 insert 본문 수신):
+  //   모름(수동 발동이 넘기던 값) → equity=0  drawdown_pct=0
+  //   진짜 0 (계좌가 비었다)      → equity=0  drawdown_pct=0   ← 구별 불가
+  //   '12345'(문자열)            → "12345" 를 numeric 칸에 적었다
+  //
+  // `kill_switch_log` 의 두 칸은 `001_kill_switch_bootstrap.sql` 에서
+  // `numeric`(**nullable**)이다 — DB 는 처음부터 "모름"을 담을 수 있었다.
+
+  const killRows = () => {
+    const rows: any[] = [];
+    return { rows, sb: { from: () => ({ insert: async (r: any) => { rows.push(r); return { error: null }; } }) } };
+  };
+  const EV = { reason: 'x', action: 'KILL_SWITCH_ON', mode: 'MANUAL' };
+
+  test('★ 모름과 진짜 0이 장부에서 갈린다', async () => {
+    const a = killRows();
+    await logKillEvent(a.sb, 'u1', 'c1', { ...EV, equity: null, drawdownPct: null });
+    eq(a.rows[0].equity, null, '모름을 0으로 적지 않는다');
+    eq(a.rows[0].drawdown_pct, null);
+
+    const b = killRows();
+    await logKillEvent(b.sb, 'u1', 'c1', { ...EV, equity: 0, drawdownPct: 0 });
+    eq(b.rows[0].equity, 0, '진짜 0은 0으로 적는다 — 모름과 같은 값이 되면 안 된다');
+    eq(b.rows[0].drawdown_pct, 0);
+
+    const c = killRows();
+    await logKillEvent(c.sb, 'u1', 'c1', { ...EV, equity: 12345.67, drawdownPct: -4.2 });
+    eq(c.rows[0].equity, 12345.67, '읽은 값은 그대로다');
+    eq(c.rows[0].drawdown_pct, -4.2);
+  });
+
+  test('★ 숫자가 아닌 것은 판단으로 null 이다 (우연이 아니다)', async () => {
+    for (const v of [NaN, Infinity, -Infinity, '12345', '-4', true, [], {}, undefined] as any[]) {
+      const r = killRows();
+      await logKillEvent(r.sb, 'u1', 'c1', { ...EV, equity: v, drawdownPct: v });
+      eq(r.rows[0].equity, null, `equity ${String(v)}`);
+      eq(r.rows[0].drawdown_pct, null, `drawdown ${String(v)}`);
+    }
+  });
+
+  test('★ 모르는 칸이 있어도 사건은 반드시 남는다', async () => {
+    // 발동 판단은 fail-closed 지만 **감사 기록은 거르지 않는다.** 두 층위가
+    // 다르다 — 모르는 칸 때문에 기록을 빼면 킬이 일어난 흔적이 없어진다.
+    for (const v of [null, NaN, undefined, 0, 12345] as any[]) {
+      const r = killRows();
+      await logKillEvent(r.sb, 'u1', 'c1', { ...EV, equity: v, drawdownPct: v });
+      eq(r.rows.length, 1, `행이 빠졌다: ${String(v)}`);
+      eq(r.rows[0].reason, 'x');
+      eq(r.rows[0].action, 'KILL_SWITCH_ON');
+    }
+  });
+
+  test('★ CLOSE_ALL 은 자산을 읽지 않으므로 null 을 적는다 (배선)', () => {
+    // `executeKillActions` 는 닫고 취소하는 일만 한다. 거기서 `0`을 적으면
+    // 전체 종료마다 "자산 0" 행이 쌓인다.
+    const code = readFileSync('src/lib/risk/killSwitch.ts', 'utf8');
+    const at = code.indexOf("action: 'CLOSE_ALL'");
+    assert(at > 0, 'CLOSE_ALL 호출을 못 찾았다');
+    const near = code.slice(Math.max(0, at - 400), at + 60);
+    assert(/equity:\s*null/.test(near) && /drawdownPct:\s*null/.test(near),
+      'CLOSE_ALL 이 아직 0을 적는다');
   });
 }
