@@ -1,5 +1,6 @@
 import { test, eq, assert } from '../../test/harness';
 import { exitOnBar, exitOnMark, type ExitPos, type Bar } from './exitRules';
+import { checkExitTrigger, type PaperFill } from './paperExecution';
 import { planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 
 export function runExitRulesTests() {
@@ -367,6 +368,96 @@ export function runExitRulesTests() {
         eq(actions[0].positionId, 'protected');
         eq(actions[0].exitReason, 'SL');
       }
+    });
+  }
+
+  // ══ 같은 판단이 두 곳에 있다 — 둘을 서로 재 본다 ═══════════════
+  //
+  // `paperExecution.checkExitTrigger` 는 이 파일의 `exitOnBar` 와 같은 일을
+  // 한다(청산 → 손절 → 익절). 그런데 가격 칸을 날것으로 비교해서, **값이
+  // 아니라 「구하지 못했다」는 표식인 `0` · `-1` · `null` 을 가격으로 읽었다.**
+  // 2026-12-09 실측(고치기 전):
+  //
+  //     liquidationPrice 0 · -1 · null  → SHORT 가 LIQUIDATION
+  //     stopLoss         0 · -1         → SHORT 가 SL
+  //     takeProfit       0 · -1         → LONG  이 TP
+  //
+  // 같은 입력에 `exitOnBar` 는 전부 「안 걸림」이다. 그 차이를 없애려고
+  // `checkExitTrigger` 가 이 파일의 `barPrice` 를 쓰게 했고, 아래 시험이
+  // **두 경로를 서로 재서** 다시 갈리는 것을 막는다. 시험이 여기 있는 이유도
+  // 그것이다 — 재는 자(`barPrice`)가 이 파일에 있다.
+  {
+    // 각 줄이 **한 칸만** 비정상이 되게, 나머지 두 칸은 이 봉에 절대 안 걸리는
+    // 값으로 둔다. 봉은 high 101 / low 99, 진입 100.
+    const BAR = { high: 101, low: 99, last: 100 };
+    const SAFE = {
+      LONG: { liquidationPrice: 50, stopLoss: 50, takeProfit: 500 },
+      SHORT: { liquidationPrice: 500, stopLoss: 500, takeProfit: 1 },
+    } as const;
+    const fill = (side: 'LONG' | 'SHORT', over: Record<string, unknown> = {}): PaperFill => ({
+      side, entryPrice: 100, fillPrice: 100, quantity: 1, notional: 100,
+      leverage: 10, margin: 10, entryFee: 0.04, ...SAFE[side], ...over,
+    } as PaperFill);
+    const posOf = (side: 'LONG' | 'SHORT', over: Partial<ExitPos> = {}): ExitPos => ({
+      side, entry: 100, stop: SAFE[side].stopLoss, takeProfit: SAFE[side].takeProfit,
+      liquidation: SAFE[side].liquidationPrice, openedAt: H, ...over,
+    });
+    const BAD = [0, -1, null, undefined, NaN] as unknown[];
+
+    test('★ 세 칸이 정상이면 이 봉에서는 아무것도 걸리지 않는다 (대조군)', () => {
+      eq(checkExitTrigger(fill('LONG'), BAR), null);
+      eq(checkExitTrigger(fill('SHORT'), BAR), null);
+    });
+
+    test('★ 구하지 못한 청산가·손절·익절은 체결을 만들지 않는다', () => {
+      const bad: string[] = [];
+      for (const side of ['LONG', 'SHORT'] as const) {
+        for (const field of ['liquidationPrice', 'stopLoss', 'takeProfit'] as const) {
+          for (const v of BAD) {
+            const r = checkExitTrigger(fill(side, { [field]: v }), BAR);
+            if (r != null) bad.push(`${side} ${field}=${String(v)} → ${r}`);
+          }
+        }
+      }
+      assert(bad.length === 0, bad.join(' | '));
+    });
+
+    test('★ 같은 청산 입력에 두 경로가 같은 답을 낸다 — 다시 갈리지 않는다', () => {
+      const bad: string[] = [];
+      for (const side of ['LONG', 'SHORT'] as const) {
+        for (const v of BAD) {
+          const a = checkExitTrigger(fill(side, { liquidationPrice: v }), BAR);
+          const b = exitOnBar(posOf(side, { liquidation: v as number }),
+            bar(100, 101, 99, 100), CFG);
+          const bReason = b ? b.reason : null;
+          if (a !== bReason) bad.push(`${side} liq=${String(v)}: checkExitTrigger=${String(a)} vs exitOnBar=${String(bReason)}`);
+        }
+      }
+      assert(bad.length === 0, bad.join(' | '));
+    });
+
+    test('★ 정상 값은 그대로 걸린다 — 막는 쪽으로 과하게 가지 않았다', () => {
+      eq(checkExitTrigger(fill('SHORT', { liquidationPrice: 101 }), BAR), 'LIQUIDATION');
+      eq(checkExitTrigger(fill('LONG', { liquidationPrice: 99 }), BAR), 'LIQUIDATION');
+      eq(checkExitTrigger(fill('SHORT', { stopLoss: 101 }), BAR), 'SL');
+      eq(checkExitTrigger(fill('LONG', { stopLoss: 99 }), BAR), 'SL');
+      eq(checkExitTrigger(fill('SHORT', { takeProfit: 99 }), BAR), 'TP');
+      eq(checkExitTrigger(fill('LONG', { takeProfit: 101 }), BAR), 'TP');
+    });
+
+    test('★ 봉을 못 읽으면 아무것도 판정하지 않는다 — 모르는 봉으로 청산을 적지 않는다', () => {
+      const bad: string[] = [];
+      for (const side of ['LONG', 'SHORT'] as const) {
+        // 걸릴 수밖에 없는 값을 넣어 두고 봉만 망가뜨린다
+        const hit = side === 'LONG' ? { liquidationPrice: 99 } : { liquidationPrice: 101 };
+        for (const v of BAD) {
+          for (const key of ['high', 'low'] as const) {
+            const r = checkExitTrigger(fill(side, hit), { ...BAR, [key]: v } as any);
+            if (r != null) bad.push(`${side} bar.${key}=${String(v)} → ${r}`);
+          }
+        }
+      }
+      assert(bad.length === 0, bad.join(' | '));
     });
   }
 }

@@ -2,6 +2,7 @@
 // 가상 체결(Paper) 엔진 — 실주문 없이 체결·손익을 계산한다.
 // 손익 계산은 순수 함수로 분리해 검증 가능하게 유지한다.
 import { paperFeeRate } from './paperPlan';
+import { barPrice } from './exitRules';
 import type { PositionPlan } from './riskManager';
 
 export type ExitReason = 'TP' | 'SL' | 'LIQUIDATION' | 'MANUAL' | 'REVERSE';
@@ -96,27 +97,51 @@ export function computeClose(
 
 // 현재가로 청산 조건 판정 (TP/SL/청산 중 무엇이 먼저 걸리는지)
 // 보수적 판정: 같은 봉에서 SL과 TP가 동시에 걸리면 SL을 우선한다.
+//
+// **가격 칸은 `exitRules.barPrice` 하나로 읽는다 — 그것이 정본이다.**
+//
+// 같은 판단이 두 곳에 있었고 이미 갈려 있었다. `exitRules.exitOnBar`(모의
+// 실행기가 실제로 부르는 쪽)는 세 칸을 전부 걸러 읽는데, 여기서는 날것으로
+// 비교했다. `0` · `-1` · `null` 은 **값이 아니라 「구하지 못했다」는 표식**인데
+// 비교 연산자가 그것을 0 으로 바꿔 준다. 2026-12-09 실측 (봉 high 101 / low 99,
+// 나머지 두 칸은 이 봉에 안 걸리는 값으로 고정):
+//
+//     liquidationPrice 0 · -1 · null  → SHORT 가 LIQUIDATION    (정본: 안 걸림)
+//     stopLoss         0 · -1         → SHORT 가 SL             (정본: 안 걸림)
+//     takeProfit       0 · -1         → LONG  이 TP             (정본: 안 걸림)
+//
+// 즉 **청산가를 구하지 못한 숏은 첫 봉에서 전부 청산됐다고 적힌다.**
+// `buildPaperPlan` 은 교차에서 잔고를 모르면 청산가를 `null` 로 내고,
+// `PositionPlan.liquidationPrice` 가 `number` 라 장부에 `liq ?? 0` 으로
+// 들어간다(`ledgerLiquidation.ts` 가 같은 경로를 적어 두었다).
+//
+// 지금 이 함수를 부르는 곳은 없다(저장소 전체 참조 1건 = 이 정의뿐).
+// 그래서 **고장이 아니라 다음에 배선할 사람이 물려받을 함정**이고,
+// 사본을 지우는 대신 정본을 쓰게 한다 — 판단이 두 벌이면 언젠가 또 갈린다.
 export function checkExitTrigger(
   fill: PaperFill,
   price: { high: number; low: number; last: number }
 ): ExitReason | null {
   const isLong = fill.side === 'LONG';
 
+  // 봉을 못 읽으면 **아무것도 판정하지 않는다.** 모르는 봉으로 청산을
+  // 적으면 일어나지 않은 청산이 장부에 남는다.
+  const high = barPrice(price?.high);
+  const low = barPrice(price?.low);
+  if (high == null || low == null) return null;
+
+  const liq = barPrice(fill.liquidationPrice);
+  const stop = barPrice(fill.stopLoss);
+  const tp = barPrice(fill.takeProfit);
+
   // 1) 청산 먼저 확인 (가장 치명적)
-  if (isLong && price.low <= fill.liquidationPrice) return 'LIQUIDATION';
-  if (!isLong && price.high >= fill.liquidationPrice) return 'LIQUIDATION';
+  if (liq != null && (isLong ? low <= liq : high >= liq)) return 'LIQUIDATION';
 
   // 2) 손절 (같은 봉에서 익절과 겹치면 손절 우선 — 보수적)
-  if (fill.stopLoss != null) {
-    if (isLong && price.low <= fill.stopLoss) return 'SL';
-    if (!isLong && price.high >= fill.stopLoss) return 'SL';
-  }
+  if (stop != null && (isLong ? low <= stop : high >= stop)) return 'SL';
 
   // 3) 익절
-  if (fill.takeProfit != null) {
-    if (isLong && price.high >= fill.takeProfit) return 'TP';
-    if (!isLong && price.low <= fill.takeProfit) return 'TP';
-  }
+  if (tp != null && (isLong ? high >= tp : low <= tp)) return 'TP';
 
   return null;
 }
