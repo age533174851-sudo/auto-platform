@@ -480,4 +480,106 @@ export function runUserStrategySignalTests() {
       }
     }
   });
+
+  // ══ 가격이 아닌 보호가 ══════════════════════════════════════
+  //
+  // 퍼센트를 가격으로 바꾸면 **가격이 아닌 값**이 나올 수 있다. 빼는
+  // 방향 — 롱의 손절, 숏의 익절 — 에서 100% 이상은 0 이나 음수가 된다.
+  // 기준 SHA `0a8080eb` 에 기준가 100 으로 직접 돌려 본 값:
+  //
+  //   롱 손절 150%  -> stopPrice -50  · planEntry kind **OPEN**
+  //   숏 익절 150%  -> takeProfit -50 · planEntry kind **OPEN**
+  //
+  // 음수 손절이 모의 장부에 적히면 청산 판정의 정본(`exitRules.barPrice`)
+  // 이 0·음수를 "없음"으로 읽으므로 그 포지션은 무보호다. 사용자는
+  // "손절 150%"를 보고 보호받는 줄 안다.
+  //
+  // **대신 낮추지 않는다**(`CLAUDE.md`) — 들어가지 않고 이유를 적는다.
+
+  test('★ 가격이 될 수 없는 손절·익절로는 진입하지 않는다', () => {
+    // [라벨, action, 손절%, 익절%, 사유에 들어가야 하는 값]
+    const CASES: Array<[string, 'buy' | 'sell', number, number | undefined, string]> = [
+      ['롱 손절 100%',  'buy',  100,  undefined, '0'],
+      ['롱 손절 150%',  'buy',  150,  undefined, '-50'],
+      ['롱 손절 1000%', 'buy',  1000, undefined, '-900'],
+      ['숏 익절 100%',  'sell', 2,    100,       '0'],
+      ['숏 익절 150%',  'sell', 2,    150,       '-50'],
+      ['숏 익절 1000%', 'sell', 2,    1000,      '-900'],
+    ];
+    // 첫 실패에서 멈추면 나머지 경우가 가려진다 — 전부 모아 한 번에 적는다.
+    const bad: string[] = [];
+    for (const [label, action, sl, tp, shown] of CASES) {
+      const v = userStrategySignal({
+        spec: buyRsi({ action, stopLossPct: sl, ...(tp === undefined ? {} : { takeProfitPct: tp }) }),
+        bars: BARS, markPrice: 100,
+      });
+      if (v.side !== null) bad.push(`${label}: side ${v.side} (진입했다)`);
+      if (v.stopPrice !== undefined) bad.push(`${label}: stopPrice ${v.stopPrice} 를 내놓았다`);
+      if (v.takeProfit !== undefined) bad.push(`${label}: takeProfit ${v.takeProfit} 를 내놓았다`);
+      if (!v.reason.includes('가격이 아니어서')) bad.push(`${label}: 사유가 이유를 안 적는다 — ${v.reason}`);
+      // 계산된 값을 사유에 그대로 적는다 — 사용자가 고칠 곳을 알 수 있어야 한다.
+      if (!v.reason.includes(shown)) bad.push(`${label}: 사유에 ${shown} 가 없다 — ${v.reason}`);
+      // 사용자의 숫자를 깎아 통과시키지 않았다는 것도 사유에 남는다.
+      if (!v.reason.includes('대신 낮추지 않습니다')) bad.push(`${label}: 낮추지 않았음을 안 적는다 — ${v.reason}`);
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
+  test('대조군 — 가격이 되는 퍼센트는 그대로 통과한다', () => {
+    const long = userStrategySignal({ spec: buyRsi(), bars: BARS, markPrice: 100 });
+    eq(long.side, 'LONG');
+    eq(long.stopPrice, 98);
+    eq(long.takeProfit, 105);
+    const short = userStrategySignal({ spec: buyRsi({ action: 'sell' }), bars: BARS, markPrice: 100 });
+    eq(short.side, 'SHORT');
+    eq(short.stopPrice, 102);
+    eq(short.takeProfit, 95);
+  });
+
+  test('★ 경계는 퍼센트가 아니라 넘기는 값에 있다', () => {
+    // 반올림(toFixed(8)) **뒤의 값**으로 판정한다. 같은 SHA 에서 실측:
+    //   99.99999999%  -> 1e-8  (가격이다 — 통과)
+    //   99.999999999% -> 0     (가격이 아니다 — 거절)
+    const pass = userStrategySignal({
+      spec: buyRsi({ stopLossPct: 99.99999999 }), bars: BARS, markPrice: 100 });
+    eq(pass.side, 'LONG', `1e-8 손절이 막혔다 — ${pass.reason}`);
+    eq(pass.stopPrice, 1e-8);
+
+    const refuse = userStrategySignal({
+      spec: buyRsi({ stopLossPct: 99.999999999 }), bars: BARS, markPrice: 100 });
+    eq(refuse.side, null, `반올림이 0 으로 만든 손절이 통과했다 — ${refuse.reason}`);
+    eq(refuse.stopPrice, undefined);
+  });
+
+  test('★ planEntry 까지 — 가격이 아닌 보호가가 OPEN 으로 나가지 않는다', () => {
+    const run = (action: 'buy' | 'sell', sl: number, tp?: number) => planEntry({
+      symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '',
+      trend: 'uptrend', view: null, bars: risingBars(200),
+      markPrice: 100, availableUsd: 10_000, openCount: 0,
+      signal: 'user-strategy',
+      userStrategy: buyRsi({ action, stopLossPct: sl, ...(tp === undefined ? {} : { takeProfitPct: tp }) }),
+      nowMs: 1_700_003_600_000,
+      // 러너가 자기 익절을 대신 넣으면 익절 쪽 구멍이 가려진다 — 끈다.
+      cfg: { ...DEFAULT_RUNNER, takeProfitPct: 0 },
+    } as any);
+
+    const bad: string[] = [];
+    for (const [label, action, sl, tp] of [
+      ['롱 손절 150%', 'buy',  150, undefined],
+      ['숏 익절 150%', 'sell', 2,   150],
+    ] as Array<[string, 'buy' | 'sell', number, number | undefined]>) {
+      const a: any = run(action, sl, tp);
+      if (a.kind !== 'NONE') {
+        bad.push(`${label}: kind ${a.kind} · stop ${a.stopPrice} · tp ${a.takeProfit}`);
+      }
+    }
+    // 정상 설정은 그대로 열린다 — 관문이 전부를 막은 것이 아니다.
+    const ok: any = run('buy', 2, 5);
+    assert(ok.kind === 'OPEN', `정상 설정이 막혔다 — ${ok.reason}`);
+    if (ok.kind === 'OPEN') {
+      if (ok.stopPrice !== 98) bad.push(`대조군 손절이 98 이 아니다: ${ok.stopPrice}`);
+      if (ok.takeProfit !== 105) bad.push(`대조군 익절이 105 가 아니다: ${ok.takeProfit}`);
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
 }
