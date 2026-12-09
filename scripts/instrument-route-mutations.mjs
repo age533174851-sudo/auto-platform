@@ -34,9 +34,18 @@ const CASES = [
    [[`  return QUOTES.some(q => s.length > q.length && s.endsWith(q));`,
      `  return QUOTES.some(q => s.endsWith(q));`]]],
 
+  // 목록은 이제 `pair.ts`의 QUOTES/QUOTE_NAMES가 정본이고 이 파일은 그것을
+  // 가리킨다. 자르는 자리만 그 한 줄로 옮겼다 — **뜻은 그대로다**:
+  // BTC·ETH가 빠지면 ETHBTC가 미완성으로 읽혀 USDT가 또 붙는다.
   ['MUT-IR2 결제통화 목록에서 BTC·ETH를 뺀다 (ETHBTC → ETHBTCUSDT)', 'RED',
-   [[`const QUOTES = ['USDT', 'USDC', 'BUSD', 'BTC', 'ETH'] as const;`,
+   [[`const QUOTES = QUOTE_NAMES;`,
      `const QUOTES = ['USDT', 'USDC', 'BUSD'] as const;`]]],
+
+  // ★ 정본을 가리키던 줄을 **옛 사본으로 되돌리면** 빨개져야 한다.
+  // 되돌린 목록은 FDUSD·BNB를 모른다 → BTCFDUSD가 BTCFDUSDUSDT가 된다.
+  ['MUT-IR7 정본 대신 옛 사본 목록을 다시 적는다 (BTCFDUSD → BTCFDUSDUSDT)', 'RED',
+   [[`const QUOTES = QUOTE_NAMES;`,
+     `const QUOTES = ['USDT', 'USDC', 'BUSD', 'BTC', 'ETH'] as const;`]]],
 
   ['MUT-IR3 아무것도 완성으로 보지 않는다 (BTCUSDT → BTCUSDTUSDT)', 'RED',
    [[`  return QUOTES.some(q => s.length > q.length && s.endsWith(q));`,

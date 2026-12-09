@@ -1,11 +1,12 @@
 'use client';
 import React,{ useCallback,useEffect,useState } from 'react';
+import PaperResearchSlots from './PaperResearchSlots';
 import { watchAuthToken } from '@/lib/auth/authToken';
 import {
   refreshStart, refreshOk, refreshFailed, refreshCleared, type RefreshState,
 } from '@/lib/ui/refreshState';
 import { assess } from '@/lib/engine/dataQuality';
-import type { PaperBotRuntime } from '@/lib/engine/paperBotRuntime';
+import { paperBotRequestLabel, type PaperBotRuntime } from '@/lib/engine/paperBotRuntime';
 import type { PaperRunnerStatus } from '@/lib/engine/paperRunnerStatus';
 import { ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL, DEFAULT_ENTRY_SIGNAL, type EntrySignalId } from '@/lib/engine/entrySignals';
 import { derivePaperBotId, DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
@@ -13,7 +14,11 @@ import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
 import { BAR_INTERVALS, BAR_INTERVAL_LABEL, DEFAULT_BAR_INTERVAL, type BarInterval } from '@/lib/risk/bars';
 import { nextRunText, parseAt } from '@/lib/ui/nextRunText';
 import { perfView, type BotPerf } from '@/lib/engine/paperBotPerf';
-import { BOT_LEVERAGE_CHOICES } from '@/lib/engine/paperAutomation';
+import { BOT_LEVERAGE_CHOICES, readBotUserStrategy } from '@/lib/engine/paperAutomation';
+import { PAPER_BOT_SYMBOLS, paperBotSymbolLabel } from '@/lib/engine/paperSymbols';
+import { listStrategies } from '@/lib/strategies/store';
+import type { UserStrategy } from '@/lib/strategies/types';
+import type { UserStrategySignalSpec } from '@/lib/engine/userStrategySignal';
 import { envView } from '@/lib/ui/status';
 import { F, SP, R, FS, FW, CONTROL, BORDER_W, buttonStyle } from '@/components/ui/tokens';
 import { T } from '@/lib/constants';
@@ -67,6 +72,9 @@ export function PaperAutomationControl() {
    *  봇을 추가하는 순간 돌던 기본 봇의 설정이 바뀐다. */
   const [newSymbol,setNewSymbol] = useState('ETHUSDT');
   const [newSignal,setNewSignal] = useState<EntrySignalId>(DEFAULT_ENTRY_SIGNAL);
+  // 전략 빌더로 만든 전략. **localStorage 가 원본**이라 클라이언트에서만 읽는다.
+  const [myStrategies,setMyStrategies] = useState<UserStrategy[]>([]);
+  const [newUserStrategyId,setNewUserStrategyId] = useState('');
   const [newTimeframe,setNewTimeframe] = useState<BarInterval>(DEFAULT_BAR_INTERVAL);
   // 새 봇의 배율. **기본은 계정 기본값과 같은 5배** — 숫자를 여기서 올려 두지 않는다.
   const [newLeverage,setNewLeverage] = useState<number>(5);
@@ -120,7 +128,9 @@ export function PaperAutomationControl() {
   async function controlBot(
     action: 'start' | 'stop',
     bot: { botId: string; symbol: string; interval: number; signal?: EntrySignalId;
-      timeframe?: BarInterval; leverage?: number },
+      timeframe?: BarInterval; leverage?: number;
+      /** `'user-strategy'` 봇을 켤 때만 싣는다. 안 보내면 저장된 것을 지킨다 */
+      userStrategy?: UserStrategySignalSpec },
   ) {
     if (!auth || busy) return;
     setBusy(true); setActionError('');
@@ -131,7 +141,9 @@ export function PaperAutomationControl() {
           ...(bot.signal ? { signal:bot.signal } : {}),
           ...(bot.timeframe ? { timeframe:bot.timeframe } : {}),
           // **안 보내면 저장된 배율을 지킨다.** 0이나 기본값으로 채우지 않는다.
-          ...(bot.leverage != null ? { leverage:bot.leverage } : {}) })});
+          ...(bot.leverage != null ? { leverage:bot.leverage } : {}),
+          // **안 보내면 저장된 전략을 지킨다.** 빈 객체로 채우지 않는다.
+          ...(bot.userStrategy ? { userStrategy:bot.userStrategy } : {}) })});
       const data = await res.json().catch(()=>null);
       if (!res.ok || !data?.ok) throw new Error(data?.message || data?.error || `요청 실패 (${res.status})`);
       await load();
@@ -153,7 +165,7 @@ export function PaperAutomationControl() {
   }
   const last = status?.runs[0];
   const lastDone = status?.runs.find(r=>r.state==='DONE');
-  const enabled = status?.settings?.enabled === true;
+  const defaultBotEnabled = status?.settings?.enabled === true;
   const bots = status?.bots ?? [];
   // **`enabled === true`만 켜진 것이다.** 문자열 'false'는 truthy다.
   const enabledBots = bots.filter(b => b.enabled === true).length;
@@ -162,6 +174,29 @@ export function PaperAutomationControl() {
   const warnBots = bots.filter(b => b.signalWarning != null || b.timeframeWarning != null || b.leverageWarning != null).length;
   // 새 봇 이름은 종목·전략에서 만든다. 같은 조합이면 같은 이름이라
   // 같은 봇의 기록이 쪼개지지 않는다. 못 만들면 null이다.
+  // 서버 렌더에서는 localStorage 가 없다. 마운트 뒤에 읽는다.
+  useEffect(()=>{ try { setMyStrategies(listStrategies()); } catch { setMyStrategies([]); } },[]);
+
+  /**
+   * 전략 하나를 봇 설정 모양으로 바꾼다.
+   *
+   * **쓸 수 있는지 판단을 여기서 새로 적지 않는다.** 서버가 쓰는
+   * `readBotUserStrategy` 를 그대로 불러서, 화면이 "켤 수 있다"고 한 것이
+   * 서버에서 400 이 되는 일을 없앤다 (#658 에서 실제로 그랬다).
+   */
+  const specOf = useCallback((st: UserStrategy | undefined): UserStrategySignalSpec | null => {
+    if (!st) return null;
+    const candidate = {
+      id: st.id, name: st.name, action: st.action, conditions: st.conditions,
+      stopLossPct: st.risk?.stopLossPct, takeProfitPct: st.risk?.takeProfitPct,
+    };
+    return readBotUserStrategy({ userStrategy: candidate }).spec;
+  },[]);
+  const usableStrategies = myStrategies.filter(st => specOf(st) != null);
+  const newBotIsUser = newSignal === 'user-strategy';
+  const chosenUserSpec = newBotIsUser
+    ? specOf(usableStrategies.find(st => st.id === newUserStrategyId)) : null;
+
   const newBotIsSwing = newSignal === PAPER_SWING_RECLAIM;
   const newBotId = derivePaperBotId(newSymbol, newSignal, newTimeframe);
   const newBotExists = newBotId != null && bots.some(b => b.bot_id === newBotId);
@@ -178,7 +213,7 @@ export function PaperAutomationControl() {
     {!auth && <p>로그인하면 서버 반복을 설정할 수 있습니다.</p>}
     {error && <p role="alert">{error}</p>}
     {actionError && <p role="alert">{actionError}</p>}
-    <div data-testid="paper-automation-status">{!status ? '상태 확인 전' : enabled ? '반복 실행 요청 켜짐' : '반복 실행 정지'}</div>
+    <div data-testid="paper-automation-status">{!status ? '상태 확인 전' : paperBotRequestLabel(status.bots)}</div>
     {/* ── 켜진 것과 **도는 것**은 다르다 ──
         위 줄은 "요청"이다. 봇을 켜 두어도 깨우는 Fly 워커가 꺼져 있으면
         한 건도 돌지 않는다. 판정은 서버(`paperRunnerStatus`)가 하고
@@ -196,20 +231,21 @@ export function PaperAutomationControl() {
       아래 숫자는 {freshness.text} 값입니다 — 지금 갱신이 안 되고 있습니다
       {refresh.failures > 1 ? ` (연속 실패 ${refresh.failures}회)` : ''}
     </p>}
-    <div style={{display:'flex',flexWrap:'wrap',gap:8}}>
-      <select aria-label="서버 반복 종목" value={symbol} onChange={e=>setSymbol(e.target.value)} disabled={busy || enabled}>
-        <option value="BTCUSDT">BTC / USDT</option><option value="ETHUSDT">ETH / USDT</option>
+    <div role="group" aria-label="기본 봇 서버 반복 제어" style={{display:'flex',flexWrap:'wrap',gap:8}}>
+      <span style={{...F.body,color:T.sub,flexBasis:'100%'}}>기본 봇 제어 · {DEFAULT_PAPER_BOT}</span>
+      <select aria-label="서버 반복 종목" value={symbol} onChange={e=>setSymbol(e.target.value)} disabled={busy || defaultBotEnabled}>
+        {PAPER_BOT_SYMBOLS.map(s => <option key={s} value={s}>{paperBotSymbolLabel(s)}</option>)}
       </select>
-      <select aria-label="서버 반복 간격" value={interval} onChange={e=>setIntervalSeconds(Number(e.target.value))} disabled={busy || enabled}>
+      <select aria-label="서버 반복 간격" value={interval} onChange={e=>setIntervalSeconds(Number(e.target.value))} disabled={busy || defaultBotEnabled}>
         <option value={60}>1분</option><option value={300}>5분</option><option value={900}>15분</option>
       </select>
-      <button type="button" disabled={!auth || !status || !status.account?.started_at || busy || enabled} onClick={()=>void control('start')}>서버 반복 시작</button>
+      <button type="button" disabled={!auth || !status || !status.account?.started_at || busy || defaultBotEnabled} onClick={()=>void control('start')}>서버 반복 시작</button>
       <button type="button" disabled={!auth || busy} onClick={()=>void control('stop')}>서버 반복 정지</button>
     </div>
     {status && !status.account?.started_at && <p>기본 모의 계좌를 먼저 시작하세요.</p>}
     {status?.settings && <div style={{fontSize:12}}>
       계정 기본 배율 {status.settings.config.leverage}배 · 거래 위험 {status.settings.config.riskPctPerTrade}% · 봇당 최대 동시 {status.settings.config.maxOpenPositions ?? 1}개 · 손절 {status.settings.config.stopPct}% · 익절 {status.settings.config.takeProfitPct}% · 최대 보유 {status.settings.config.maxHoldHours}시간
-      <br/>다음 평가 예정: {enabled ? time(status.settings.next_run_at) : '정지'} · 최근 완료: {time(lastDone?.finished_at)}
+      <br/>다음 평가 예정: {defaultBotEnabled ? time(status.settings.next_run_at) : '정지'} · 최근 완료: {time(lastDone?.finished_at)}
     </div>}
     {/* 여기 있던 "최근 서버 평가 완료를 아직 확인하지 못했습니다"는 지웠다.
         같은 판단(회차가 밀렸는가)을 화면이 **화면의 간격 입력값**으로 다시
@@ -389,9 +425,10 @@ export function PaperAutomationControl() {
       {/* 새 봇 — 종목과 전략을 고르면 이름이 정해진다 */}
       <div data-testid="paper-bot-add" style={{display:'flex',flexWrap:'wrap',gap:6,alignItems:'center'}}>
         <select aria-label="새 봇 종목" value={newSymbol} onChange={e=>setNewSymbol(e.target.value)} disabled={busy}>
-          <option value="BTCUSDT">BTC / USDT</option>
-          <option value="ETHUSDT">ETH / USDT</option>
-          <option value="SOLUSDT">SOL / USDT</option>
+          {/* 목록을 여기 적지 않는다 — `paperSymbols.ts` 가 정본이다.
+              예전에는 이 드롭다운과 윗쪽 드롭다운과 표의 CHECK 가
+              각각 3개·2개·2개였다. */}
+          {PAPER_BOT_SYMBOLS.map(s => <option key={s} value={s}>{paperBotSymbolLabel(s)}</option>)}
         </select>
         <select aria-label="새 봇 전략" value={newSignal} disabled={busy}
           onChange={e=>{
@@ -401,6 +438,21 @@ export function PaperAutomationControl() {
           }}>
           {ENTRY_SIGNAL_IDS.map(id=><option key={id} value={id}>{ENTRY_SIGNAL_LABEL[id]}</option>)}
         </select>
+        {/* '내가 만든 전략'을 골랐을 때만 어느 전략인지 묻는다.
+            고를 것이 없으면 **왜 없는지** 적는다 — 빈 드롭다운은
+            "고를 수 있는데 눌리지 않는 자리"가 된다. */}
+        {newBotIsUser && (usableStrategies.length > 0
+          ? <select aria-label="어느 전략" data-testid="paper-bot-user-strategy"
+              value={newUserStrategyId} disabled={busy}
+              onChange={e=>setNewUserStrategyId(e.target.value)}>
+              <option value="">전략을 고르세요</option>
+              {usableStrategies.map(st=><option key={st.id} value={st.id}>{st.name}</option>)}
+            </select>
+          : <span role="alert" style={F.muted}>
+              {myStrategies.length === 0
+                ? '전략 빌더에서 전략을 먼저 만들어 주세요'
+                : '쓸 수 있는 전략이 없습니다 — 조건과 손절(%)이 있어야 합니다'}
+            </span>)}
         <select aria-label="새 봇 봉 주기" value={newTimeframe} disabled={busy || newBotIsSwing}
           onChange={e=>setNewTimeframe(e.target.value as BarInterval)}>
           {BAR_INTERVALS.map(tf=><option key={tf} value={tf}>{BAR_INTERVAL_LABEL[tf]}</option>)}
@@ -415,10 +467,12 @@ export function PaperAutomationControl() {
           <option value={60}>1분</option><option value={300}>5분</option><option value={900}>15분</option>
         </select>
         <button type="button" data-testid="paper-bot-add-cta"
-          disabled={!auth || busy || !status.account?.started_at || newBotId == null || newBotExists}
+          disabled={!auth || busy || !status.account?.started_at || newBotId == null || newBotExists
+            || (newBotIsUser && chosenUserSpec == null)}
           onClick={()=>void controlBot('start',
             { botId:newBotId!, symbol:newSymbol, interval:newInterval, signal:newSignal,
-              timeframe:newTimeframe, leverage:newLeverage })}>
+              timeframe:newTimeframe, leverage:newLeverage,
+              ...(chosenUserSpec ? { userStrategy:chosenUserSpec } : {}) })}>
           봇 추가 시작
         </button>
         {newBotId == null && <span role="alert">이 조합으로는 봇 이름을 만들 수 없습니다</span>}
@@ -433,5 +487,6 @@ export function PaperAutomationControl() {
       {' · '}손절 {money(p.stop_loss)} · 익절 {money(p.take_profit)} · 청산가 {money(p.liquidation_price)}
       {p.status==='closed' && <> · 청산 체결가 {money(p.exit_price)} · 실현 손익 {money(p.realized_pnl)} USDT</>}
     </li>)}</ul>
+    <PaperResearchSlots />
   </section>;
 }

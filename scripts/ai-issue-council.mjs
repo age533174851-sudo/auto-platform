@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { councilOutcome } from "./lib/council-outcome.mjs";
+import { isTransientError, withRetry } from "./lib/ai-retry.mjs";
 const GITHUB_API = "https://api.github.com";
 
 const EVENT_NAME = (process.env.EVENT_NAME || "workflow_dispatch").trim();
@@ -12,10 +13,58 @@ const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || "";
 
+// Conservative request reservations bound the entire R1/R2 execution, including
+// failed requests, timeouts and model rediscovery. These are caps, not metered
+// usage or a claim about billing. A retry never raises max_tokens.
+function tokenSetting(raw, fallback, maximum) {
+  const value = raw == null || raw === "" ? fallback : Number(raw);
+  return Number.isSafeInteger(value) && value > 0 && value <= maximum ? value : null;
+}
+const ANTHROPIC_MAX_TOKENS = tokenSetting(process.env.COUNCIL_ANTHROPIC_MAX_TOKENS, 8000, 8000);
+const ANTHROPIC_MAX_TOKENS_CAP = tokenSetting(process.env.COUNCIL_ANTHROPIC_MAX_TOKENS_CAP, 32000, 32000);
+const ANTHROPIC_REQUEST_TOKENS = ANTHROPIC_MAX_TOKENS !== null && ANTHROPIC_MAX_TOKENS_CAP !== null
+  ? Math.min(ANTHROPIC_MAX_TOKENS, ANTHROPIC_MAX_TOKENS_CAP) : null;
+const ANTHROPIC_ROUND_TOKENS = tokenSetting(process.env.COUNCIL_ANTHROPIC_ROUND_TOKENS,
+  ANTHROPIC_REQUEST_TOKENS === null ? null : ANTHROPIC_REQUEST_TOKENS * 2, 16000);
+let anthropicReservedTokens = 0;
+let anthropicRequests = 0;
+let anthropicStartedAt = null;
+function anthropicRemainingMs() {
+  if (anthropicStartedAt === null) anthropicStartedAt = Date.now();
+  const remaining = Math.min(240000, HTTP_TIMEOUT_MS * 2) - (Date.now() - anthropicStartedAt);
+  if (remaining <= 0) throw new Error("ANTHROPIC 회차 전체 대기 한도를 소진했습니다");
+  return Math.min(HTTP_TIMEOUT_MS, remaining);
+}
+function anthropicReservation(tokens = 0) {
+  anthropicRemainingMs();
+  if (ANTHROPIC_REQUEST_TOKENS === null || ANTHROPIC_ROUND_TOKENS === null) {
+    throw new Error("ANTHROPIC 토큰 설정은 유한한 양의 정수와 기존 상한 안이어야 합니다");
+  }
+  if (anthropicRequests >= Math.min(3, Math.floor(RETRY_ATTEMPTS)) * 2
+      || anthropicReservedTokens + tokens > ANTHROPIC_ROUND_TOKENS) {
+    throw new Error("ANTHROPIC 회차 전체 요청/토큰 예약 한도를 소진했습니다");
+  }
+  anthropicRequests += 1;
+  anthropicReservedTokens += tokens;
+}
+function anthropicBudget() {
+  if (ANTHROPIC_REQUEST_TOKENS === null || ANTHROPIC_ROUND_TOKENS === null) {
+    throw new Error("ANTHROPIC 토큰 설정을 확인할 수 없습니다");
+  }
+  const remaining = ANTHROPIC_ROUND_TOKENS - anthropicReservedTokens;
+  if (remaining <= 0) throw new Error("ANTHROPIC 회차 전체 토큰 예약 한도를 소진했습니다");
+  return Math.min(ANTHROPIC_REQUEST_TOKENS, remaining);
+}
+function isAnthropicBudgetShort(err) {
+  return err != null && err.name === "AnthropicBudgetShort";
+}
+
 const rawGeminiModel = (process.env.GEMINI_MODEL || "").trim();
+const GEMINI_DEFAULT_MODEL = "gemini-3.8-flash";
+const GEMINI_OVERLOAD_FALLBACK = "gemini-3.5-flash-lite";
 let geminiModel =
   !rawGeminiModel || rawGeminiModel === "gemini-2.5-flash"
-    ? "gemini-3.8-flash"
+    ? GEMINI_DEFAULT_MODEL
     : rawGeminiModel;
 
 const OPENAI_MODEL = (process.env.OPENAI_MODEL || "gpt-4.1-mini").trim();
@@ -41,8 +90,20 @@ function redact(text) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// **한 번의 호출이 기다리는 시간.** AI 스튜디오(Gemini)는 긴 프롬프트에서
+// 60초를 넘기는 일이 있었고, 그때 `AbortSignal.timeout`이 던지는
+// `TimeoutError`는 아래 재시도 판정의 `HTTP 503` 문자열 검사에 걸리지
+// 않았다 — **타임아웃 한 번이 그 AI의 그 라운드를 통째로 실패로 만들었다.**
+const HTTP_TIMEOUT_MS = Math.max(1000, Number(process.env.COUNCIL_HTTP_TIMEOUT_MS || 120_000));
+/** 일시 장애 재시도: 첫 호출을 포함한 시도 횟수와 첫 대기 간격 */
+const RETRY_ATTEMPTS = Math.max(1, Number(process.env.COUNCIL_RETRY_ATTEMPTS || 3));
+const RETRY_BASE_MS = Math.max(0, Number(process.env.COUNCIL_RETRY_BASE_MS || 2000));
+
 async function fetchJson(url, options = {}) {
-  const res = await fetch(url, { ...options, signal: AbortSignal.timeout(60_000) });
+  const { timeoutMs = HTTP_TIMEOUT_MS, ...request } = options;
+  const signal = timeoutMs < HTTP_TIMEOUT_MS
+    ? AbortSignal.timeout(timeoutMs) : AbortSignal.timeout(HTTP_TIMEOUT_MS);
+  const res = await fetch(url, { ...request, signal });
   const text = await res.text();
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${redact(text).slice(0, 300)}`);
   return text ? JSON.parse(text) : null;
@@ -130,21 +191,32 @@ async function requestGemini(model, system, user) {
 }
 
 async function callGemini(system, user) {
+  let model = geminiModel;
+  const requestWithRetry = () => withRetry(() => requestGemini(model, system, user), {
+    attempts: RETRY_ATTEMPTS,
+    baseMs: RETRY_BASE_MS,
+    sleep,
+    onRetry: ({ attempt, delayMs, error }) => {
+      const why = redact(String(error?.message || error?.name || error)).slice(0, 140);
+      const failedModel = model;
+      // 혼잡이 계속되면 마지막 재시도를 Flash-Lite에 사용한다.
+      if (model === GEMINI_DEFAULT_MODEL && /^HTTP 503:/.test(why) && attempt === Math.floor(RETRY_ATTEMPTS) - 1) {
+        model = GEMINI_OVERLOAD_FALLBACK;
+      }
+      console.log(`[info] GEMINI(${failedModel}) 일시 장애 ${attempt}차 — ${delayMs}ms 후 ${model} 재시도: ${why}`);
+    },
+  });
+  let text;
   try {
-    return await requestGemini(geminiModel, system, user);
+    text = await requestWithRetry();
   } catch (e) {
-    const msg = String(e.message || "");
-    if (msg.includes("HTTP 404")) {
-      await resolveGeminiModel();
-      return await requestGemini(geminiModel, system, user);
-    }
-    if (msg.includes("HTTP 503")) {
-      console.log("[info] GEMINI 503 혼잡 — 3초 후 1회 재시도");
-      await sleep(3000);
-      return await requestGemini(geminiModel, system, user);
-    }
-    throw e;
+    // 원래 모델의 404만 모델 검색으로 복구한다. 마지막 재시도의 404는 그대로 남긴다.
+    if (model !== geminiModel || !/^HTTP 404:/.test(String(e?.message))) throw e;
+    model = await resolveGeminiModel();
+    text = await requestWithRetry();
   }
+  if (text) geminiModel = model;
+  return text;
 }
 
 async function callOpenAI(system, user) {
@@ -162,7 +234,9 @@ async function callOpenAI(system, user) {
 }
 
 async function resolveAnthropicModel() {
+  anthropicReservation();
   const list = await fetchJson("https://api.anthropic.com/v1/models?limit=20", {
+    timeoutMs: anthropicRemainingMs(),
     headers: {
       "x-api-key": ANTHROPIC_API_KEY,
       "anthropic-version": "2023-06-01",
@@ -179,8 +253,10 @@ async function resolveAnthropicModel() {
   return picked;
 }
 
-async function requestAnthropic(model, system, user) {
+async function requestAnthropic(model, system, user, maxTokens) {
+  anthropicReservation(maxTokens);
   const data = await fetchJson("https://api.anthropic.com/v1/messages", {
+    timeoutMs: anthropicRemainingMs(),
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -189,12 +265,17 @@ async function requestAnthropic(model, system, user) {
     },
     body: JSON.stringify({
       model,
-      max_tokens: 3000,
+      max_tokens: maxTokens,
       system,
       messages: [{ role: "user", content: user }],
     }),
   });
   const text = (data?.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+  if (data?.stop_reason === "max_tokens") {
+    const err = new Error(`ANTHROPIC 응답이 상한(${maxTokens})에서 잘렸습니다 — 완성 의견으로 게시하지 않습니다`);
+    err.name = "AnthropicBudgetShort";
+    throw err;
+  }
   if (!text) {
     const types = (data?.content || []).map((b) => b.type).join(",") || "none";
     console.log(`[warn] ANTHROPIC 빈 응답 (stop_reason=${data?.stop_reason || "unknown"}, blocks=${types})`);
@@ -203,15 +284,23 @@ async function requestAnthropic(model, system, user) {
 }
 
 async function callAnthropic(system, user) {
+  anthropicBudget(); // Invalid settings stop this provider before discovery.
   if (!anthropicModel) await resolveAnthropicModel();
-  try {
-    return await requestAnthropic(anthropicModel, system, user);
-  } catch (e) {
-    if (String(e.message).includes("HTTP 404")) {
-      await resolveAnthropicModel();
-      return await requestAnthropic(anthropicModel, system, user);
+  const attempts = Math.min(3, Math.max(1, Math.floor(RETRY_ATTEMPTS)));
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await requestAnthropic(anthropicModel, system, user, anthropicBudget());
+    } catch (e) {
+      const missing = /^HTTP 404:/.test(String(e?.message || ""));
+      if (attempt === attempts || !(missing || isAnthropicBudgetShort(e) || isTransientError(e))) throw e;
+      anthropicBudget(); // Timeouts and rejections keep their reservation.
+      if (missing) {
+        await resolveAnthropicModel(); // Shares the same execution request cap.
+      } else {
+        console.log(`[warn] ANTHROPIC ${attempt}차 — 동일 상한/잔여 회차 예산 안에서 재시도: ${redact(e?.message)}`);
+        await sleep(RETRY_BASE_MS * 2 ** (attempt - 1));
+      }
     }
-    throw e;
   }
 }
 

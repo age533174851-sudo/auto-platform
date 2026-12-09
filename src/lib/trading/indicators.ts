@@ -19,6 +19,7 @@
 // 왼쪽 끝에서 선이 바닥으로 떨어지고, 그건 "그때 가격이 0이었다"로 읽힌다.
 // **값이 없는 구간은 점을 만들지 않는다.**
 
+import { barNumber, barPrice } from './candleSeries';
 import type { Candle } from './candleSeries';
 
 export interface LinePoint {
@@ -54,19 +55,24 @@ export function indicatorSpec(id: any): IndicatorSpec | null {
  * **기간이 안 찬 구간은 점이 없다.** 0으로 채우지 않는다.
  */
 export function sma(candles: Candle[], period: number): LinePoint[] {
-  const p = Math.floor(Number(period));
-  if (!Array.isArray(candles) || !Number.isFinite(p) || p < 1) return [];
-  if (candles.length < p) return [];
+  const pn = barPrice(period);
+  if (!Array.isArray(candles) || pn === null) return [];
+  const p = Math.floor(pn);
+  if (p < 1 || candles.length < p) return [];
 
+  // 창에서 빼는 값도 **같은 리더로** 읽는다. 더할 때와 뺄 때가 다른 판단을
+  // 쓰면 합이 어긋난다 — 그래서 읽은 값을 그대로 들고 간다.
+  const read: number[] = [];
   const out: LinePoint[] = [];
   let sum = 0;
   for (let i = 0; i < candles.length; i++) {
-    const c = Number(candles[i]?.close);
+    const c = barPrice(candles[i]?.close);
     // 읽을 수 없는 봉이 섞이면 **그 구간의 평균을 만들지 않는다.**
     // 건너뛰고 창을 다시 채우면 창 안에 시간 구멍이 생긴 평균이 나온다.
-    if (!Number.isFinite(c)) return out;
+    if (c === null) return out;
+    read.push(c);
     sum += c;
-    if (i >= p) sum -= Number(candles[i - p].close);
+    if (i >= p) sum -= read[i - p];
     if (i >= p - 1) out.push({ time: candles[i].time, value: sum / p });
   }
   return out;
@@ -79,23 +85,24 @@ export function sma(candles: Candle[], period: number): LinePoint[] {
  * 첫 종가 하나로 시작하면 초반 구간이 실제보다 가격에 붙어 그려진다.
  */
 export function ema(candles: Candle[], period: number): LinePoint[] {
-  const p = Math.floor(Number(period));
-  if (!Array.isArray(candles) || !Number.isFinite(p) || p < 1) return [];
-  if (candles.length < p) return [];
+  const pn = barPrice(period);
+  if (!Array.isArray(candles) || pn === null) return [];
+  const p = Math.floor(pn);
+  if (p < 1 || candles.length < p) return [];
 
   const k = 2 / (p + 1);
   let seed = 0;
   for (let i = 0; i < p; i++) {
-    const c = Number(candles[i]?.close);
-    if (!Number.isFinite(c)) return [];
+    const c = barPrice(candles[i]?.close);
+    if (c === null) return [];
     seed += c;
   }
   let prev = seed / p;
 
   const out: LinePoint[] = [{ time: candles[p - 1].time, value: prev }];
   for (let i = p; i < candles.length; i++) {
-    const c = Number(candles[i]?.close);
-    if (!Number.isFinite(c)) return out;     // 읽을 수 없으면 거기서 끝낸다
+    const c = barPrice(candles[i]?.close);
+    if (c === null) return out;              // 읽을 수 없으면 거기서 끝낸다
     prev = c * k + prev * (1 - k);
     out.push({ time: candles[i].time, value: prev });
   }
@@ -120,6 +127,8 @@ export function computeIndicator(id: any, candles: Candle[]): LinePoint[] {
 export function indicatorAvailable(id: any, candleCount: number): boolean {
   const spec = indicatorSpec(id);
   if (!spec) return false;
-  const n = Number(candleCount);
-  return Number.isFinite(n) && n >= spec.period;
+  // 봉 수를 **못 읽었으면 "그릴 수 있다"고 적지 않는다.** Number([100]) 은
+  // 100 이고, 그러면 없는 선을 켤 수 있다고 화면에 적게 된다.
+  const n = barNumber(candleCount);
+  return n !== null && n >= spec.period;
 }

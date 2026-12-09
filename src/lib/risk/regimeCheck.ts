@@ -13,6 +13,9 @@
 
 import { judgeRegime, readRegimeFilter, type RegimeGateVerdict, type RegimeFilterMode } from './regimeGate';
 import { parseKlines, closesOf, DEFAULT_BAR_INTERVAL, type Bar, type BarInterval } from './bars';
+import { barMarketOf, stockIntervalPlan, barsFromOhlcv, spacingFitsInterval } from './barMarket';
+import { intervalMs } from '../markets/venueBars';
+import { getStockCandles } from '../marketData';
 
 /**
  * 공개 엔드포인트라 키가 없어도 읽는다. 못 받으면 null.
@@ -24,6 +27,21 @@ import { parseKlines, closesOf, DEFAULT_BAR_INTERVAL, type Bar, type BarInterval
 export async function fetchBars(
   symbol: string, interval: BarInterval = DEFAULT_BAR_INTERVAL, limit = 120,
 ): Promise<Bar[] | null> {
+  // **미국 주식·ETF는 바이낸스에 없다.** 예전에는 이 함수가 주소에
+  // `api.binance.com`을 글자로 박아 두고 있어서 `AAPL`·`SPY`로 봇을 켜면
+  // HTTP 400 → `null`이 되었고, 봇은 영원히 평가만 하고 진입하지 않았다.
+  // 전략 모듈을 몇 개 더 만들어도 이 줄 때문에 전부 코인에서만 돈다.
+  //
+  // **등록부가 증언하는 심볼만** 주식 공급자로 보낸다. 모르는 심볼
+  // (`UNKNOWN`)은 지금까지와 **같은 길**로 보낸다 — 분류를 틀려서 돌고 있는
+  // 코인 봇의 봉이 조용히 다른 곳에서 오게 만들지 않는다.
+  if (barMarketOf(symbol) === 'US_EQUITY') return fetchUsEquityBars(symbol, interval, limit);
+  return fetchBinanceBars(symbol, interval, limit);
+}
+
+async function fetchBinanceBars(
+  symbol: string, interval: BarInterval, limit: number,
+): Promise<Bar[] | null> {
   try {
     const r = await fetch(
       `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(symbol)}`
@@ -32,6 +50,46 @@ export async function fetchBars(
     );
     if (!r.ok) return null;
     return parseKlines(await r.json());
+  } catch { return null; }
+}
+
+/**
+ * 미국 주식·ETF 봉. 공급자 사슬(폴리곤 → Alpha Vantage)은
+ * `marketData.getStockCandles` **한 곳**에 있다 — 여기서 주소를 다시 적지
+ * 않는다.
+ *
+ * 그 함수가 하지 않는 두 가지를 여기서 막는다:
+ *
+ * 1. **모르는 주기를 일봉으로 삼킨다** (`tsMap[interval] || 'day'`).
+ *    3분봉 봇이 일봉으로 판단하게 된다 — 평가 쪽의 `TIMEFRAME_UNKNOWN`
+ *    관문을 조용히 지나가 버린다. 서 주는 주기가 아니면 **null이다.**
+ * 2. **실패를 `[]`로 덮는다.** 키가 없을 때도, 조회가 실패했을 때도 `[]`다.
+ *    이 파일 머리말이 말하는 바로 그 버그다 — `[]`를 흘리면 '조회 실패'와
+ *    '데이터 없음'을 구분할 수 없다.
+ *
+ * 받은 뒤에도 **간격을 재서** 요청한 주기의 봉인지 확인한다. Alpha Vantage
+ * 되돌림은 `1h` 요청에 일봉을 보낸다 — 그대로 쓰면 화면엔 1시간봉인데
+ * 일봉으로 판단하는 봇이 된다.
+ */
+export async function fetchUsEquityBars(
+  symbol: string, interval: BarInterval, limit: number,
+  /**
+   * 봉 공급자. 기본은 정본 사슬이고, **시험만 바꿔 끼운다.**
+   *
+   * 전역 `fetch`를 덮지 않는 이유는 이 파일 시험의 머리말에 적혀 있다 —
+   * 하네스가 async 시험을 동시에 돌려서 스텁이 다른 시험으로 샜고, 실제로
+   * 기존 시험 두 건을 깨뜨렸다.
+   */
+  candles: (t: string, i: string, l: number) => Promise<unknown> = getStockCandles,
+): Promise<Bar[] | null> {
+  if (!stockIntervalPlan(interval)) return null;
+  const stepMs = intervalMs(interval);
+  if (stepMs === null) return null;
+  try {
+    const rows = await candles(String(symbol ?? '').trim().toUpperCase(), interval, limit);
+    const bars = barsFromOhlcv(rows);
+    if (!bars) return null;
+    return spacingFitsInterval(bars, stepMs) ? bars : null;
   } catch { return null; }
 }
 

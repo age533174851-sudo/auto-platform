@@ -170,11 +170,6 @@ const ALLOW = new Map([
   // 적으면 그 항목은 영원히 여기 남는다. 무엇이 있어야 붙일 수 있는지를
   // 적어야 그것이 다음 할 일이 된다.
 
-  ['src/lib/strategies/wedomDiscipline.ts',
-    '막는 것: 자리 점수(0~100)를 만드는 곳이 저장소에 없다. checkDiscipline은 '
-    + 'score가 null이면 막으므로 지금 배선하면 모든 주문이 멎는다. '
-    + '진입 신호에 점수를 매기는 스코어러가 먼저 필요하다 '
-    + '(tradesToday·recentEntryMs는 risk/tradingHistory가 이미 만든다)'],
   ['src/lib/strategies/nineKstMonitorPolicy.ts',
     '막는 것: 포지션별 청산 신호(exitSignal)와 감시 생사(monitorHealthy)를 '
     + '만드는 곳이 저장소에 없다. decideMonitoredExit은 둘 중 하나라도 모르면 '
@@ -599,8 +594,8 @@ const TWIN_ALLOW = new Map([
     '가격 눈금. 산 쪽은 src/lib/kernel/quantize.ts. 눈금을 여기서 고치면 주문은 그대로 나간다'],
   ['floorToStep@src/lib/engine/orderSizing.ts',
     '수량 눈금. 산 쪽은 src/lib/kernel/quantize.ts'],
-  ['unrealizedPnl@src/lib/engine/paperExecution.ts',
-    '미실현 손익. 산 쪽은 src/lib/markets/costBasis.ts'],
+  ['applyRealized@src/lib/strategies/ladderCycle.ts',
+    '동명이인: 원본 ladder의 (equityUsd,pnlUsd)→센트반올림 number와 sleeveLedger의 (SleeveState,pnl,fee)→소유수량/수수료/낙폭 상태는 계약이 다르다. 기존 originalV1 API·시험을 보존하고 PAPER 팩터는 sleeve 장부를 재사용한다'],
   ['utcDayStart@src/lib/risk/tradingHistory.ts',
     '일일 손실 경계. 산 쪽은 src/lib/risk/dailyLoss.ts. 둘이 갈리면 한도가 엉뚱한 시각에 리셋된다'],
   ['setCooldown@src/lib/risk/guard.ts',

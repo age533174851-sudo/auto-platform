@@ -1,6 +1,6 @@
 import { NextRequest,NextResponse } from 'next/server';
 import { getSupabaseAdmin,resolveUserId } from '@/lib/supabase/admin';
-import { parsePaperAutomationControl,readBotSignal,readBotTimeframe,readBotLeverage,DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
+import { parsePaperAutomationControl,readBotSignal,readBotTimeframe,readBotLeverage,readBotUserStrategy,DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
 import { barIntervalLabel,DEFAULT_BAR_INTERVAL } from '@/lib/risk/bars';
 import { ENTRY_SIGNAL_LABEL,DEFAULT_ENTRY_SIGNAL } from '@/lib/engine/entrySignals';
 import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
@@ -170,48 +170,73 @@ export async function POST(req: NextRequest) {
   if (!sb) return json({ok:false,error:'supabase_not_configured'},503);
   const input = parsePaperAutomationControl(await req.json().catch(()=>null));
   if (!input) return json({ok:false,error:'invalid_control'},400);
-  // 전략을 안 적었으면 **이미 저장된 것을 지킨다.** RPC가 config를 통째로
-  // 교체하므로(102번 `ON CONFLICT ... config=p_config`), 여기서 기본값을
-  // 채우면 전략을 안 보내는 옛 화면이 켤 때마다 그 봇을 추세 추종으로
-  // 되돌린다. 처음 켜는 봇일 때만 기본값이다.
+  // One saved snapshot owns every omitted setting. Re-enabling a bot must
+  // not replace its risk/exit policy with this deployment's global defaults.
+  // Stop needs no config read: paper_auto_control's stop branch ignores config.
+  let prev: { data: { config: Record<string, unknown> } | null; error?: unknown } = { data:null };
+  if (input.enabled) {
+    try {
+      prev = await sb.from('paper_automation_settings').select('config')
+        .eq('user_id',uid).eq('bot_id',input.botId).maybeSingle();
+    } catch {
+      return json({ok:false,error:'control_failed',message:'기존 봇 설정을 읽지 못해 변경하지 않았습니다'},503);
+    }
+    if (prev.error || (prev.data && (!prev.data.config || typeof prev.data.config !== 'object'
+      || Array.isArray(prev.data.config))))
+      return json({ok:false,error:'control_failed',message:'기존 봇 설정을 확인하지 못해 변경하지 않았습니다'},503);
+  }
+  // Preserve a saved risk policy only when its numeric inputs are readable.
+  // Missing keys still use canonical new-bot defaults; explicit null/string/
+  // boolean values are not permission to replace risk with a different preset.
+  for (const field of ['riskPctPerTrade','stopPct','maxHoldHours','takeProfitPct']) {
+    if (!prev.data || !Object.hasOwn(prev.data.config,field)) continue;
+    const value = prev.data.config[field];
+    if (typeof value !== 'number' || !Number.isFinite(value)
+      || (field === 'takeProfitPct' ? value < 0 : value <= 0))
+      return json({ok:false,error:'saved_config_invalid',message:`저장된 ${field} 값을 확인하지 못해 봇을 시작하지 않았습니다`},409);
+  }
+  // Only an explicit valid edit repairs an invalid saved field. An omitted
+  // field is not permission to silently switch strategy/timeframe/leverage.
   let signal = input.signal;
   if (signal == null) {
-    const prev = await sb.from('paper_automation_settings').select('config')
-      .eq('user_id',uid).eq('bot_id',input.botId).maybeSingle();
-    // 못 읽었으면 **덮지 않는다** — 되돌릴 위험이 있으면 멈추는 쪽이 낫다.
-    if (prev.error) return json({ok:false,error:'control_failed',
-      message:'이 봇의 기존 전략을 확인하지 못해 설정을 바꾸지 않았습니다. 잠시 뒤 다시 시도하세요.'},503);
-    signal = prev.data ? readBotSignal(prev.data.config).signal : DEFAULT_ENTRY_SIGNAL;
+    const saved = prev.data ? readBotSignal(prev.data.config) : null;
+    if (saved?.bad) return json({ok:false,error:'saved_config_invalid',message:saved.bad},409);
+    signal = saved?.signal ?? DEFAULT_ENTRY_SIGNAL;
   }
-  // 주기도 같다. `config`를 통째로 교체하는 `ON CONFLICT` 때문에, 주기를
-  // 안 보내는 요청이 봇을 조용히 일봉으로 되돌리면 그 봇의 1분봉 기록과
-  // 일봉 기록이 한 `strategy_id`에 섞인다.
   let timeframe = input.timeframe;
   if (timeframe == null) {
-    const prev = await sb.from('paper_automation_settings').select('config')
-      .eq('user_id',uid).eq('bot_id',input.botId).maybeSingle();
-    if (prev.error) return json({ok:false,error:'control_failed',
-      message:'이 봇의 기존 봉 주기를 확인하지 못해 설정을 바꾸지 않았습니다. 잠시 뒤 다시 시도하세요.'},503);
-    timeframe = prev.data ? readBotTimeframe(prev.data.config).timeframe : DEFAULT_BAR_INTERVAL;
+    const saved = prev.data ? readBotTimeframe(prev.data.config) : null;
+    if (saved?.bad) return json({ok:false,error:'saved_config_invalid',message:saved.bad},409);
+    timeframe = saved?.timeframe ?? DEFAULT_BAR_INTERVAL;
   }
-  // 배율도 같다. config를 통째로 교체하는 `ON CONFLICT` 때문에, 배율을
-  // 안 보내는 요청이 20배 봇을 조용히 계정 기본값으로 되돌리면 그 봇의
-  // 20배 기록과 5배 기록이 한 `strategy_id`에 섞인다.
   let leverage = input.leverage;
   if (leverage == null) {
-    const prev = await sb.from('paper_automation_settings').select('config')
-      .eq('user_id',uid).eq('bot_id',input.botId).maybeSingle();
-    if (prev.error) return json({ok:false,error:'control_failed',
-      message:'이 봇의 기존 배율을 확인하지 못해 설정을 바꾸지 않았습니다. 잠시 뒤 다시 시도하세요.'},503);
-    leverage = prev.data
-      ? readBotLeverage(prev.data.config, defaultLeverage()).leverage
-      : defaultLeverage();
+    const saved = prev.data ? readBotLeverage(prev.data.config, defaultLeverage()) : null;
+    if (saved?.bad) return json({ok:false,error:'saved_config_invalid',message:saved.bad},409);
+    leverage = saved?.leverage ?? defaultLeverage();
   }
   if (input.enabled && signal === PAPER_SWING_RECLAIM && (timeframe !== '1d' || leverage !== 1))
     return json({ok:false,error:'invalid_swing_control',message:'일봉 저점 회복 스윙에는 일봉과 1배를 사용하세요'},400);
+  // ── 사용자가 만든 전략 ──
+  //
+  // `null`은 "이번에 안 보냈다"다. 저장된 것을 지운다는 뜻이 아니므로
+  // `...prev.data?.config`가 들고 있던 것을 그대로 쓴다.
+  //
+  // 그런데 `'user-strategy'`를 골랐는데 **지금도 안 보냈고 저장된 것도
+  // 없으면** 돌릴 규칙이 없다. 그 봇은 매 회차 "전략이 없습니다"만 적게
+  // 되므로, 켜는 순간 400으로 거절해 왜 안 켜지는지 바로 알려 준다.
+  const savedUserStrategy = prev.data
+    ? readBotUserStrategy(prev.data.config) : { spec:null, bad:null };
+  if (savedUserStrategy.bad && input.userStrategy == null)
+    return json({ok:false,error:'saved_user_strategy_invalid',message:savedUserStrategy.bad},409);
+  const effectiveUserStrategy = input.userStrategy ?? savedUserStrategy.spec;
+  if (input.enabled && signal === 'user-strategy' && effectiveUserStrategy == null)
+    return json({ok:false,error:'missing_user_strategy',
+      message:"'내가 만든 전략'을 켜려면 조건·방향·손절이 담긴 전략을 함께 보내야 합니다"},400);
   const result = await sb.rpc('paper_auto_control',{ p_user_id:uid,p_bot_id:input.botId,p_enabled:input.enabled,
     p_symbol:input.symbol,p_interval:input.interval,
-    p_config:{...readRunnerConfig(k=>process.env[k]),maxOpenPositions:1,signal,timeframe,leverage} });
+    p_config:{...readRunnerConfig(k=>process.env[k]),...prev.data?.config,maxOpenPositions:1,signal,timeframe,leverage,
+      ...(input.userStrategy == null ? {} : { userStrategy:input.userStrategy })} });
   if (result.error) return json({ok:false,error:'control_failed',message:'설정을 저장하지 못했습니다. 기본 모의 계좌를 먼저 시작하고 다시 시도하세요.'},409);
   return json({ok:true,settings:result.data});
 }

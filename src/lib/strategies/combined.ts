@@ -28,6 +28,10 @@
 // 그래서 예상 펀딩 비용을 함께 낸다.
 
 import type { MarketType } from '@/lib/markets/marketType';
+// **포지션 수량을 읽는 판정은 한 곳이다.** 빈 값·boolean·배열을 0으로
+// 접지 않는다 — 접으면 아래 `checkHedgeHealth` 의 UNKNOWN 가지가
+// 영원히 안 돈다.
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export type CombinedStrategyId =
   | 'hold-hedge'       // 현물 장기 보유 + 선물 단기 헤지
@@ -146,6 +150,138 @@ export interface HedgeHealth {
   message: string;
 }
 
+/** 한 종목의 선물 포지션을 읽은 결과 */
+export interface SymbolPositionRead {
+  /** 부호 있는 수량 합계. **한 줄이라도 못 읽으면 null이다** */
+  qty: number | null;
+  /** 미실현손익 합계. 한 줄이라도 못 읽으면 null */
+  pnlUsd: number | null;
+  /** 수량을 못 읽은 줄 수 */
+  unreadableQtyRows: number;
+  /** 손익을 못 읽은 줄 수 */
+  unreadablePnlRows: number;
+  /** 왜 null인지. 전부 읽었으면 빈 문자열 */
+  reason: string;
+}
+
+/**
+ * 거래소 포지션 응답에서 **한 종목의 순수량과 손익**을 읽는다.
+ *
+ * 왜 이 함수가 생겼나
+ * ───────────────────
+ * `/api/strategies/combined` 이 이렇게 읽고 있었다:
+ *
+ * ```ts
+ * futuresQty = mine.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+ * ```
+ *
+ * 그 파일 머리말은 바로 그 위험을 적어 두었다 — *"한쪽이라도 못 읽으면
+ * null로 둔다. 0으로 채우면 '현물 없음 → 헤지 불필요'나 '선물 없음 →
+ * 전량 숏'처럼 정반대 계획이 나온다."* 현물 쪽은 `readSpotHeld` 정본으로
+ * 옮겨졌는데 **선물 쪽만 남아 있었다** (경로가 둘인데 한쪽만 고침).
+ *
+ * 실측(2026-12-05) — 현물 1.0 롱 + 선물 1.0 숏(완전 헤지) 상태에서
+ * `amount`만 못 읽게 두면:
+ *
+ * ```
+ * amount=null  → futuresQty=0 · INTACT "헤지가 유지되고 있습니다"
+ * amount=""    → futuresQty=0 · INTACT "헤지가 유지되고 있습니다"
+ * amount=true  → futuresQty=1 · (Number(true)=1)
+ * amount=[-1]  → futuresQty=-1 · (배열이 숫자로 접힌다)
+ * ```
+ *
+ * **확인하지 못한 포지션에 "유지되고 있습니다"를 적는 것**이 이 저장소가
+ * 금지하는 바로 그것이다.
+ *
+ * 규칙
+ * ────
+ * - 응답이 `{ok}`도 `{success}`도 아니거나 `positions`가 배열이 아니면
+ *   **조회 실패다** — 0건이 아니다.
+ * - 종목을 못 읽은 줄은 **찾는 종목일 수 있다.** 세어 두고 null로 끝낸다.
+ * - 수량·손익은 `positionAmountOrNull` 한 곳으로 읽는다.
+ */
+export function readSymbolPositions(res: any, symbol: string): SymbolPositionRead {
+  const miss = (reason: string): SymbolPositionRead => ({
+    qty: null, pnlUsd: null, unreadableQtyRows: 0, unreadablePnlRows: 0, reason,
+  });
+  const okFlag = res?.ok === true || res?.success === true;
+  const list = Array.isArray(res?.positions) ? res.positions : null;
+  if (!okFlag || list == null) {
+    return miss('선물 포지션 조회에 실패했습니다 — 포지션이 없다는 뜻이 아닙니다');
+  }
+  if (typeof symbol !== 'string' || symbol.trim() === '') {
+    return miss('어느 종목을 조회해야 하는지 알 수 없습니다');
+  }
+  const want = symbol.trim().toUpperCase();
+
+  let qty = 0;
+  let pnl = 0;
+  let unreadableQtyRows = 0;
+  let unreadablePnlRows = 0;
+  let unknownSymbolRows = 0;
+  for (const p of list) {
+    if (p == null || typeof p !== 'object') { unknownSymbolRows++; continue; }
+    const raw = (p as any).symbol ?? (p as any).contract;
+    // 종목은 **비어 있지 않은 문자열**일 때만 읽은 것이다. 숫자나 객체가
+    // 오면(API 필드형 변경이 이 모양이다) 어느 종목인지 모르는 줄이다.
+    if (typeof raw !== 'string' || raw.trim() === '') { unknownSymbolRows++; continue; }
+    if (raw.trim().toUpperCase() !== want) continue;
+
+    const a = positionAmountOrNull((p as any).amount ?? (p as any).size);
+    if (a == null) unreadableQtyRows++; else qty += a;
+
+    const u = positionAmountOrNull((p as any).unrealizedPnl ?? (p as any).unRealizedProfit);
+    if (u == null) unreadablePnlRows++; else pnl += u;
+  }
+
+  // **못 읽은 줄이 있으면 합계를 적지 않는다.** 일부만 더한 수량은
+  // 어떤 포지션의 수량도 아니다.
+  const reasons: string[] = [];
+  if (unknownSymbolRows > 0) {
+    reasons.push(`종목을 읽지 못한 줄이 ${unknownSymbolRows}개 있어 ${want} 포지션을 확정하지 못했습니다`);
+  }
+  if (unreadableQtyRows > 0) reasons.push(`수량을 읽지 못한 줄이 ${unreadableQtyRows}개 있습니다`);
+  if (unreadablePnlRows > 0) reasons.push(`손익을 읽지 못한 줄이 ${unreadablePnlRows}개 있습니다`);
+  const qtyKnown = unknownSymbolRows === 0 && unreadableQtyRows === 0;
+  const pnlKnown = unknownSymbolRows === 0 && unreadablePnlRows === 0;
+  return {
+    qty: qtyKnown ? qty : null,
+    pnlUsd: pnlKnown ? pnl : null,
+    unreadableQtyRows: unreadableQtyRows + unknownSymbolRows,
+    unreadablePnlRows: unreadablePnlRows + unknownSymbolRows,
+    reason: reasons.join(' · '),
+  };
+}
+
+/**
+ * 지금 **의도한** 순노출은 얼마인가.
+ *
+ * `checkHedgeHealth`의 셋째 인자다. 라우트는 여기에 `spotQty ?? 0`을
+ * 넘기고 있었는데, 그러면 판정이 **양방향으로 뒤집힌다** (실측
+ * 2026-12-05, 현물 1.0 기준):
+ *
+ * | 실제 상태 | 의도 0 (정본 시험) | 의도 = spotQty (라우트) |
+ * |---|---|---|
+ * | 완전 헤지 (순 0) | `INTACT` | **`BROKEN` "헤지가 깨졌습니다"** |
+ * | 선물 다리 소멸 (순 = 현물) | `BROKEN` "전액 노출" | **`INTACT` "유지되고 있습니다"** |
+ *
+ * 즉 이 함수가 존재하는 이유인 **"선물 다리가 사라졌습니다 — 지금 전액
+ * 노출 상태입니다"** 경고가 한 번도 뜰 수 없었다.
+ *
+ * 의도는 노출 **비율**이 정한다 — `planCombined`이 `targetNetExposure:
+ * ctx.spotQty * ratio`로 쓰는 것과 같은 식이다. 비율이 기본(0)이면
+ * 델타 중립이고, 그때 의도한 순노출은 0이다.
+ *
+ * 비율을 못 읽으면 **0으로 접지 않고 null**이다 — `?exposure=abc` 하나가
+ * 멀쩡한 헤지를 "깨졌습니다"로 만들던 자리다.
+ */
+export function hedgeIntentOf(spotQty: number | null, exposureRatio: unknown): number | null {
+  if (spotQty == null || !Number.isFinite(spotQty)) return null;
+  const r = positionAmountOrNull(exposureRatio);
+  if (r == null) return null;
+  return spotQty * r;
+}
+
 /**
  * 헤지가 지금도 살아 있는가.
  *
@@ -154,14 +290,27 @@ export interface HedgeHealth {
  *
  * 한쪽이라도 조회에 실패하면 INTACT라고 하지 않는다 — 확인 불가를
  * 정상으로 처리하는 것이 이 프로젝트에서 가장 자주 나온 사고 유형이다.
+ *
+ * **의도한 순노출도 모르면 판정하지 않는다.** 예전에는 `intendedNet`이
+ * `number`여서 `NaN`이 그대로 들어왔다(쿼리 `?exposure=abc` 한 번으로
+ * 된다). 그러면 모든 비교가 false가 되어 **BROKEN으로 떨어진다** —
+ * 실측: `checkHedgeHealth(1, -1, NaN)` → `헤지가 깨졌습니다. 의도 NaN`.
+ * 멀쩡한 헤지를 깨졌다고 적는 것도 거짓이다.
  */
 export function checkHedgeHealth(
-  spotQty: number | null, futuresQty: number | null, intendedNet: number,
+  spotQty: number | null, futuresQty: number | null, intendedNet: number | null,
 ): HedgeHealth {
   if (spotQty == null || futuresQty == null) {
     return {
-      netExposure: 0, intended: intendedNet, drift: 0, status: 'UNKNOWN',
+      netExposure: 0, intended: intendedNet != null && Number.isFinite(intendedNet) ? intendedNet : 0,
+      drift: 0, status: 'UNKNOWN',
       message: '현물 또는 선물 포지션을 확인하지 못해 헤지 상태를 알 수 없습니다 — 정상이라는 뜻이 아닙니다',
+    };
+  }
+  if (intendedNet == null || !Number.isFinite(intendedNet)) {
+    return {
+      netExposure: spotQty + futuresQty, intended: 0, drift: 0, status: 'UNKNOWN',
+      message: '의도한 순노출을 읽지 못해 헤지 상태를 알 수 없습니다 — 정상이라는 뜻이 아닙니다',
     };
   }
 

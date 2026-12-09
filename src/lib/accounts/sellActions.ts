@@ -6,6 +6,10 @@
 
 import type { HubState, HubAccount, HubPosition, SellScope } from './types';
 import { positionUnrealized } from './store';
+// 닫았을 때의 값은 `positionClose` 한 곳에서 판정한다. 예전에는 이 파일이
+// 손익·회수현금 식을 직접 다시 썼고, 못 읽은 칸이 그 산수에 들어가면
+// 총계와 계좌가 NaN 이 됐다 (화면은 formatKRW 로 ₩0 을 그린다).
+import { closeProceeds, accountMoneyOrNull, moneyOrNull } from './positionClose';
 
 interface MatchOptions {
   scope: SellScope;
@@ -18,7 +22,11 @@ export function matchPositions(state: HubState, opts: MatchOptions): HubPosition
   for (const acc of state.accounts) {
     if (!acc || !Array.isArray(acc.positions)) continue;
     for (const p of acc.positions) {
-      const pnl = positionUnrealized(p);
+      // 손익을 못 읽으면 "수익 중"도 "손실 중"도 아니다. 예전에도 결과는
+      // 같았지만 `NaN > 0` 과 `NaN < 0` 이 둘 다 false 라서 **조용히** 빠졌다
+      // — 읽히지 않았다는 사실이 코드에 없으면 다음 사람이 0 으로 바꾼다.
+      const proceeds = closeProceeds(p);
+      const pnl = proceeds === null ? null : proceeds.realized;
       switch (opts.scope) {
         case 'all':
           all.push(p); break;
@@ -31,9 +39,9 @@ export function matchPositions(state: HubState, opts: MatchOptions): HubPosition
         case 'stock_only':
           if (p.assetClass === 'stock' || p.assetClass === 'etf') all.push(p); break;
         case 'profit_only':
-          if (pnl > 0) all.push(p); break;
+          if (pnl !== null && pnl > 0) all.push(p); break;
         case 'loss_only':
-          if (pnl < 0) all.push(p); break;
+          if (pnl !== null && pnl < 0) all.push(p); break;
       }
     }
   }
@@ -44,6 +52,12 @@ export function matchPositions(state: HubState, opts: MatchOptions): HubPosition
 export interface SellExecutionResult {
   closedCount: number;
   reducedCount: number;
+  /**
+   * 대상이었지만 **못 읽어서 손대지 않은** 수. 0 이 아니면 아래 합계는
+   * 그 포지션들을 제외한 값이다 — 0 으로 세어 "손익 0 으로 팔았다"고
+   * 적지 않는다.
+   */
+  unreadable: number;
   totalRealized: number;
   totalCashReturned: number;
   state: HubState;
@@ -55,11 +69,22 @@ export function executeSell(state: HubState, scope: SellScope, ratio: 25 | 50 | 
 
   let closedCount = 0;
   let reducedCount = 0;
+  let unreadable = 0;
   let totalRealized = 0;
   let totalCashReturned = 0;
 
   const newAccounts: HubAccount[] = state.accounts.map(acc => {
     if (!acc || !Array.isArray(acc.positions)) return acc;
+
+    // 계좌의 돈 칸을 못 읽으면 **이 계좌는 건드리지 않는다** — 기준을
+    // 모르면 더한 결과도 모르는 값이다. `(acc.cash || 0) + accCash` 는
+    // 못 읽은 잔고를 회수 대금만 남은 잔고로 조용히 바꿨다.
+    const base = accountMoneyOrNull(acc);
+    if (base === null) {
+      unreadable += acc.positions.filter(p => targetIds.has(p?.id)).length;
+      return acc;
+    }
+
     let accRealized = 0;
     let accCash = 0;
 
@@ -69,13 +94,18 @@ export function executeSell(state: HubState, scope: SellScope, ratio: 25 | 50 | 
         newPositions.push(p);
         continue;
       }
-      const sellQty = p.qty * (ratio / 100);
-      const direction = p.side === 'short' ? -1 : 1;
-      const realized = (p.currentPrice - p.avgPrice) * sellQty * direction;
-      // 회수 현금: 현물은 currentPrice * sellQty, 선물은 마진 회수가 복잡하므로 단순화 — 평단 * 수량 + 손익
-      const cashReturned = p.side === 'spot'
-        ? p.currentPrice * sellQty
-        : (p.avgPrice * sellQty / (p.leverage || 1)) + realized; // 마진 + 실현손익
+      // **못 읽은 포지션은 팔지 않는다.** 100% 매도였다면 장부에서 지워져
+      // 화면에서 사라지고, 합계에는 NaN 이 섞인다.
+      const qty = moneyOrNull(p.qty);
+      const sellQty = qty === null ? null : qty * (ratio / 100);
+      const proceeds = sellQty === null ? null : closeProceeds(p, sellQty);
+      if (qty === null || sellQty === null || proceeds === null) {
+        unreadable += 1;
+        newPositions.push(p);
+        continue;
+      }
+      const realized = proceeds.realized;
+      const cashReturned = proceeds.cash;
 
       accRealized += realized;
       accCash += cashReturned;
@@ -87,17 +117,18 @@ export function executeSell(state: HubState, scope: SellScope, ratio: 25 | 50 | 
         // 포지션 제거
       } else {
         reducedCount += 1;
-        newPositions.push({ ...p, qty: p.qty - sellQty });
+        newPositions.push({ ...p, qty: qty - sellQty });
       }
     }
 
     return {
       ...acc,
       positions: newPositions,
-      realizedPnl: (acc.realizedPnl || 0) + accRealized,
-      todayPnl: (acc.todayPnl || 0) + accRealized,
-      cash: (acc.cash || 0) + accCash,
-      balance: (acc.balance || 0) + accRealized,
+      // 읽은 값에만 더한다
+      realizedPnl: base.realizedPnl + accRealized,
+      todayPnl: base.todayPnl + accRealized,
+      cash: base.cash + accCash,
+      balance: base.balance + accRealized,
     };
   });
 
@@ -110,7 +141,7 @@ export function executeSell(state: HubState, scope: SellScope, ratio: 25 | 50 | 
     ],
   };
 
-  return { closedCount, reducedCount, totalRealized, totalCashReturned, state: newState };
+  return { closedCount, reducedCount, unreadable, totalRealized, totalCashReturned, state: newState };
 }
 
 // 사람이 읽는 라벨

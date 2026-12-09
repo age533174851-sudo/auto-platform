@@ -150,6 +150,50 @@ jobs:
           node-version: '22'
           cache: npm
 
+      # Reuse the runner's existing PR_NUMBER input. A linked single-PR event
+      # must not backfill every open PR; ambiguous/scheduled events keep all.
+      - name: 알려진 PR 범위 전달
+        id: scope
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node --input-type=module <<'NODE'
+          import {readFileSync,appendFileSync} from 'node:fs';
+          const event=JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH,'utf8'));
+          let value=event.inputs?.pr||event.pull_request?.number;
+          const linked=event.workflow_run?.pull_requests??event.check_suite?.pull_requests;
+          if (!value) {
+            if (Array.isArray(linked)&&linked.length===1&&Number.isSafeInteger(linked[0]?.number)&&linked[0].number>0)
+              value=linked[0].number;
+          }
+          // SHA-only status events and empty check/workflow associations are common.
+          // Narrow only a complete, well-formed response with exactly one open PR.
+          const sha=event.sha??event.workflow_run?.head_sha??event.check_suite?.head_sha;
+          const repo=process.env.GITHUB_REPOSITORY;
+          if (!value&&(linked==null||Array.isArray(linked)&&linked.length===0)
+            &&/^[a-f0-9]{40}$/.test(sha??'')&&/^[\w.-]+\/[\w.-]+$/.test(repo??'')&&process.env.GITHUB_TOKEN) {
+            try {
+              const response=await fetch(`https://api.github.com/repos/${repo}/commits/${sha}/pulls?per_page=100`,{
+                headers:{authorization:`Bearer ${process.env.GITHUB_TOKEN}`,accept:'application/vnd.github+json'},
+                signal:AbortSignal.timeout(10000),
+              });
+              const rows=response.ok?await response.json():null;
+              if (Array.isArray(rows)&&rows.length<100&&rows.every(row=>
+                Number.isSafeInteger(row?.number)&&row.number>0&&['open','closed'].includes(row.state))
+                &&new Set(rows.map(row=>row.number)).size===rows.length) {
+                const open=rows.filter(row=>row.state==='open');
+                if (open.length===1) value=open[0].number;
+              }
+              if (!response.ok) await response.body?.cancel();
+            } catch { /* Keep the complete scan when association cannot be confirmed. */ }
+          }
+          const number=value?Number(value):null;
+          if (value&&(!Number.isSafeInteger(number)||number<=0)) throw Error('유효한 PR 번호가 필요합니다');
+          const pr=number??'';
+          appendFileSync(process.env.GITHUB_OUTPUT,`pr=${pr}\n`);
+          console.log(pr?`PR 범위: #${pr}`:'PR 범위: 전체 (미지정/복수/미확인)');
+          NODE
+
       # 판정기를 컴파일하려면 typescript만 있으면 된다.
       - name: 의존성 설치
         run: npm ci
@@ -159,10 +203,43 @@ jobs:
         run: npm test
 
       - name: 자동 머지 판정
+        id: decide
         env:
           # **값은 로그에 찍지 않는다.** 스크립트 어디에도 토큰을 출력하는
           # 줄이 없고, 실패 메시지에도 싣지 않는다.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.inputs.pr || github.event.pull_request.number || '' }}
+          PR_NUMBER: ${{ steps.scope.outputs.pr }}
         run: node scripts/auto-merge.mjs
+
+      # Observe a failed decision without changing its result or publishing a check.
+      # The PR HEAD workflow can expose the failure before this patch is merged.
+      - name: GitHub 조회 실패 공개 메타데이터
+        if: failure() && steps.decide.outcome == 'failure'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          node --input-type=module <<'NODE'
+          const repo=process.env.GITHUB_REPOSITORY;
+          if (!/^[\w.-]+\/[\w.-]+$/.test(repo??'') || !process.env.GITHUB_TOKEN) process.exit(1);
+          const number=v=>typeof v==='number'&&Number.isSafeInteger(v)?v:typeof v==='string'&&/^\d+$/.test(v)?Number(v):null;
+          for (const path of [`/repos/${repo}/pulls?state=open&per_page=100&page=1`,'/rate_limit']) {
+            try {
+              const r=await fetch('https://api.github.com'+path,{headers:{
+                authorization:`Bearer ${process.env.GITHUB_TOKEN}`,accept:'application/vnd.github+json',
+              },signal:AbortSignal.timeout(10000)});
+              const body=!r.ok||path==='/rate_limit'?await r.json().catch(()=>null):null;
+              if (r.ok&&path!=='/rate_limit') await r.body?.cancel();
+              const message=typeof body?.message==='string'?body.message:'';
+              const category=r.ok?'HTTP_OK':/rate limit/i.test(message)?'RATE_LIMIT':
+                /resource not accessible/i.test(message)?'RESOURCE_ACCESS':/bad credentials/i.test(message)?'AUTH_REJECTED':'OTHER_REJECTION';
+              const requestId=r.headers.get('x-github-request-id');
+              console.log(JSON.stringify({diagnosticOnly:true,path,status:r.status,category,
+                requestId:/^[A-Za-z0-9:-]{1,100}$/.test(requestId??'')?requestId:null,
+                remaining:number(r.headers.get('x-ratelimit-remaining')),reset:number(r.headers.get('x-ratelimit-reset')),
+                retryAfter:number(r.headers.get('retry-after')),
+                core:path==='/rate_limit'?{limit:number(body?.resources?.core?.limit),remaining:number(body?.resources?.core?.remaining),reset:number(body?.resources?.core?.reset)}:undefined}));
+            } catch (e) { console.log(JSON.stringify({diagnosticOnly:true,path,category:e?.name==='TimeoutError'?'TIMEOUT':'TRANSPORT_ERROR'})); }
+          }
+          NODE

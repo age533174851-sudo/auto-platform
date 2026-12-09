@@ -9,6 +9,11 @@
 // 이 저장소에 없고, 여기서 만들면 세 번째 손익 권위가 생긴다.
 // `avgPrice`는 **수수료를 넣지 않은 체결평균가**다. 취득원가(수수료 포함)는
 // `totalNotional`·`entryFeeBasis`로 따로 나간다 — 같은 이름으로 섞지 않는다.
+//
+// **못 읽은 칸을 0으로 적지 않는다.** `paper_holdings`의 집계 칸은 NULL로
+// 나올 수 있고(`remaining_entry_fee_basis`는 088이 나중에 더한 칸이다),
+// `Number(null)`은 0이다. 판정은 `paperHoldingRow` 한 곳에 있다. 이유와
+// 088 쓰기 경로와의 관계는 그 파일에 적혀 있다.
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 
@@ -55,16 +60,41 @@ export async function GET(req: NextRequest) {
     }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
   }
 
-  const holdings = data.map((r: any) => ({
-    symbol: String(r.h_symbol),
-    market: String(r.h_market),
-    quantity: Number(r.h_quantity),
+  // **칸을 `Number()`로 읽지 않는다.** `Number(null)`은 0이고, 그 0은
+  // 화면에서 "수수료 귀속 0원" · "보유 없음"으로 읽힌다. 판정은
+  // `paperHoldingRow` 한 곳에 있고 매도 관문도 **같은 함수**를 부른다
+  // (`holdingUnreadable`) — 판정이 두 곳에 있으면 언젠가 갈린다.
+  const { paperHoldingRow, holdingIdentityUnreadable } =
+    await import('@/lib/engine/paperHoldingRow');
+  const rows = data.map((r: any) => paperHoldingRow(r));
+
+  // **신원을 못 읽은 줄이 있으면 목록을 주지 않는다.** 어느 종목의 보유인지
+  // 모르는 줄은 어디에도 귀속시킬 수 없고, 빼고 보여 주면 그 줄에 대해
+  // "없음"을 적는 것이 된다. 위의 두 분기(조회 실패 · 목록 아님)와 같은
+  // 답을 낸다 — 같은 사실이기 때문이다.
+  const nameless = rows.filter((r) => holdingIdentityUnreadable(r)).length;
+  if (nameless > 0) {
+    return NextResponse.json({
+      ok: false, error: 'holdings_unreadable',
+      message: `보유 ${nameless}건의 종목·시장을 읽지 못했습니다 — `
+             + '보유가 없다는 뜻이 아닙니다',
+    }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  const holdings = rows.map((r) => ({
+    symbol: r.symbol,
+    market: r.market,
+    quantity: r.quantity,
     // 남은 취득 명목. 수수료는 아래 칸에 따로 있다.
-    totalNotional: Number(r.h_notional),
-    entryFeeBasis: Number(r.h_fee_basis),
+    totalNotional: r.totalNotional,
+    entryFeeBasis: r.entryFeeBasis,
     // 수수료 **제외** 체결평균가. null이면 모르는 것이지 0이 아니다.
-    avgPrice: r.h_avg_price == null ? null : Number(r.h_avg_price),
-    lots: Number(r.h_lots),
+    avgPrice: r.avgPrice,
+    lots: r.lots,
+    // 못 읽은 칸 이름. **화면이 이 칸을 보고 매도를 막는다** —
+    // 088의 `paper_sell_holding`이 `UNREADABLE_LOT`으로 거부하는 줄과
+    // 같은 줄이다. 둘 중 한쪽만 알면 버튼은 열려 있고 DB는 거부한다.
+    unreadable: r.unreadable,
   }));
 
   return NextResponse.json({
@@ -73,6 +103,8 @@ export async function GET(req: NextRequest) {
     // 어떤 뜻의 평균가인지 값으로 들고 다닌다. 화면이 라벨을 지어내지 않게.
     avgPriceBasis: 'EXECUTION_AVERAGE_FEE_EXCLUDED',
     unrealizedPnl: 'UNAVAILABLE_NO_AUTHORITY',
+    // 읽지 못한 칸이 있는 줄의 수. **0건이 "전부 읽었다"는 뜻이다**
+    unreadableHoldings: holdings.filter((h) => h.unreadable.length > 0).length,
     holdings,
   }, { headers: { 'Cache-Control': 'no-store' } });
 }

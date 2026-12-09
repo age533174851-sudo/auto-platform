@@ -12,6 +12,7 @@
 // 그래서 여기서는 "이런 주문들을 이렇게 내면 된다"까지만 만들고,
 // 호출자가 그 목록을 하나씩 기존 주문 라우트로 보낸다.
 import { NextRequest, NextResponse } from 'next/server';
+import { readSpotHeld, readSpotTrades, spotTradesKnown } from '@/lib/markets/wallets';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/server';
 import {
   planSplit, planBracket, summarizeGuards,
@@ -67,6 +68,9 @@ export async function POST(req: NextRequest) {
   // "팔 수 있다"고 계획했다가 거래소에서 거부된다.
   let heldQty: number | null = null;
   let avgPrice: number | null = null;
+  /** 못 읽은 체결 줄 수. **목록을 못 읽었으면 `null`**(0 이 아니다) */
+  let tradesUnreadable: number | null = null;
+  let tradesUnknownReason = '';
   // **어느 거래소의 규격을 읽을지 정한다.** 연결이 없으면 실전이다 —
   // 테스트넷 연결이 있을 때만 테스트넷 규격으로 판정한다.
   let specTestnet = false;
@@ -84,22 +88,22 @@ export async function POST(req: NextRequest) {
         const base = symbol.replace(/USDT$|BUSD$|USDC$/, '');
 
         const balances = await bn.getBalancesBinance(conn.api_key || '', secret, conn.is_testnet === true);
-        const hit = (Array.isArray(balances) ? balances : [])
-          .find(b => String(b.currency).toUpperCase() === base);
         // 미체결에 묶인 물량은 팔 수 없다. free만 센다.
-        heldQty = hit ? Number(hit.free) || 0 : 0;
+        // 같은 판정을 복제하지 않는다 — `wallets.readSpotHeld` 가 정본이다.
+        // 이 경로는 **팔 수 있는 수량만** 센다(잠긴 수량은 팔 수 없다).
+        // 못 읽으면 `null` 이고, 아래 `heldQty == null` 분기가 그것을 막는다.
+        heldQty = readSpotHeld(balances, base, { freeOnly: true }).qty;
 
         const raw = await bn.getSpotTrades(conn.api_key || '', secret, symbol, 500, conn.is_testnet === true);
-        avgPrice = computeCostBasis(
-          raw
-            .map((t: any) => ({
-              time: Number(t.time) || 0,
-              isBuyer: !!t.isBuyer, qty: Number(t.qty), price: Number(t.price),
-              commission: Number(t.commission), commissionAsset: String(t.commissionAsset || ''),
-              baseAsset: base,
-            }))
-            .sort((a, b) => a.time - b.time),
-        ).avgPrice;
+        // 체결을 하나라도 못 읽으면 **평균가를 내지 않는다.** 판정은
+        // `wallets.readSpotTrades` 가 정본이다 — 네 호출부가 각자
+        // 시각을 `Number(…)` 로 읽고 0 으로 접어서, 시각을 못 읽은
+        // 체결이 가장 오래된 것이 되고 있었다(`computeCostBasis` 는
+        // 시간 오름차순을 계약으로 적어 뒀다).
+        const read = readSpotTrades(raw, base);
+        tradesUnreadable = read.unreadable;
+        tradesUnknownReason = read.reason;
+        avgPrice = spotTradesKnown(read) ? computeCostBasis(read.trades).avgPrice : null;
       }
     } catch { /* 못 읽으면 null로 남는다 — 아래 계획 함수가 거부한다 */ }
   }
@@ -126,7 +130,8 @@ export async function POST(req: NextRequest) {
       if (heldQty == null || avgPrice == null) {
         plan = {
           ok: false, orders: [],
-          warnings: ['보유 수량이나 평균 매수가를 확인하지 못해 익절·손절을 계획할 수 없습니다'],
+          warnings: ['보유 수량이나 평균 매수가를 확인하지 못해 익절·손절을 계획할 수 없습니다',
+            ...(tradesUnknownReason ? [tradesUnknownReason] : [])],
         };
         break;
       }
@@ -172,6 +177,8 @@ export async function POST(req: NextRequest) {
     marketType: 'SPOT',
     symbol, kind,
     heldQty, avgPrice, minNotional,
+    tradesUnreadable,
+    tradesUnknownReason: tradesUnknownReason || null,
     orders: plan.orders,
     warnings: plan.warnings,
     guards,

@@ -86,6 +86,22 @@ export function claimVerdictOf(data: unknown, error?: unknown): TenSlotClaimVerd
   const rows = Array.isArray(data) ? data : data == null ? [] : [data];
   if (rows.length === 0) return miss('예약 결과가 비어 있습니다');
   if (rows.length > 1) return miss(`예약 결과가 ${rows.length}줄입니다 — 한 줄이어야 합니다`);
+  // **한 줄을 받았는데 그 줄이 비어 있을 수 있다.** `[null]`·`[undefined]`가
+  // 그것이다. 이 함수는 `try` **밖에서** 불린다 — 판정으로 답하는 총함수라야
+  // 하기 때문이다. 그런데 2026-12-04 실측(기준 main `dc2b8625`)에서 이 두
+  // 모양만 판정이 아니라 **예외**를 냈다:
+  //
+  //     claimVerdictOf([null])      → TypeError: Cannot read properties of null
+  //     claimVerdictOf([undefined]) → TypeError: … of undefined
+  //     (`null` · `'x'` · `5` · `[{}]` 는 전부 올바르게 miss 를 돌려준다)
+  //
+  // 예외는 `dispatchTenSlot`을 그대로 빠져나가 **`off(...)` fail-closed
+  // 분기를 건너뛴다.** 잃는 것이 전송 차단이 아니라 **재조회**다 —
+  // `ten_slot_claim`이 예약과 의도를 커밋한 뒤 응답 모양만 못 읽은 경우,
+  // 호출자는 판정도 이유도 받지 못하고 그 슬롯은 아무도 이어받지 않는다.
+  // #531 요구 4("애매한 결과 뒤 client order ID 로 재조회, 재주문 없이")가
+  // 가리키는 바로 그 상황이다.
+  if (rows[0] == null) return miss('예약 결과 한 줄이 비어 있습니다');
   const r = rows[0] as Record<string, unknown>;
   const code = str(r.code);
   if (code == null) return miss('예약 결과에 코드가 없습니다');

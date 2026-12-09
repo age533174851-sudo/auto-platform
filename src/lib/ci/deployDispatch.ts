@@ -216,3 +216,34 @@ export function migrateResultNote(i: { ok: boolean; status: number; message?: st
   return `⚠ migrate를 부르지 못했습니다 (HTTP ${i?.status}${i?.message ? `: ${i.message}` : ''}) — `
     + '스키마가 코드보다 뒤처진 채로 배포됩니다. Actions에서 migrate를 손으로 실행하세요';
 }
+
+/** GITHUB_TOKEN의 자동 병합 push는 main의 ci를 시작하지 않는다. */
+export function mainCiDispatchPlan(i: { merged: number; hasToken: boolean }): DispatchPlan {
+  if (!Number.isSafeInteger(i.merged) || i.merged < 0) {
+    throw new RangeError('main CI 요청에 필요한 병합 성공 건수를 확인하지 못했습니다');
+  }
+  if (i.merged === 0) {
+    return { dispatch: false, code: 'NOTHING_MERGED', reason: '확인된 병합이 없어 main CI를 요청하지 않습니다' };
+  }
+  if (i.hasToken !== true) {
+    return { dispatch: false, code: 'NO_TOKEN', reason: '토큰이 없어 main CI를 요청하지 못했습니다' };
+  }
+  return { dispatch: true, code: 'DISPATCH', reason: '병합 뒤 현재 main의 ci 실행을 요청합니다' };
+}
+
+/** PR ref를 받지 않는다. 기존 ci.yml을 main에서만 실행한다. */
+export function mainCiDispatchRequest(repo: string): DispatchRequest {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('GitHub 저장소 형식을 확인하지 못했습니다');
+  return {
+    path: `/repos/${repo}/actions/workflows/ci.yml/dispatches`,
+    method: 'POST', body: JSON.stringify({ ref: DEPLOY_REF }),
+  };
+}
+
+/** 204는 요청 접수다. verify 완료는 생성된 실행의 실제 SHA에서 확인한다. */
+export function mainCiDispatchReceipt(i: { ok: boolean; status: number }): { accepted: boolean; note: string } {
+  const accepted = i.ok === true && i.status === 204;
+  return { accepted, note: accepted
+    ? 'main CI 실행을 요청했습니다 — 완료 여부는 해당 SHA의 verify에서 확인합니다'
+    : `main CI 실행 요청을 확인하지 못했습니다 (HTTP ${i.status})` };
+}
