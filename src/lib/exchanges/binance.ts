@@ -5,6 +5,7 @@
 import { createHmac } from 'crypto';
 import { numOrNull } from '../engine/orderFillFacts';
 import { parseLossless } from './losslessJson';
+import { floorToStep } from './quantize';
 import type { TestResult, ExchangeBalance } from './types';
 
 const BASE = 'https://api.binance.com';
@@ -564,9 +565,14 @@ export async function getSpotSymbolFilters(
  * NaN도 여기서 막는다. `NaN <= 0`은 거짓이라 옛 판정은 NaN을 통과시켰고,
  * 그러면 **수량이 NaN인 주문**이 만들어진다.
  */
+//
+// **내림 계산은 `kernel/quantize`의 `floorToStep` 하나다.** 예전에는 여기에
+// 여유 없는 `Math.floor(qty / step)`가 따로 있었는데, `0.3 / 0.1`은
+// `2.9999999999999996`이라 **0.3 전량 매도가 0.2로 나갔다** — 거래소는
+// 성공으로 돌려주고 0.1이 남는다. 같은 판단이 두 곳에 있으면 갈린다.
+// 회귀: spotPrecision.test.ts「단위의 정확한 배수는 한 칸 덜 내리지 않는다」.
 export function roundSpotQty(qty: number, stepSize: number | null | undefined): number {
   const step = Number(stepSize);
   if (!Number.isFinite(step) || step <= 0) return qty;
-  const decimals = Math.max(0, Math.round(-Math.log10(step)));
-  return parseFloat((Math.floor(qty / step) * step).toFixed(decimals));
+  return floorToStep(qty, step);
 }
