@@ -73,9 +73,37 @@ export interface UserStrategySignalVerdict {
 }
 
 /** 유한한 양수만. `null`·`''`·`NaN`·음수는 "모름"이다 */
-function pos(v: unknown): number | null {
-  if (v == null || v === '') return null;
-  const n = Number(v);
+/**
+ * **진짜 수였던 양수** 하나. 아니면 `null`.
+ *
+ * 예전에는 `Number(v)` 하나로 판정했다. `Number()` 는 수가 아닌 것도 수로
+ * 만든다 — 기준 SHA `242a7deb` 코드에 직접 돌려 본 값:
+ *
+ *   `true`   → `Number(true)` 가 1
+ *   `[5]`    → `Number([5])` 가 5
+ *   `['5']`  → 5
+ *
+ * 이 함수는 세 곳에서 쓰인다: **손절 %** · **익절 %** · **현재가**. 그래서
+ * 이 구멍은 세 가지로 터진다 — 참/거짓이 손절 칸에 있으면 사용자가 고르지
+ * 않은 **1% 손절**로 진입하고, 현재가 칸에 있으면 **1원짜리 시세**로
+ * 판정한다. 참/거짓이나 배열이 금액·퍼센트 칸에 있다는 것은 값이 아니다.
+ *
+ * 숫자 문자열(`'5'` · `' 5 '`)은 그대로 받는다 — jsonb·폼에서 흔하고,
+ * 사람이 고른 값이다. 바꾼 것은 **수가 아니었던 것**뿐이다.
+ *
+ * **같은 판정이 한 곳 더 있다.** `paperAutomation.readBotUserStrategy` 가
+ * 봇 설정의 손절·익절을 `Number()` 로 따로 보고, 그쪽에도 같은 구멍이
+ * 있다. 이 함수를 쓰게 바꿔야 둘이 갈리지 않지만 그 파일은 열린 PR
+ * **#503** 이 잡고 있어 이 변경에서 건드리지 않았다. 지금은 설정 관문이
+ * 더 느슨하고 **신호 쪽이 막으므로**(진입 안 함) 안전한 방향으로 갈린다 —
+ * 사용자에게 가는 문장만 덜 정확하다.
+ */
+export function positiveNumber(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? v : null;
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (t === '') return null;
+  const n = Number(t);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
@@ -153,12 +181,12 @@ export function userStrategySignal(i: {
 
   // **손절은 필수다.** 사용자가 안 적었으면 대신 정해 주지 않는다 —
   // 그건 그 사람의 전략을 바꾸는 것이다(`CLAUDE.md`).
-  const stopPct = pos(spec.stopLossPct);
+  const stopPct = positiveNumber(spec.stopLossPct);
   if (stopPct == null) {
     return { side: null,
       reason: `'${name}' 에 손절(%)이 없습니다 — 모의 주문도 손절이 필수입니다. 대신 정해 주지 않습니다` };
   }
-  const tpPct = pos(spec.takeProfitPct);
+  const tpPct = positiveNumber(spec.takeProfitPct);
 
   // 봉이 없으면 **종가로 지어내지 않는다.** 이 신호는 쉰다.
   //
@@ -179,7 +207,7 @@ export function userStrategySignal(i: {
   const trimNote = dropped > 0
     ? ` · 봉 ${supplied.length}→${bars.length} (구멍 앞을 버렸습니다)` : '';
 
-  const price = pos(i.markPrice);
+  const price = positiveNumber(i.markPrice);
   if (price == null) {
     return { side: null, reason: '시세를 확인하지 못했습니다 — 지어낸 가격으로 들어가지 않습니다' };
   }

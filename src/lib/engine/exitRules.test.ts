@@ -382,10 +382,9 @@ export function runExitRulesTests() {
   //     stopLoss         0 · -1         → SHORT 가 SL
   //     takeProfit       0 · -1         → LONG  이 TP
   //
-  // 같은 입력에 `exitOnBar` 는 전부 「안 걸림」이다. 그 차이를 없애려고
-  // `checkExitTrigger` 가 이 파일의 `barPrice` 를 쓰게 했고, 아래 시험이
-  // **두 경로를 서로 재서** 다시 갈리는 것을 막는다. 시험이 여기 있는 이유도
-  // 그것이다 — 재는 자(`barPrice`)가 이 파일에 있다.
+  // 같은 입력에 `exitOnBar` 는 전부 「안 걸림」이다. 호환 helper도 그 판정에
+  // 위임하고 아래 시험이 두 경로를 서로 잰다. 설정 가격의 숫자 문자열 허용과
+  // 봉 가격의 엄격한 숫자 판독은 서로 다른 기존 계약이므로 함께 보존한다.
   {
     // 각 줄이 **한 칸만** 비정상이 되게, 나머지 두 칸은 이 봉에 절대 안 걸리는
     // 값으로 둔다. 봉은 high 101 / low 99, 진입 100.
@@ -443,6 +442,33 @@ export function runExitRulesTests() {
       eq(checkExitTrigger(fill('LONG', { stopLoss: 99 }), BAR), 'SL');
       eq(checkExitTrigger(fill('SHORT', { takeProfit: 99 }), BAR), 'TP');
       eq(checkExitTrigger(fill('LONG', { takeProfit: 101 }), BAR), 'TP');
+    });
+
+    test('★ 설정 가격의 숫자 문자열은 기존처럼 청산·손절·익절에 쓰인다', () => {
+      for (const side of ['LONG', 'SHORT'] as const) {
+        for (const field of ['liquidationPrice', 'stopLoss', 'takeProfit'] as const) {
+          const hit = field === 'takeProfit'
+            ? (side === 'LONG' ? 101 : 99) : (side === 'LONG' ? 99 : 101);
+          const reason = field === 'liquidationPrice' ? 'LIQUIDATION' : field === 'stopLoss' ? 'SL' : 'TP';
+          eq(checkExitTrigger(fill(side, { [field]: String(hit) }), BAR), reason,
+            `${side} ${field}: 설정 가격과 봉 가격의 읽기 계약을 섞지 않는다`);
+        }
+        eq(checkExitTrigger(fill(side, {
+          liquidationPrice: '100', stopLoss: '100', takeProfit: '100',
+        }), BAR), 'LIQUIDATION', '동시에 닿으면 숫자 문자열에서도 청산을 먼저 본다');
+      }
+    });
+
+    test('★ 숫자로 바꿀 수 있어도 비숫자 봉은 체결 근거가 아니다', () => {
+      for (const side of ['LONG', 'SHORT'] as const) {
+        const hit = side === 'LONG' ? { liquidationPrice: 99 } : { liquidationPrice: 101 };
+        for (const value of [true, false, '99', '101', [99], {}, '0x1', Infinity, -Infinity]) {
+          for (const field of ['high', 'low'] as const) {
+            eq(checkExitTrigger(fill(side, hit), { ...BAR, [field]: value } as any), null,
+              `${side} ${field}=${String(value)}: 봉은 변환하지 않는다`);
+          }
+        }
+      }
     });
 
     test('★ 봉을 못 읽으면 아무것도 판정하지 않는다 — 모르는 봉으로 청산을 적지 않는다', () => {

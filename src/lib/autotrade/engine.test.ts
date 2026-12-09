@@ -21,6 +21,8 @@ import {
 } from './engine';
 import type { StrategyCondition } from '@/lib/strategies/types';
 import { INDICATOR_LABEL, OPERATOR_LABEL, chosenOperator } from '@/lib/strategies/types';
+import { readBotUserStrategy } from '../engine/paperAutomation';
+import { planEntry, DEFAULT_RUNNER } from '../engine/paperRunner';
 
 // ── 시계열 고정구 ────────────────────────────────────────────
 // 난수를 안 쓴다. 시험이 돌 때마다 다른 수가 나오면 빨간 줄을 재현할 수 없다.
@@ -735,7 +737,6 @@ export function runAutotradeEngineTests() {
   test('★ 다른 조건의 판정은 하나도 안 바뀐다', () => {
     const closes = rising();
     const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
-    // 비교 연산자는 `operator` 자리만 쓴다 — 건드리지 않았다
     eq(evaluateCondition(cond({ indicator: 'RSI', operator: '>=', value: 0 }), snap).verdict, 'PASS');
     eq(evaluateCondition(cond({ indicator: 'ATR', operator: '>=', value: 0 }), snap).verdict, 'PASS');
     eq(evaluateCondition(cond({ indicator: 'ATR' }), snap).verdict, 'UNSUPPORTED');
@@ -743,9 +744,127 @@ export function runAutotradeEngineTests() {
     const gcSig = evaluateCondition(cond({ indicator: 'MACD', signal:   'golden_cross' }), snap);
     const gcOp  = evaluateCondition(cond({ indicator: 'MACD', operator: 'golden_cross' }), snap);
     eq(gcSig.verdict, gcOp.verdict);
-    // Volume 에 엉뚱한 연산자를 넣은 조건의 판정도 전과 같다 (넓히지 않았다)
+    // **이 한 줄은 바뀌었다.** 전에는 `평균 대비 ≥ 1.5배` 로 판정했다 —
+    // 「엉뚱한 연산자」라고 적어 두고도 판정을 내 주던 자리다. 그 판정이
+    // `pass=true` 였고, 사용자가 적지 않은 근거로 진입이 열렸다.
+    // 이 시험(#926)의 주장은 "내 변경이 여기까지 번지지 않았다"였고 그건
+    // 그대로 맞다. 여기를 바꾼 것은 ③ 의 변경이다 — 아래 묶음이 그
+    // 판정을 전부 고정한다.
     const volGc = evaluateCondition(cond({ indicator: 'Volume', signal: 'golden_cross' }), surge164());
-    eq(volGc.expected, '평균 대비 ≥ 1.5배');
+    eq(volGc.verdict, 'UNSUPPORTED');
+  });
+
+  // ══ ③ 고른 자리가 판정을 바꾸지 않는다 ══
+  //
+  // `chosenOperator` 가 정본인데 분기 33곳이 `cond.operator` 를 직접
+  // 읽어서, 같은 전략이 **어느 칸에 넣었는지에 따라 반대로** 판정됐다.
+  // 네 지표는 그 틈에서 `pass=true` 를 냈다 — 모르는 조건이 통과였다.
+  //
+  // 아래 시험이 지키는 것은 "두 칸이 같은 답을 낸다"다. 어느 쪽이
+  // 옳은지는 각 지표의 분기가 이미 정해 뒀고, 이 시험은 그 판정을
+  // 베끼지 않고 **두 모양을 서로 비교한다** — 기대값을 손으로 적으면
+  // 분기가 바뀔 때 시험만 남아 거짓이 된다.
+  test('★ 저장된 연산자의 뜻이 PAPER 진입 계획까지 유지된다', () => {
+    const bars = rising(200).map((close, i) => ({
+      openTime: 1_700_000_000_000 + i * 60_000,
+      open: close - 0.1, high: close * 1.01, low: close * 0.99,
+      close, volume: 1000 + (i % 7) * 50,
+    }));
+    const run = (condition: StrategyCondition, action: 'buy' | 'sell') => {
+      const configured = readBotUserStrategy({ userStrategy: {
+        name: '연산자 저장 경로 시험', action, conditions: [condition], stopLossPct: 2,
+      } });
+      eq(configured.bad, null, '설정 읽기에서 별도 조건으로 바뀌었다');
+      return planEntry({
+        symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '', trend: 'uptrend',
+        view: null, bars, markPrice: bars[bars.length - 1].close,
+        availableUsd: 1000, openCount: 0, signal: 'user-strategy',
+        userStrategy: configured.spec, nowMs: 1_700_003_600_000,
+        cfg: { ...DEFAULT_RUNNER, takeProfitPct: 0 },
+      });
+    };
+    for (const action of ['buy', 'sell'] as const) {
+      for (const indicator of ['EMA', 'SMA'] as const) {
+        eq(run(cond({ indicator, signal: 'golden_cross', period: 20 }), action).kind,
+          'NONE', `${indicator}: 지원하지 않는 교차로 ${action} 진입 계획이 생겼다`);
+      }
+      for (const condition of [
+        cond({ indicator: 'RSI', signal: '>=', value: 50 }),
+        cond({ indicator: 'RSI', operator: '>=', value: 50 }),
+        cond({ indicator: 'EMA', operator: '>', period: 20 }),
+      ]) {
+        const plan = run(condition, action);
+        assert(plan.kind === 'OPEN', '고른 정상 비교 조건이 진입 계획에 닿지 않았다');
+        if (plan.kind === 'OPEN') eq(plan.side, action === 'buy' ? 'LONG' : 'SHORT');
+      }
+    }
+  });
+
+  const CROSS_UNUSABLE = ['RSI', 'EMA', 'SMA', 'BB', 'ATR', 'Volume', 'PriceChange'] as const;
+
+  test('★ 교차를 쓸 수 없는 지표: signal 칸도 operator 칸과 같은 답을 낸다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    for (const indicator of CROSS_UNUSABLE) {
+      const bySignal   = evaluateCondition(cond({ indicator, signal:   'golden_cross', value: 30, period: 20 }), snap);
+      const byOperator = evaluateCondition(cond({ indicator, operator: 'golden_cross' as any, value: 30, period: 20 }), snap);
+      eq(bySignal.verdict, byOperator.verdict, `${indicator}: 칸에 따라 판정이 갈린다`);
+      eq(bySignal.note,    byOperator.note,    `${indicator}: 칸에 따라 설명이 갈린다`);
+    }
+  });
+
+  test('★ 쓸 수 없는 교차는 통과가 아니다 — 모르는 조건은 영원히 안 걸린다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    for (const indicator of CROSS_UNUSABLE) {
+      const r = evaluateCondition(cond({ indicator, signal: 'golden_cross', value: 30, period: 20 }), snap);
+      eq(r.verdict, 'UNSUPPORTED', `${indicator}: 쓸 수 없는 교차를 판정했다`);
+      eq(r.pass, false, `${indicator}: 쓸 수 없는 교차가 통과했다`);
+    }
+    // 거래량은 1.64배짜리 봉에서도 통과가 아니다 (기본값 1.5배로 새지 않는다)
+    const vol = evaluateCondition(cond({ indicator: 'Volume', signal: 'golden_cross' }), surge164());
+    eq(vol.verdict, 'UNSUPPORTED');
+    eq(vol.pass, false);
+  });
+
+  test('★ signal 칸에 넣은 비교 연산자가 버려지지 않는다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    // 전에는 signal 칸의 `>=` 가 버려지고 안 고른 기본값 `≤` 로 계산됐다
+    for (const op of ['>=', '>', '<=', '<'] as const) {
+      const bySignal   = evaluateCondition(cond({ indicator: 'RSI', signal:   op, value: 50 }), snap);
+      const byOperator = evaluateCondition(cond({ indicator: 'RSI', operator: op as any, value: 50 }), snap);
+      eq(bySignal.verdict, byOperator.verdict, `RSI ${op}: 칸에 따라 판정이 갈린다`);
+    }
+    // EMA 의 `cross_above` 처럼 그 지표가 **쓸 수 있는** 값은 그대로 쓰인다
+    const emaSig = evaluateCondition(cond({ indicator: 'EMA', signal:   'cross_above', period: 20 }), snap);
+    const emaOp  = evaluateCondition(cond({ indicator: 'EMA', operator: 'cross_above' as any, period: 20 }), snap);
+    eq(emaSig.verdict, emaOp.verdict);
+    assert(emaSig.verdict !== 'UNSUPPORTED', '쓸 수 있는 값을 막았다');
+  });
+
+  test('★ 둘 다 안 고르면 예전 기본값 그대로다 — 조이지 않았다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    // 빈 문자열도 "안 고름"이다 (`chosenOperator` 가 그렇게 정했다)
+    for (const bare of [{}, { signal: '' }, { operator: '' as any }, { signal: '', operator: '' as any }]) {
+      eq(evaluateCondition(cond({ indicator: 'RSI', value: 30, ...bare }), snap).verdict, 'FAIL');
+      eq(evaluateCondition(cond({ indicator: 'EMA', period: 20, ...bare }), snap).verdict, 'PASS');
+      eq(evaluateCondition(cond({ indicator: 'Volume', ...bare }), surge164()).verdict, 'PASS');
+    }
+  });
+
+  test('교차를 쓸 수 있는 네 지표는 두 칸 다 전과 같다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    for (const indicator of ['MA_Cross', 'MACD', 'Stochastic', 'Ichimoku'] as const) {
+      for (const op of ['golden_cross', 'dead_cross'] as const) {
+        const a = evaluateCondition(cond({ indicator, signal: op }), snap);
+        const b = evaluateCondition(cond({ indicator, operator: op as any }), snap);
+        eq(a.verdict, b.verdict, `${indicator} ${op}`);
+        eq(a.pass, b.pass, `${indicator} ${op}`);
+      }
+    }
   });
 
 }
