@@ -551,6 +551,34 @@ export function runUserStrategySignalTests() {
     eq(refuse.stopPrice, undefined);
   });
 
+  test('★ 퍼센트 상한을 지어내지 않고 계산된 보호가의 유한성을 본다', () => {
+    const wideShort = userStrategySignal({
+      spec: buyRsi({ action: 'sell', stopLossPct: 150, takeProfitPct: 5 }),
+      bars: BARS, markPrice: 100,
+    });
+    eq(wideShort.side, 'SHORT');
+    eq(wideShort.stopPrice, 250);
+    eq(wideShort.takeProfit, 95);
+    const wideLong = userStrategySignal({
+      spec: buyRsi({ stopLossPct: 2, takeProfitPct: 150 }), bars: BARS, markPrice: 100,
+    });
+    eq(wideLong.side, 'LONG');
+    eq(wideLong.stopPrice, 98);
+    eq(wideLong.takeProfit, 250);
+    for (const [action, tp, field] of [
+      ['buy', 5, '익절'], ['sell', undefined, '손절'],
+    ] as const) {
+      const overflow = userStrategySignal({
+        spec: buyRsi({ action, stopLossPct: 2, takeProfitPct: tp }),
+        bars: BARS, markPrice: Number.MAX_VALUE,
+      });
+      eq(overflow.side, null, '유한한 입력의 계산 결과가 Infinity인데 신호가 생겼다');
+      eq(overflow.stopPrice, undefined);
+      eq(overflow.takeProfit, undefined);
+      assert(overflow.reason.includes(field), '계산할 수 없는 보호가의 종류를 알려야 한다');
+    }
+  });
+
   test('★ planEntry 까지 — 가격이 아닌 보호가가 OPEN 으로 나가지 않는다', () => {
     const run = (action: 'buy' | 'sell', sl: number, tp?: number) => planEntry({
       symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '',
