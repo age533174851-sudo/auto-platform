@@ -119,4 +119,120 @@ export function runDataLocationTests() {
       assert(it.label.trim().length > 0, it.id);
     }
   });
+
+  // ── 그 브라우저 저장소가 깨졌을 때 ───────────────────────
+  //
+  // 위에서 확인한 경로의 끝이 `store.ts: window.localStorage` 다. 저장소는
+  // **브라우저가 들고 있는 JSON** 이라 예전 스키마·반쯤 쓰인 값·다른 탭이
+  // 덮어쓴 값이 들어올 수 있고, 쓰기는 용량이 차면 던진다. 아래 값은
+  // 2026-12-09 에 `store.ts` 를 가짜 `localStorage` 로 **직접 돌려서** 잰
+  // 것이다.
+
+  const KEY = 'tg_user_strategies_v1';
+
+  /** 가짜 `window.localStorage` 를 끼우고 돌린 뒤 **반드시 되돌린다** */
+  function withStore<T>(
+    rows: unknown,
+    body: (api: any, ctl: { failWrite: boolean; read: () => any[] }) => T,
+    startFailing = false,
+  ): T {
+    const g = globalThis as any;
+    const had = 'window' in g;
+    const prev = g.window;
+    const cell: Record<string, string> = {};
+    if (rows !== undefined) cell[KEY] = JSON.stringify(rows);
+    const ctl = { failWrite: startFailing, read: () => JSON.parse(cell[KEY] ?? '[]') };
+    g.window = {
+      localStorage: {
+        getItem: (k: string) => (k in cell ? cell[k] : null),
+        setItem: (k: string, v: string) => {
+          if (ctl.failWrite) throw new Error('QuotaExceededError');
+          cell[k] = v;
+        },
+        removeItem: (k: string) => { delete cell[k]; },
+      },
+    };
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const api = require('../strategies/store');
+      return body(api, ctl);
+    } finally {
+      if (had) g.window = prev; else delete g.window;
+    }
+  }
+
+  const THREE = [
+    { id: 'a', name: 'a', updatedAt: 1000, createdAt: 0, enabled: true },
+    { id: 'b', name: 'b', updatedAt: 2000, createdAt: 0, enabled: true },
+    { id: 'c', name: 'c', updatedAt: 3000, createdAt: 0, enabled: true },
+  ];
+
+  test('★ 전략 목록이 저장소의 깨진 줄 하나에 죽지 않는다', () => {
+    // 고치기 전 실측: `null` 한 줄이면 `listStrategies()` 가
+    //   TypeError: Cannot read properties of null (reading 'updatedAt')
+    // 로 던졌다. `StrategyBuilderPage` 는 감싸지 않으므로 화면이 죽는다.
+    const bad: string[] = [];
+    for (const row of [null, 'x', 5, [], true, { name: '아이디 없음' }] as any[]) {
+      withStore([...THREE, row], (api) => {
+        let ids: string;
+        try { ids = api.listStrategies().map((s: any) => s.id).join(','); }
+        catch (e: any) { bad.push(`${JSON.stringify(row)}: 던졌다 (${e?.constructor?.name})`); return; }
+        if (ids !== 'c,b,a') bad.push(`${JSON.stringify(row)}: 목록이 ${ids}`);
+        const v = api.listStrategiesVerdict();
+        if (v.dropped !== 1) bad.push(`${JSON.stringify(row)}: dropped=${v.dropped}`);
+      });
+    }
+    eq(bad.join(' | '), '');
+  });
+
+  test('★ 대조군 — 멀쩡한 저장소는 그대로 최신순이고 뺀 줄 0이다', () => {
+    withStore(THREE, (api) => {
+      const v = api.listStrategiesVerdict();
+      eq(v.strategies.map((s: any) => s.id).join(','), 'c,b,a');
+      eq(v.dropped, 0);
+      eq(v.undated, 0);
+    });
+    // 저장소가 아예 없거나 배열이 아니어도 던지지 않는다
+    withStore(undefined, (api) => { eq(api.listStrategies().length, 0); });
+    withStore({ not: 'an array' } as any, (api) => { eq(api.listStrategies().length, 0); });
+  });
+
+  test('★ 수정 시각을 못 읽은 전략은 최신순에 끼우지 않고 센다', () => {
+    withStore([...THREE, { id: 'U', name: 'U', updatedAt: NaN, createdAt: 0 }], (api) => {
+      const v = api.listStrategiesVerdict();
+      eq(v.strategies.map((s: any) => s.id).join(','), 'c,b,a,U');
+      eq(v.undated, 1);
+      eq(v.dropped, 0);   // 모양은 전략이다 — 뺄 줄이 아니다
+    });
+  });
+
+  test('★ 저장이 실패했는데 저장됐다고 답하지 않는다', () => {
+    // 고치기 전 실측 (쓰기가 던지는 상태):
+    //   saveStrategy(...)         -> 저장된 객체를 돌려줬다. 목록에는 없다
+    //   toggleEnabled('a', false) -> {enabled:false} 를 돌려줬다.
+    //                                저장소에는 enabled: true 가 그대로
+    withStore(THREE, (api, ctl) => {
+      eq(api.saveStrategy({ id: 'd', name: 'd', updatedAt: 1, createdAt: 1 }), null);
+      eq(api.toggleEnabled('a', false), null);
+      eq(api.deleteStrategy('a'), false);
+      // 저장소는 손대지 않았다 — 거절이 곧 무변경이다
+      ctl.failWrite = false;
+      const after = api.listStrategies();
+      eq(after.map((s: any) => s.id).join(','), 'c,b,a');
+      eq(after.find((s: any) => s.id === 'a').enabled, true);
+    }, true);
+  });
+
+  test('★ 대조군 — 쓰기가 되면 예전과 똑같이 저장한다', () => {
+    withStore(THREE, (api) => {
+      const saved = api.saveStrategy({ id: 'd', name: 'd', updatedAt: 1, createdAt: 1 });
+      assert(saved != null, '저장이 null 이면 안 된다');
+      eq(api.listStrategies().some((s: any) => s.id === 'd'), true);
+      const off = api.toggleEnabled('a', false);
+      assert(off != null && off.enabled === false, JSON.stringify(off));
+      eq(api.listStrategies().find((s: any) => s.id === 'a').enabled, false);
+      eq(api.deleteStrategy('a'), true);
+      eq(api.listStrategies().some((s: any) => s.id === 'a'), false);
+    });
+  });
 }
