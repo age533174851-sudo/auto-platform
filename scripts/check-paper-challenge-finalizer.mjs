@@ -17,6 +17,7 @@
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { loadPlan } from './gen-migration-manifest.mjs';
+import { stripJsComments } from './lib/strip-comments.mjs';
 
 const MIG   = 'supabase/migrations/086_paper_challenge_finalizer.sql';
 const PREV  = 'supabase/migrations/085_paper_challenge_accounting.sql';
@@ -300,17 +301,38 @@ for (const [label, source, expected] of [
 
 // ── ⑧ 새 상태와 스윕이 실제로 배선됐는가 ──
 {
-  const store = read(STORE) ?? '';
+  // ── 여기서는 **TS 주석을 먼저 벗긴다** ──
+  //
+  //   이 블록만 원문 글자를 그대로 봤다. 위쪽 SQL 판정은 `strip`을 쓰는데
+  //   ⑧은 `read(...)`를 바로 `includes`/정규식에 넣었다. `ed00c1a4`에서
+  //   실제로 쟀다 (`scripts/test-finalizer-ts-comment-scope.mjs`가 같은 것을
+  //   잰다). 대조군: 원본 rc=0, 실제로 떼면 rc=1.
+  //
+  //     거짓 초록 — `paperStore.ts`에서 `CHALLENGE_NOT_RUNNING`을 **코드에서
+  //       떼고** `// …`로만 적어 두면 rc=0이었다. 그 상태가 바로 아래 적힌
+  //       고장이다 — 모르는 상태는 ERROR로 떨어져 정상 거절이 오류로 보고된다.
+  //     거짓 초록 — `paperDispatch.ts`도 같다(FAILED로 떨어진다).
+  //     거짓 초록 — 라우트의 `closePaperPosition`을 떼고 블록 주석에만 두면 rc=0.
+  //     거짓 초록 — 워커의 `api/paper/challenge-sweep` 경로도 같다.
+  //     거짓 빨강 — 라우트가 잔고를 **직접 건드리지 않는다고 주석에 적기만** 해도
+  //       "잔고나 원장을 직접 건드립니다"로 rc=1이었다. 그러면 사람은 규칙을
+  //       지키는 대신 주석을 지우는 쪽으로 배운다.
+  //
+  //   정본 하나(`scripts/lib/strip-comments.mjs`)를 쓴다. 판단을 검사기마다
+  //   복사해 두면 언젠가 한쪽만 고쳐진다.
+  const store = stripJsComments(read(STORE) ?? '');
   if (!store.includes('CHALLENGE_NOT_RUNNING')) {
     fail(`${STORE}이 CHALLENGE_NOT_RUNNING을 옮기지 않습니다`
       + ' — 모르는 상태는 ERROR로 떨어져 정상 거절이 오류로 보고됩니다');
   }
-  const disp = read(DISP) ?? '';
+  const disp = stripJsComments(read(DISP) ?? '');
   if (!disp.includes('CHALLENGE_NOT_RUNNING')) {
     fail(`${DISP}이 CHALLENGE_NOT_RUNNING을 옮기지 않습니다 — FAILED로 떨어집니다`);
   }
-  const route = read(ROUTE) ?? '';
-  if (!route) fail(`${ROUTE}이 없습니다 — 스윕을 부르는 경로가 없습니다`);
+  // 파일이 **있는가**는 원문으로 본다 — 주석을 벗긴 뒤의 공백과 섞지 않는다.
+  const routeRaw = read(ROUTE) ?? '';
+  if (!routeRaw) fail(`${ROUTE}이 없습니다 — 스윕을 부르는 경로가 없습니다`);
+  const route = stripJsComments(routeRaw);
   if (/from\('paper_accounts'\)[\s\S]{0,120}?update/i.test(route)
    || /from\('paper_challenge_cashflows'\)[\s\S]{0,120}?insert/i.test(route)) {
     fail(`${ROUTE}이 잔고나 원장을 직접 건드립니다 — 회계는 RPC만 지나야 합니다`);
@@ -318,12 +340,14 @@ for (const [label, source, expected] of [
   if (!/closePaperPosition/.test(route)) {
     fail(`${ROUTE}이 기존 청산 경로를 쓰지 않습니다`);
   }
-  const worker = read(WORKER) ?? '';
-  if (!challengeSweepWired(worker)) {
+  // `challengeSweepWired`는 TS AST로 본다 — AST는 이미 주석을 읽지 않으므로
+  // 원문을 그대로 넘긴다. 벗긴 글자를 넘기면 괜히 모양만 흔든다.
+  const workerRaw = read(WORKER) ?? '';
+  if (!challengeSweepWired(workerRaw)) {
     fail(`${WORKER}의 tick이 pollChallengeSweep을 부르지 않습니다`
       + ' — 만들어 놓고 배선을 안 한 상태입니다');
   }
-  if (!/api\/paper\/challenge-sweep/.test(worker)) {
+  if (!/api\/paper\/challenge-sweep/.test(stripJsComments(workerRaw))) {
     fail(`${WORKER}이 challenge-sweep 경로를 부르지 않습니다`);
   }
 }
