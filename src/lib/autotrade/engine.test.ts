@@ -911,6 +911,44 @@ export function runAutotradeEngineTests() {
     assert(bad.length === 0, bad.join('\n  '));
   });
 
+  test('MA 교차의 두 어휘가 상승·하락 및 저장 칸과 관계없이 같은 PAPER 계획을 만든다', () => {
+    for (const closes of [rising(200), falling(200)]) {
+      const bars = closes.map((close, i) => ({
+        openTime: 1_700_000_000_000 + i * 60_000,
+        open: close, high: close * 1.01, low: close * 0.99, close, volume: 1000,
+      }));
+      const snap = buildSnapshot(closes, bars.map(b => b.volume));
+      const golden = snap.ema20! > snap.ema60!;
+      const run = (condition: StrategyCondition, action: 'buy' | 'sell') => {
+        const configured = readBotUserStrategy({ userStrategy: {
+          name: 'MA 교차 저장 경로 회귀', action, conditions: [condition], stopLossPct: 2,
+        } });
+        eq(configured.bad, null);
+        return planEntry({
+          symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '', trend: 'uptrend',
+          view: null, bars, markPrice: bars[bars.length - 1].close,
+          availableUsd: 1000, openCount: 0, signal: 'user-strategy',
+          userStrategy: configured.spec, nowMs: bars[bars.length - 1].openTime + 60_000,
+          cfg: { ...DEFAULT_RUNNER, takeProfitPct: 0 },
+        });
+      };
+      for (const action of ['buy', 'sell'] as const) {
+        for (const [general, canonical, matches] of [
+          ['cross_above', 'golden_cross', golden],
+          ['cross_below', 'dead_cross', !golden],
+        ] as const) {
+          const expected = run(cond({ indicator: 'MA_Cross', signal: canonical }), action);
+          eq(expected.kind, matches ? 'OPEN' : 'NONE');
+          for (const field of ['operator', 'signal'] as const) {
+            const actual = run(cond({ indicator: 'MA_Cross', [field]: general }), action);
+            eq(JSON.stringify(actual), JSON.stringify(expected), `${action}/${general}/${field}`);
+            if (actual.kind === 'OPEN') eq(actual.side, action === 'buy' ? 'LONG' : 'SHORT');
+          }
+        }
+      }
+    }
+  });
+
   test('교차 어휘를 더해도 "안 골랐다" 관문은 그대로다', () => {
     const snap = buildSnapshot(rising(), vols());
     // 연산자를 **아예 안 고른** 것은 여전히 UNSUPPORTED 다. 동의어를

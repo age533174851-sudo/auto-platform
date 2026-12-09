@@ -239,18 +239,57 @@ export function userStrategySignal(i: {
 
   // 손절·익절은 **사용자가 적은 퍼센트 그대로** 가격으로 바꾼다.
   // `planEntry` 가 `stopPrice`·`takeProfit` 을 받아 그대로 쓴다.
-  const stopPrice = side === 'LONG'
+  //
+  // **퍼센트가 100 을 넘으면 그 결과는 가격이 아니다.** 빼는 방향(롱의
+  // 손절 · 숏의 익절)에서 기준가보다 큰 퍼센트는 0 이나 음수가 된다.
+  // 기준 SHA `0a8080eb` 코드에 기준가 100 으로 직접 돌려 본 값:
+  //
+  //   롱 손절 100%    -> stopPrice 0        숏 익절 100%    -> takeProfit 0
+  //   롱 손절 150%    -> stopPrice -50      숏 익절 150%    -> takeProfit -50
+  //   롱 손절 1000%   -> stopPrice -900     숏 익절 1000%   -> takeProfit -900
+  //
+  // 그 값을 그대로 넘기면 `planEntry` 는 폭을 `Math.abs(price - stop)` 로
+  // 재기 때문에 **OPEN** 을 돌려준다(같은 SHA 에서 실행 확인: 롱 손절
+  // 150% -> kind OPEN · stop -50). 그러면 음수 손절이 모의 장부에
+  // 적히고, 청산 판정의 정본(`exitRules.barPrice`)은 0·음수를 "없음"으로
+  // 읽으므로 그 포지션은 **무보호**다 — 사용자는 "손절 150%"를 보고
+  // 보호받는 줄 안다.
+  //
+  // 반올림 뒤를 본다. 같은 SHA 에서 손절 `99.999999999%` 는 toFixed(8)
+  // 이 0 으로 만들고, `99.99999999%` 는 1e-8 로 남는다 — 경계는 퍼센트가
+  // 아니라 **넘기는 값**에 있다.
+  //
+  // **사용자가 적은 값을 대신 낮추지 않는다**(`CLAUDE.md`). 들어가지 않고
+  // 왜인지 적는다 — 고쳐야 하는 것은 전략에 적힌 숫자다.
+  const rawStop = side === 'LONG'
     ? price * (1 - stopPct / 100)
     : price * (1 + stopPct / 100);
-  const takeProfit = tpPct == null ? undefined
+  const rawTp = tpPct == null ? undefined
     : (side === 'LONG' ? price * (1 + tpPct / 100) : price * (1 - tpPct / 100));
+
+  // 양수 판정은 이 파일의 정본(`positiveNumber`)을 그대로 쓴다 — 같은
+  // 판정을 또 적으면 언젠가 둘이 갈린다.
+  const stopPrice = positiveNumber(Number(rawStop.toFixed(8)));
+  if (stopPrice == null) {
+    return { side: null,
+      reason: `'${name}' 의 손절 ${stopPct}% 는 기준가 ${price} 에서 손절가 `
+            + `${Number(rawStop.toFixed(8))} 가 됩니다 — 가격이 아니어서 진입하지 않습니다.`
+            + ' 전략의 손절(%)을 고쳐 주세요 — 대신 낮추지 않습니다' + trimNote };
+  }
+  const takeProfit = rawTp === undefined ? undefined : positiveNumber(Number(rawTp.toFixed(8)));
+  if (rawTp !== undefined && takeProfit == null) {
+    return { side: null,
+      reason: `'${name}' 의 익절 ${tpPct}% 는 기준가 ${price} 에서 익절가 `
+            + `${Number(rawTp.toFixed(8))} 가 됩니다 — 가격이 아니어서 진입하지 않습니다.`
+            + ' 전략의 익절(%)을 고쳐 주세요 — 대신 낮추지 않습니다' + trimNote };
+  }
 
   return {
     side,
     reason: `'${name}' 조건 ${ev.passCount}/${ev.details.length} 충족 — ${side}`
           + ` (손절 ${stopPct}%${tpPct == null ? '' : ` · 익절 ${tpPct}%`})`
           + trimNote,
-    stopPrice: Number(stopPrice.toFixed(8)),
-    ...(takeProfit == null ? {} : { takeProfit: Number(takeProfit.toFixed(8)) }),
+    stopPrice,
+    ...(takeProfit == null ? {} : { takeProfit }),
   };
 }
