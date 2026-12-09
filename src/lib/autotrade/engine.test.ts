@@ -21,6 +21,8 @@ import {
 } from './engine';
 import type { StrategyCondition } from '@/lib/strategies/types';
 import { INDICATOR_LABEL, OPERATOR_LABEL, chosenOperator } from '@/lib/strategies/types';
+import { readBotUserStrategy } from '../engine/paperAutomation';
+import { planEntry, DEFAULT_RUNNER } from '../engine/paperRunner';
 
 // ── 시계열 고정구 ────────────────────────────────────────────
 // 난수를 안 쓴다. 시험이 돌 때마다 다른 수가 나오면 빨간 줄을 재현할 수 없다.
@@ -762,6 +764,42 @@ export function runAutotradeEngineTests() {
   // 옳은지는 각 지표의 분기가 이미 정해 뒀고, 이 시험은 그 판정을
   // 베끼지 않고 **두 모양을 서로 비교한다** — 기대값을 손으로 적으면
   // 분기가 바뀔 때 시험만 남아 거짓이 된다.
+  test('★ 저장된 연산자의 뜻이 PAPER 진입 계획까지 유지된다', () => {
+    const bars = rising(200).map((close, i) => ({
+      openTime: 1_700_000_000_000 + i * 60_000,
+      open: close - 0.1, high: close * 1.01, low: close * 0.99,
+      close, volume: 1000 + (i % 7) * 50,
+    }));
+    const run = (condition: StrategyCondition, action: 'buy' | 'sell') => {
+      const configured = readBotUserStrategy({ userStrategy: {
+        name: '연산자 저장 경로 시험', action, conditions: [condition], stopLossPct: 2,
+      } });
+      eq(configured.bad, null, '설정 읽기에서 별도 조건으로 바뀌었다');
+      return planEntry({
+        symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '', trend: 'uptrend',
+        view: null, bars, markPrice: bars[bars.length - 1].close,
+        availableUsd: 1000, openCount: 0, signal: 'user-strategy',
+        userStrategy: configured.spec, nowMs: 1_700_003_600_000,
+        cfg: { ...DEFAULT_RUNNER, takeProfitPct: 0 },
+      });
+    };
+    for (const action of ['buy', 'sell'] as const) {
+      for (const indicator of ['EMA', 'SMA'] as const) {
+        eq(run(cond({ indicator, signal: 'golden_cross', period: 20 }), action).kind,
+          'NONE', `${indicator}: 지원하지 않는 교차로 ${action} 진입 계획이 생겼다`);
+      }
+      for (const condition of [
+        cond({ indicator: 'RSI', signal: '>=', value: 50 }),
+        cond({ indicator: 'RSI', operator: '>=', value: 50 }),
+        cond({ indicator: 'EMA', operator: '>', period: 20 }),
+      ]) {
+        const plan = run(condition, action);
+        assert(plan.kind === 'OPEN', '고른 정상 비교 조건이 진입 계획에 닿지 않았다');
+        if (plan.kind === 'OPEN') eq(plan.side, action === 'buy' ? 'LONG' : 'SHORT');
+      }
+    }
+  });
+
   const CROSS_UNUSABLE = ['RSI', 'EMA', 'SMA', 'BB', 'ATR', 'Volume', 'PriceChange'] as const;
 
   test('★ 교차를 쓸 수 없는 지표: signal 칸도 operator 칸과 같은 답을 낸다', () => {

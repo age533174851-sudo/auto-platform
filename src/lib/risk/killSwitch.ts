@@ -621,7 +621,9 @@ export async function executeKillActions(
     };
     await logKillEvent(sb, userId, connectionId, {
       reason: `${plan.code} — ${plan.reason}`,
-      equity: 0, drawdownPct: 0, action: 'CANCEL_ALL', mode: modeLbl });
+      // `D` 분기와 같다 — 이 단계도 자산을 읽지 않는다. `0`은 "계좌가
+      // 비었다"이고, 사실은 `null`(모름)이다.
+      equity: null, drawdownPct: null, action: 'CANCEL_ALL', mode: modeLbl });
   }
 
   return out;
