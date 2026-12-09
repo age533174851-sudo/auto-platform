@@ -3,9 +3,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { T } from '@/lib/constants';
 import { Brain, TrendingUp, TrendingDown, Check, RefreshCw } from 'lucide-react';
-import { buildLearningMatrix, saveLearning, extractInsights, auditToLearnedTrades, type LearnedTrade } from '@/lib/autotrade/learning';
+import { buildLearningMatrix, saveLearning, extractInsights, learningInput, MIN_LEARNING_TRADES, type LearningInput } from '@/lib/autotrade/learning';
 import { loadAudit } from '@/lib/autotrade/auditLog';
-import { ordersToClosedTrades } from '@/lib/autotrade/retrospect';
 import { notifySuccess } from '@/lib/notify/center';
 
 const REGIMES = [
@@ -20,42 +19,30 @@ const FAMS = [
   { key: 'scalp', label: 'Scalp' }, { key: 'dca', label: 'DCA' },
 ] as const;
 
-// 데모 학습 데이터: 횡보장 Trend 손실, 상승장 Trend 성공 등 (실배포 시 감사로그로 대체)
-function demoTrades(): LearnedTrade[] {
-  const out: LearnedTrade[] = [];
-  const add = (regime: any, family: any, wins: number, losses: number, avgWin: number, avgLoss: number) => {
-    for (let i = 0; i < wins; i++) out.push({ regime, family, win: true, pnl: avgWin });
-    for (let i = 0; i < losses; i++) out.push({ regime, family, win: false, pnl: -avgLoss });
-  };
-  add('RANGE', 'trend', 2, 6, 80000, 100000);      // 횡보 Trend 실패 (승률 25%)
-  add('RANGE', 'grid', 7, 3, 60000, 50000);        // 횡보 Grid 성공 (70%)
-  add('TREND_UP', 'trend', 8, 2, 150000, 80000);   // 상승 Trend 성공 (80%)
-  add('TREND_UP', 'meanrev', 3, 5, 50000, 90000);  // 상승 MeanRev 실패 (37%)
-  return out;
-}
-
 export default function LearningPanel() {
   const [matrix, setMatrix] = useState<any>({});
   const [applied, setApplied] = useState(false);
 
-  const trades = useMemo(() => {
-    // 실제 감사로그+주문 우선, 없으면 데모
+  // **모자라면 지어내지 않는다.** 예전에는 실제 매매가 5건 미만이면 데모
+  // 거래를 넣었고, 「반영」을 누르면 그 지어낸 표가 Tactical 비중에 곱해졌다.
+  // 판정은 `learningInput` 한 곳이다.
+  const input = useMemo<LearningInput>(() => {
     try {
       const raw = localStorage.getItem('tg_paper_account_v1');
       const orders = raw ? JSON.parse(raw)?.orders : null;
-      if (Array.isArray(orders) && orders.length >= 5) {
-        const learned = auditToLearnedTrades(loadAudit() as any, ordersToClosedTrades(orders));
-        if (learned.length >= 5) return learned;
-      }
-    } catch {}
-    return demoTrades();
+      return learningInput(orders, loadAudit() as any);
+    } catch {
+      return learningInput(null, []);
+    }
   }, []);
+  const trades = input.trades;
 
   useEffect(() => { setMatrix(buildLearningMatrix(trades)); }, [trades]);
 
   const insights = useMemo(() => extractInsights(matrix), [matrix]);
 
   const apply = () => {
+    if (!input.canApply) return;
     saveLearning(matrix);
     setApplied(true);
     notifySuccess('학습 적용됨', 'AI Tactical 비중에 반영되었어요');
@@ -123,9 +110,11 @@ export default function LearningPanel() {
         </table>
       </div>
 
-      <button onClick={apply}
-        style={{ width: '100%', minHeight: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 7, background: `linear-gradient(135deg,#8B5CF6,#6D28D9)`, color: '#fff', border: 'none', borderRadius: 12, fontWeight: 800, fontSize: 13, cursor: 'pointer' }}>
-        {applied ? <><Check size={15} /> 적용됨</> : <><RefreshCw size={15} /> 학습을 Tactical에 반영</>}
+      <button onClick={apply} disabled={!input.canApply}
+        style={{ width: '100%', minHeight: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 7, background: input.canApply ? `linear-gradient(135deg,#8B5CF6,#6D28D9)` : T.alt, color: input.canApply ? '#fff' : T.muted, border: 'none', borderRadius: 12, fontWeight: 800, fontSize: 13, cursor: input.canApply ? 'pointer' : 'not-allowed' }}>
+        {!input.canApply
+          ? <>학습할 매매 부족 (국면이 기록된 청산 {MIN_LEARNING_TRADES}건 이상 필요)</>
+          : applied ? <><Check size={15} /> 적용됨</> : <><RefreshCw size={15} /> 학습을 Tactical에 반영</>}
       </button>
 
       <div style={{ color: T.muted, fontSize: 10, lineHeight: 1.5, marginTop: 10 }}>
