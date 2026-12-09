@@ -106,7 +106,14 @@ async function upsertComment(number, body) {
 
 async function main() {
   const dir = loadJudge();
-  const { rebaseVerdict, rebaseComment } = await import(`file://${join(dir, 'autoRebase.js')}`);
+  const { rebaseVerdict, rebaseComment, needsMoreFacts } =
+    await import(`file://${join(dir, 'autoRebase.js')}`);
+  // 판정기에서 이 함수를 못 찾으면 **추측하지 않고 멈춘다.** 낡은 컴파일
+  // 결과를 쓰면 러너가 조용히 아무것도 안 하는 쪽으로 기울 수 있다.
+  if (typeof needsMoreFacts !== 'function') {
+    console.error('판정기에서 needsMoreFacts 를 찾지 못했습니다 — 판정과 러너가 어긋났습니다');
+    process.exit(1);
+  }
 
   const repoInfo = await api(`/repos/${REPO}`);
   if (!repoInfo.ok) { console.error('저장소 정보를 읽지 못했습니다'); process.exit(1); }
@@ -173,8 +180,24 @@ async function main() {
       baseRef: brief.base?.ref ?? '', behindBy: null, cleanRebase: null,
       baseRequiresUpToDate,
     }, DEFAULT_BRANCH);
-    if (pre.action === 'SKIP' && !pre.reason.includes('재배치를 시도해')
-      && !pre.reason.includes('뒤처졌는지')) {
+    // ★ 이 자리가 **판정 이유 문장의 부분일치**였다:
+    //
+    //     if (pre.action === 'SKIP' && !pre.reason.includes('재배치를 시도해')
+    //       && !pre.reason.includes('뒤처졌는지')) continue;
+    //
+    //   돌려서 확인한 값 — 지금은 다섯 경우 전부 맞게 분류된다. 그런데
+    //   이유 문장의 낱말만 바꾸면(판정은 그대로) 반드시 계속해야 하는
+    //   경우가 "건너뜀"으로 뒤집힌다:
+    //
+    //     원문                              계속
+    //     "뒤처졌는지" → "뒤처진 정도를"      건너뜀 ← 조용히 멈춘다
+    //     "뒤처진 커밋 수를 읽지 못했습니다"   건너뜀 ← 조용히 멈춘다
+    //
+    //   그러면 이 워크플로는 아무것도 재배치하지 않고 아무 데도 안 남는다
+    //   — 이 파일 머리말이 적은 그 상태다. 그래서 판정이 **구조화된 신호**
+    //   (`needs`)를 주고 여기서는 그것만 읽는다. 이유 문장은 사람이 읽는
+    //   글이고 계약이 아니다.
+    if (pre.action === 'SKIP' && !needsMoreFacts(pre)) {
       console.log(`#${brief.number} 건너뜀 — ${pre.reason}`);
       continue;
     }
