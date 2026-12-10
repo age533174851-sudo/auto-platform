@@ -41,6 +41,7 @@ import {
 import {
   makeIntent, closePlanOf, executionQuantityOf,
   type QuantityIntent,
+  orderCostCell,
 } from '@/lib/ui/quantityIntent';
 import { canDo, intentOf } from '@/lib/auth/tradingCapability';
 import { progressOf, shouldRefresh, type ProgressView } from '@/lib/engine/orderProgress';
@@ -668,6 +669,10 @@ export const OrderFormPanel = memo(function OrderFormPanel({
   // 가격이 없음) 가격이 0이면 명목가가 0이 되고, 화면에는 '비용 0.00'이
   // 뜬다. 그건 "공짜"로 읽히지만 사실은 **모른다**이다.
   const costKnown = Number.isFinite(baseQty) && unitPx > 0;
+  // 비용 칸에 무엇을 적을지는 **한 곳**에서 정한다. 예전에는 패널 두 줄과
+  // 확인창이 각자 판정해서, 같은 화면에서 패널은 '확인 불가'인데 확인창은
+  // '증거금 약 0.00 USDT'가 떴다.
+  const costCell = orderCostCell(margin, costKnown);
 
   // ── 이 모드로 주문할 연결이 정해졌는가 ──
   //
@@ -1094,7 +1099,11 @@ export const OrderFormPanel = memo(function OrderFormPanel({
           // 못 구한 것을 0으로 적지 않는다. 0은 '안 잃는다'는 뜻이 된다.
           `예상 최대 손실  ${lp.loss != null ? `${fmtPrice(lp.loss)} USDT` : '계산 불가'}`
             + (lp.lossPctOfEquity != null ? ` · 계좌의 ${lp.lossPctOfEquity.toFixed(2)}%` : ''),
-          `증거금    약 ${fmtPrice(margin)} USDT`,
+          // 바로 아래 줄이 "실제 자금이 사용됩니다"다. 그 위에 '0.00'을
+          // 적으면 공짜로 읽힌다 — 손실·청산거리와 같은 말로 적는다.
+          costCell.kind === 'amount'
+            ? `증거금    약 ${fmtPrice(costCell.usd)} USDT`
+            : costCell.kind === 'unknown' ? '증거금    확인 불가' : '증거금    —',
           liqOk ? `청산 거리  약 ${liqPct.toFixed(1)}%${liqIsActual ? ' (거래소 값)' : ''}` : '청산 거리  확인 불가',
           '',
           real ? '실제 자금이 사용됩니다. 되돌릴 수 없습니다.' : '가상 자금입니다.',
@@ -2206,8 +2215,9 @@ export const OrderFormPanel = memo(function OrderFormPanel({
           </span>
           {/* **못 읽은 것을 0으로 적지 않는다.** '비용 0.00'은 공짜로
               읽히지만 실제로는 가격이나 수량을 못 읽은 상태다. */}
-          <span style={{ color: costKnown ? C.dim : C.warn }}>
-            비용 {!costKnown ? '확인 불가' : margin > 0 ? fmtPrice(margin) : '—'}
+          <span style={{ color: costCell.kind === 'unknown' ? C.warn : C.dim }}>
+            비용 {costCell.kind === 'unknown' ? '확인 불가'
+                  : costCell.kind === 'amount' ? fmtPrice(costCell.usd) : '—'}
           </span>
         </div>
       ) : (
@@ -2215,8 +2225,9 @@ export const OrderFormPanel = memo(function OrderFormPanel({
           <Kv k="최대 주문" v={maxOpenUsd == null ? '확인 불가' : `${fmtPrice(maxOpenUsd)} USDT`}
               warn={maxOpenUsd == null}/>
           <Kv k="비용(증거금)"
-              v={!costKnown ? '확인 불가' : margin > 0 ? `${fmtPrice(margin)} USDT` : '—'}
-              warn={!costKnown}/>
+              v={costCell.kind === 'unknown' ? '확인 불가'
+                 : costCell.kind === 'amount' ? `${fmtPrice(costCell.usd)} USDT` : '—'}
+              warn={costCell.kind === 'unknown'}/>
           <Kv k="명목가" v={notional > 0 ? `${fmtPrice(notional)} USDT` : '—'}/>
         </div>
       )}

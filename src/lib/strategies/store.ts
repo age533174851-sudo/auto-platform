@@ -25,11 +25,41 @@ export function listStrategies(): UserStrategy[] {
   return readAll().sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-export function saveStrategy(s: UserStrategy): UserStrategy {
+export interface SaveOptions {
+  /**
+   * `updatedAt` 을 **지금 시각으로 다시 찍지 않는다.**
+   *
+   * 서버에서 내려받은 전략에 쓴다. 예전에는 `pullStrategies` 가 그냥
+   * `saveStrategy(r)` 를 불렀고, 그래서 서버가 준 시각이 **이 브라우저의
+   * 지금 시각으로 덮였다**(실측: 차이 96,175,285,850ms). 그러면 다음
+   * 기기에서 `updatedAt` 을 비교할 때 "서버가 더 새롭다"가 거짓이 되어
+   * **서버의 더 새 변경이 조용히 안 내려온다.**
+   */
+  keepUpdatedAt?: boolean;
+}
+
+/**
+ * 전략 하나를 저장한다.
+ *
+ * 기본은 `updatedAt` 을 지금으로 찍는다 — 사용자가 직접 고친 것이기
+ * 때문이다. `keepUpdatedAt` 은 그 반대로, 남이 적은 시각을 그대로 둔다.
+ *
+ * `keepUpdatedAt` 인데 `updatedAt` 이 유한한 수가 아니면 **아무것도 쓰지
+ * 않고 `null` 을 돌려준다.** 모르는 시각을 지금으로 지어내면 그 전략이
+ * "방금 고친 것"이 되어 다른 기기의 진짜 변경을 이긴다.
+ */
+export function saveStrategy(s: UserStrategy, opts?: SaveOptions): UserStrategy | null {
   const list = readAll();
   const idx = list.findIndex(x => x.id === s.id);
   const now = Date.now();
-  const updated = { ...s, updatedAt: now };
+  let updated: UserStrategy;
+  if (opts?.keepUpdatedAt) {
+    const at = Number(s?.updatedAt);
+    if (!Number.isFinite(at)) return null;
+    updated = { ...s, updatedAt: at };
+  } else {
+    updated = { ...s, updatedAt: now };
+  }
   if (idx >= 0) list[idx] = updated;
   else          list.push({ ...updated, createdAt: updated.createdAt || now });
   writeAll(list);

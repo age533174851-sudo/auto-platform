@@ -126,6 +126,145 @@ export function attribute(
   return { symbol, market, attributed, exchangeQty, unattributed, matched, note };
 }
 
+// ── 거래소 수량 읽기 ────────────────────────────────────
+
+/**
+ * **거래소가 돌려준 포지션 목록을 종목별 수량으로 읽는다.**
+ *
+ * 왜 이 판정이 여기 있어야 하나 — 2026-12-05 실측
+ * ────────────────────────────────────────────────
+ * `binanceFutures.getFuturesPositions`는 **읽을 수 없는 행을 버리지 않고**
+ * `amount`를 `NaN`으로 남긴다. 그 파일 주석이 이유를 적어 뒀다:
+ *
+ *     ★ 읽을 수 없는 행은 **버리지 않는다.** 버리면 다시 "포지션 없음"이
+ *       된다. `amount`를 `NaN`으로 남겨 `closeAllPositions`·
+ *       `openPositionOf`가 **'있다·모른다'**로 읽게 한다.
+ *
+ * 즉 `NaN`은 고장이 아니라 **약속된 "있다·모른다" 신호**다. 그런데
+ * `/api/strategies/ledger`는 그 신호를 이렇게 접고 있었다:
+ *
+ *     exchangeQty.set(`USDT_FUTURES|${p.symbol}`, Number(p.amount) || 0);
+ *
+ * 경계가 셋째 호출자를 위해 고쳐지지 않은 것이다. 실측 결과:
+ *
+ *  · 장부 0.5 · 거래소 `NaN` → `거래소 수량 0` →
+ *    **"장부가 0.5 더 많습니다 — 강제 청산이나 수동 종료가 있었을 수
+ *    있습니다"** — 못 읽은 것을 근거로 강제 청산을 추정한다
+ *  · 장부 없음 · 거래소 `NaN` → `matched: true` →
+ *    **"장부와 거래소가 일치합니다"** — 거래소 증거 없이 PASS 를 적는다
+ *  · `amount: ''` · `amount` 필드 누락(API 필드명 변경이 이 모양이다)도
+ *    같은 길로 0 이 된다
+ *
+ * `attribute`는 **이미 `exchangeQty === null`을 올바르게 처리한다** —
+ * 호출부가 그 분기에 닿기 전에 눌러 버렸던 것이다.
+ *
+ * ★ 문자열 수량을 여기서 다시 파싱하지 않는다. 경계(`qtyEvidence`)가
+ *   엄격 파서를 이미 갖고 있고, 두 벌이 되면 언젠가 갈린다. 이 계약은
+ *   **"유한한 number 만 수량"** 이다 — 그 밖은 전부 모름이다.
+ */
+export interface ExchangeQtyRead {
+  /** `"<market>|<symbol>"` → 수량. **값이 `null`이면 "그 종목은 있는데 수량을 못 읽었다"** */
+  byPair: Map<string, number | null>;
+  /** 수량을 못 읽은 행 수. **목록 자체를 못 읽었으면 `null`**(0이 아니다) */
+  unreadableRows: number | null;
+  /**
+   * **이 읽기가 덮는 시장.** 조회한 시장만 수량 없음(0)을 증명할 수 있고,
+   * 다른 시장의 키는 이 읽기로 답할 수 없다.
+   *
+   * 검수에서 실측으로 잡힌 자리다(2026-12-05): USDⓈ-M 포지션만 읽고
+   * `SPOT|BTCUSDT` 를 물으면 `0` 이 나왔고, 빈 장부와 **"일치합니다"** 가
+   * 됐다. 그 시장을 **조회한 적이 없는데** 0 을 사실로 적은 것이다.
+   *
+   * 잠복이 아니다 — 라우트는 장부의 모든 보유에서 `${market}|${symbol}` 로
+   * 대조 키를 만들고, `marketTypeOf` 는 `SPOT`·`COIN_FUTURES`·`STOCK` 을
+   * 돌려줄 수 있다. 그 보유는 USDⓈ-M 조회 하나로 "강제 청산이나 수동
+   * 종료가 있었을 수 있습니다" 를 받게 된다.
+   */
+  market: string;
+}
+
+export function readExchangeQty(
+  positions: unknown, market: MarketType | string = 'USDT_FUTURES',
+): ExchangeQtyRead {
+  const byPair = new Map<string, number | null>();
+  const mkt = String(market);
+  // 목록이 아니면 **빈 목록이 아니라 모름이다.** 경계가 이미 `success:false`로
+  // 막지만, 여기서도 0으로 세지 않는다.
+  if (!Array.isArray(positions)) return { market: mkt, byPair, unreadableRows: null };
+
+  let unreadableRows = 0;
+  for (const raw of positions) {
+    if (raw == null || typeof raw !== 'object') { unreadableRows++; continue; }
+    const p = raw as Record<string, unknown>;
+    const sym = typeof p.symbol === 'string' ? p.symbol.trim() : '';
+    // 종목을 모르면 **어느 칸에도 적을 수 없다.** 셈에만 남긴다.
+    if (!sym) { unreadableRows++; continue; }
+    // ★ 관문(`exchangeQtyFor`)이 비교하는 값과 **같은 값으로** 키를 만든다.
+    //   `market` 과 `mkt` 로 갈라 두면 둘이 어긋나는 날 모든 키가 막힌다.
+    const key = `${mkt}|${sym}`;
+    const n = typeof p.amount === 'number' && Number.isFinite(p.amount) ? p.amount : null;
+    if (n == null) unreadableRows++;
+
+    if (!byPair.has(key)) { byPair.set(key, n); continue; }
+    // 같은 종목이 두 줄로 올 수 있다(헤지 모드의 LONG·SHORT). 예전 코드는
+    // `set`으로 **덮어써서 한 줄을 잃었다** — 거래소가 들고 있는 포지션이
+    // 조용히 사라지는 것이고, 그건 이 대조표의 목적과 정반대다.
+    const prev = byPair.get(key) as number | null;
+    // 한쪽이라도 모르면 합계도 모른다. 아는 쪽만 더하면 과소 집계다.
+    if (prev == null || n == null) { byPair.set(key, null); continue; }
+    // ★ **합계가 유한을 벗어나면 그것도 모름이다.** 각 행은 유한한데
+    //   합이 `Infinity` 가 될 수 있다(`MAX_VALUE` 두 행). 그 값을 그대로
+    //   두면 응답의 숫자 칸은 `JSON.stringify(Infinity)` 로 **null** 이
+    //   되는데 문구에는 "Infinity 더 있습니다" 가 적힌다 — 숫자와 문장이
+    //   서로 다른 말을 한다. 검수에서 실측으로 잡힌 자리다.
+    const sum = prev + n;
+    if (!Number.isFinite(sum)) { byPair.set(key, null); unreadableRows++; continue; }
+    byPair.set(key, sum);
+  }
+  return { market: mkt, byPair, unreadableRows };
+}
+
+/**
+ * 대조표에 넣을 한 종목의 거래소 수량.
+ *
+ * 네 가지를 구분한다 — 섞으면 둘 중 하나는 거짓말이 된다:
+ *   · 거래소를 아예 못 읽었다              → `null`
+ *   · 목록에 **못 읽은 행이 있다**          → `null` (아래 이유)
+ *   · 다 읽었고 그 종목이 **없다**          → `0` (이것만 사실이다)
+ *   · 다 읽었고 그 종목 수량을 못 읽었다    → `null`
+ *
+ * ★ 검수에서 실측으로 잡힌 세 자리 (2026-12-05)
+ * ────────────────────────────────────────────
+ * 처음 판은 `read == null` 만 막고 **읽기의 신뢰도를 보지 않았다.** 그래서
+ * 제가 고치려던 그 결함을 한 겹 위에 다시 만들었다:
+ *
+ *  ① `readExchangeQty(null)` → `unreadableRows: null`(목록 못 읽음) 인데
+ *     `byPair` 가 비어 있으니 `has()` 가 거짓 → **0** → 빈 장부와
+ *     `matched: true` → `"장부와 거래소가 일치합니다"`
+ *  ② `[{ amount: 2 }]`(종목 미상 한 행) → 지도는 비어 있고 → **0** → 같은 거짓
+ *  ③ `[{symbol:'BTCUSDT',amount:0.4}, {amount:2}]` → BTCUSDT 는 `0.4` 로
+ *     읽히지만 **그 미상 행이 BTCUSDT 일 수 있다.** 합계를 확인한 근거가
+ *     없는데 장부 0.4 와 `matched: true` 를 적었다
+ *
+ * ③ 이 왜 `unreadableRows > 0` 이면 **모든 키**를 `null` 로 돌려야 하는
+ * 이유다. 못 읽은 행의 종목을 모르므로 **어느 종목의 합계도 증명되지
+ * 않는다.** 종목별로 "이 키는 괜찮다"고 말할 방법이 없다.
+ */
+export function exchangeQtyFor(
+  read: ExchangeQtyRead | null | undefined, exchangeReadable: boolean, pairKey: string,
+): number | null {
+  if (!exchangeReadable || read == null) return null;
+  // 목록을 못 읽었거나(null) 못 읽은 행이 섞였으면 **0 을 사실로 적지 않는다.**
+  if (read.unreadableRows !== 0) return null;
+  // **이 읽기가 덮지 않는 시장은 답할 수 없다.** USDⓈ-M 만 읽고 SPOT 의
+  // "0" 을 답하면, 조회한 적 없는 시장에 대해 사실을 적는 것이다. 시장
+  // 이름이 없는 키(`'BTCUSDT'`·`''`)도 `"<market>|"` 로 시작하지 않으니
+  // 같은 관문에 걸린다 — 어느 시장을 물었는지 모르는 질문에 0 은 없다.
+  if (!pairKey.startsWith(`${read.market}|`)) return null;
+  if (!read.byPair.has(pairKey)) return 0;
+  return read.byPair.get(pairKey) ?? null;
+}
+
 // ── 청산 권한 ──────────────────────────────────────────
 
 export interface CloseCheck {

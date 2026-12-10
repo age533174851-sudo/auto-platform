@@ -35,6 +35,13 @@ import { venueIdOf, isLostPrecisionId } from '../exchanges/losslessJson';
 
 const str = (v: any): string => String(v ?? '').trim();
 
+/** 조회 성공 · 명시적인 포지션 없음 · 수량 0을 모두 확인해야 보호주문이 고아다. */
+export function confirmedFlatPosition(
+  position: { ok: boolean; found: boolean; qty?: number | null } | null | undefined,
+): boolean {
+  return position?.ok === true && position.found === false && position.qty === 0;
+}
+
 /**
  * 이 포지션이 만든 보호주문 번호 전부.
  *
@@ -220,8 +227,7 @@ export function orphanCancelGate(i: {
 }): { ok: boolean; code: string; targets: string[]; reason: string } {
   const blocked = (code: string, reason: string) =>
     ({ ok: false, code, targets: [] as string[], reason });
-  if (!i.position || i.position.ok !== true || i.position.found !== false ||
-      i.position.qty !== 0) {
+  if (!confirmedFlatPosition(i.position)) {
     return blocked('POSITION_NOT_FLAT', '포지션 0을 확인하지 못했습니다 — 보호주문을 취소하지 않습니다');
   }
   if (!i.ledgerReadable) {

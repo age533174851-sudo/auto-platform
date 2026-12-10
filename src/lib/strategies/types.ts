@@ -109,3 +109,32 @@ export const TIMEFRAME_LABEL: Record<StrategyTimeframe, string> = {
 export const MARKET_LABEL: Record<StrategyMarket, string> = {
   crypto: '암호화폐', stock: '주식', etf: 'ETF', forex: '환율', futures: '선물',
 };
+
+/**
+ * 사용자가 고른 연산자 — **저장된 자리가 둘이다.**
+ *
+ * 전략 빌더는 `golden_cross` · `dead_cross` · `volume_surge` ·
+ * `volatility_spike` 네 개를 `signal` 에 적고 `operator` 를 비운다
+ * (`StrategyBuilderPage.tsx` 의 연산자 드롭다운). 자연어 해석기는 같은 뜻을
+ * `operator` 에 적는다 (`api/strategies/parse/route.ts` 의 '거래량 급증').
+ *
+ * 읽는 쪽이 한 자리만 보면 **같은 선택이 다른 판정을 받는다.** 실측(기준
+ * a4818eac, 거래량이 평균의 1.64배인 봉): 빌더로 만든 「거래량 급증」은
+ * `signal` 이 안 읽혀 기본값 1.5배로 **통과**했고, 자연어로 만든 같은 조건은
+ * 2배 기준으로 **미달**이었다. 사용자가 고른 것은 급증 하나뿐이다.
+ *
+ * 분기마다 두 자리를 기억하게 하지 않는다 — **읽는 쪽은 여기만 쓴다.**
+ * 우선순위는 엔진이 이미 교차 연산자에 쓰던 것(`signal` 먼저)을 그대로 둔다.
+ * 두 자리가 동시에 채워진 저장 행이 있는지는 확인하지 못했다(UNKNOWN) —
+ * 없다고 적지 않으므로, 기존 판정을 바꾸지 않는 쪽을 고른다.
+ */
+export function chosenOperator(
+  cond: Pick<StrategyCondition, 'operator' | 'signal'>,
+): string | undefined {
+  // `??` 로는 안 된다. 빈 문자열은 **값이 있는 것으로 취급돼** 뒤 자리를
+  // 가린다 — `{ signal: '', operator: '>=' }` 가 "연산자 안 고름"이 되어
+  // 사용자가 고른 비교 기준이 기본값으로 바뀌었다(내 시험이 잡았다).
+  // 빈 자리는 두 쪽 다 "안 고름"이다.
+  const chosen = (v: string | undefined) => (v == null || v === '' ? undefined : v);
+  return chosen(cond.signal) ?? chosen(cond.operator);
+}

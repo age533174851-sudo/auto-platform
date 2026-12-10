@@ -17,6 +17,7 @@
 import React from 'react';
 import { C, FS, NUM } from '@/components/terminal/theme';
 import { formatMoneyForScope, type MoneyScope } from '@/lib/trading/gameMoney';
+import { fmtStatPrice } from '@/lib/trading/marketStats';
 import { CLOSE_SERVER_REPRICE_NOTE, type CloseRow, type CloseValue }
   from '@/lib/trading/paperCloseReview';
 import type { PaperCloseReview } from '@/lib/trading/usePaperCloseReview';
@@ -32,7 +33,9 @@ function valueText(v: CloseValue, scope: MoneyScope): string {
   switch (v.kind) {
     case 'TEXT': return v.text;
     case 'MONEY': return formatMoneyForScope(v.amount, scope);
-    case 'PRICE': return v.amount.toFixed(2);
+    // 자릿수는 크기로 정한다 — 0.00001234를 두 자리로 적으면 `0.00`이 되어
+    // "값이 0"으로 읽히고, 진입가와 손절가가 같은 글자가 된다.
+    case 'PRICE': return fmtStatPrice(v.amount);
     case 'QTY': return v.amount.toFixed(v.amount < 1 ? 6 : 4);
     case 'TIME': {
       const d = new Date(v.iso);
@@ -87,7 +90,16 @@ export function PaperCloseReviewSheet({ review, scope }: PaperCloseReviewSheetPr
       note={CLOSE_SERVER_REPRICE_NOTE}
       blockedReason={v.reason}
       footer={
-        <>
+        <div style={{ display: 'grid', gap: 8, width: '100%', minWidth: 0 }}>
+          {/* A failed close must stay visible while the position rows scroll. */}
+          {review.message ? (
+            <div data-testid="close-review-message"
+              role={review.message.ok ? 'status' : 'alert'}
+              style={{ fontSize: FS.micro, lineHeight: 1.4, overflowWrap: 'anywhere',
+                color: review.message.ok ? C.up : C.down }}
+            >{review.message.text}</div>
+          ) : null}
+          <div style={{ display: 'flex', gap: 8 }}>
           <button type="button" data-testid="close-review-cancel"
             disabled={sending}
             title={sending ? '청산 요청을 보내는 중입니다' : undefined}
@@ -116,7 +128,8 @@ export function PaperCloseReviewSheet({ review, scope }: PaperCloseReviewSheetPr
               fontSize: FS.small, fontWeight: 800,
               cursor: v.off ? 'not-allowed' : 'pointer',
             }}>{sending ? '청산 중…' : '전량청산 확인'}</button>
-        </>
+          </div>
+        </div>
       }>
       {review.rows.map(r => <Row key={r.key} row={r} scope={scope}/>)}
 
@@ -129,12 +142,7 @@ export function PaperCloseReviewSheet({ review, scope }: PaperCloseReviewSheetPr
         청산된 뒤 장부에 기록됩니다.
       </div>
 
-      {review.message ? (
-        <div data-testid="close-review-message" style={{
-          paddingBottom: 8, fontSize: FS.nano, lineHeight: 1.4,
-          color: review.message.ok ? C.up : C.down,
-        }}>{review.message.text}</div>
-      ) : null}
+
     </ReviewSheetShell>
   );
 }
