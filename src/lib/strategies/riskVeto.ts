@@ -116,8 +116,61 @@ export interface VetoResult {
   vetoed: boolean;
   hits: VetoHit[];
   warnings: VetoHit[];
+  /**
+   * **실제로 판정한** 규칙의 수. 입력이 없거나 숫자가 깨져서 판정하지
+   * 못한 것은 여기 들어오지 않는다 — 확인하지 못한 것은 통과가 아니다.
+   */
   checkedCount: number;
+  /**
+   * 켜져 있는데 **판정하지 못한** 규칙. 입력이 아예 없었거나, 들어온
+   * 숫자가 유한수가 아니었다.
+   *
+   * ★ 왜 이 칸이 필요한가 — 실제로 났던 거짓 보고
+   * ──────────────────────────────────────────────
+   * 예전에는 판정 못 한 규칙도 `checkedCount`에 들어갔다. 그래서
+   * 아무 것도 확인하지 못한 입력이 **통과로 보고됐다** (a5f8cb53 실측):
+   *
+   *     evaluateVeto({})                    → checked=2 "2개 위험 조건 통과 — 진입 가능"
+   *     ATR = NaN · 100배                   → checked=3 "3개 위험 조건 통과 — 진입 가능"
+   *     데이터 나이 = NaN · 100배            → checked=3 "3개 위험 조건 통과 — 진입 가능"
+   *
+   * 같은 축에 정상 숫자를 넣으면 전부 차단된다(ATR 10배·데이터 600분·
+   * 청산 1시간 전 → `vetoed=true`). 즉 **숫자가 깨진 것이 통과로
+   * 읽혔다.** `NaN`과의 비교는 모두 false이기 때문이다.
+   *
+   * `CLAUDE.md`: "UNKNOWN을 0으로 적지 않는다. 확인하지 못한 것은
+   * 통과가 아니다."
+   */
+  unverified: VetoCode[];
   summary: string;
+}
+
+/**
+ * 확인하지 못한 규칙을 **한 문장으로.** 없으면 `null`.
+ *
+ * ★ 왜 함수로 빼는가 — 같은 사실을 세 곳이 보고한다
+ * ─────────────────────────────────────────────────
+ *   ① `evaluateVeto`의 `summary`
+ *   ② `dailyBattle.evaluateBattle`의 `reason`   ← **여기가 비어 있었다**
+ *   ③ `tradingPipeline.applyVetoToSignal`의 `reason`
+ *
+ * ③은 자기 자리에 "같은 판단이 두 곳에 있으면 갈라진다"고 적어 두고도
+ * 문장을 따로 들고 있었고, ②는 아예 적지 않았다. 그래서 숫자가 깨진
+ * 입력에서 ①은 "확인 못 한 11개는 통과가 아닙니다"라고 말하는데 ②는
+ * "LONG 우세 (64 : 36) · 5개 축 중 3개 동의"만 말했다(실행 확인). 화면이
+ * 읽는 문장은 ②다.
+ *
+ * `CLAUDE.md`: "경로가 둘인데 한쪽만 고침 — 같은 판단이 두 곳에 있으면
+ * 언젠가 갈린다."
+ */
+export function vetoUnverifiedNote(
+  r: { unverified?: readonly VetoCode[] | null } | null | undefined,
+  rules: VetoRule[] = DEFAULT_VETO_RULES,
+): string | null {
+  const u = Array.isArray(r?.unverified) ? (r!.unverified as readonly VetoCode[]) : [];
+  if (u.length === 0) return null;
+  const label = (c: VetoCode) => rules.find(x => x.code === c)?.label ?? c;
+  return `확인 못 한 ${u.length}개는 통과가 아닙니다: ${u.map(label).join(', ')}`;
 }
 
 export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_RULES): VetoResult {
@@ -125,7 +178,27 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
   const label = (c: VetoCode) => rules.find(r => r.code === c)?.label ?? c;
   const hits: VetoHit[] = [];
   const warnings: VetoHit[] = [];
+  const unverified: VetoCode[] = [];
   let checked = 0;
+
+  /**
+   * 숫자 칸을 읽는다. **유한수가 아니면 null이다.**
+   *
+   * `NaN`·`Infinity`·문자열·`null`은 임계값 비교에서 전부 false가 되어
+   * "통과"처럼 보인다. 그래서 비교 전에 걸러서 **판정하지 못했다**고
+   * 적는다.
+   */
+  const fin = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) ? v : null;
+
+  /**
+   * 이 규칙을 **실제로 판정했는가.** 못 했으면 통과로 세지 않고
+   * `unverified`에 적는다. 끈 규칙은 둘 다 아니다(사용자가 끈 것이다).
+   */
+  const judged = (code: VetoCode, ok: boolean) => {
+    if (ok) checked += 1;
+    else unverified.push(code);
+  };
 
   const push = (code: VetoCode, reason: string, severity: 'block' | 'warn' = 'block') => {
     const hit = { code, label: label(code), reason, severity };
@@ -135,7 +208,8 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
   // ⓪ 캘린더 확인 가능 여부 — fail-closed
   //    경제 일정을 모르는 상태에서 고배율 진입은 눈 감고 뛰는 것과 같다.
   if (enabled.has('CALENDAR_UNAVAILABLE')) {
-    checked++;
+    // `undefined`는 "확인했다"도 "못 했다"도 아니다 — 아무도 답하지 않았다.
+    judged('CALENDAR_UNAVAILABLE', typeof input.calendarAvailable === 'boolean');
     const lev = input.currentLeverage ?? 1;
     const threshold = input.calendarRequiredAboveLeverage ?? 5;
     if (input.calendarAvailable === false) {
@@ -150,10 +224,12 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
   }
 
   // ① 고영향 경제 이벤트 (차단)
-  if (enabled.has('HIGH_IMPACT_EVENT') && input.upcomingEvents) {
-    checked++;
+  if (enabled.has('HIGH_IMPACT_EVENT')) {
+    const evs = Array.isArray(input.upcomingEvents) ? input.upcomingEvents : null;
+    // 시각이 유한수가 아닌 이벤트가 섞여 있으면 그 이벤트는 판정 불가다.
+    judged('HIGH_IMPACT_EVENT', evs != null && evs.every(e => fin(e?.hoursUntil) != null));
     const win = input.eventWindowHours ?? 4;
-    const near = input.upcomingEvents.filter(e => e.impact === 'high' && Math.abs(e.hoursUntil) <= win);
+    const near = (evs ?? []).filter(e => e.impact === 'high' && Math.abs(e.hoursUntil) <= win);
     if (near.length) {
       const e = near[0];
       const when = e.hoursUntil >= 0 ? `${e.hoursUntil.toFixed(1)}시간 후` : `${Math.abs(e.hoursUntil).toFixed(1)}시간 전 발표됨`;
@@ -162,9 +238,10 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
   }
 
   // ①-b 중간 영향 지표 (경고 전용 — 별도 코드로 분리해 로그 분석이 명확하게)
-  if (enabled.has('MEDIUM_IMPACT_WARNING') && input.upcomingEvents) {
-    checked++;
-    const mid = input.upcomingEvents.filter(e => e.impact === 'medium' && Math.abs(e.hoursUntil) <= 2);
+  if (enabled.has('MEDIUM_IMPACT_WARNING')) {
+    const evs = Array.isArray(input.upcomingEvents) ? input.upcomingEvents : null;
+    judged('MEDIUM_IMPACT_WARNING', evs != null && evs.every(e => fin(e?.hoursUntil) != null));
+    const mid = (evs ?? []).filter(e => e.impact === 'medium' && Math.abs(e.hoursUntil) <= 2);
     if (mid.length) {
       push('MEDIUM_IMPACT_WARNING', `${mid[0].event} 임박 — 변동성 확대 가능`, 'warn');
     }
@@ -172,7 +249,7 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
 
   // ①-c 변동성 기준선 부재 — fail-closed
   if (enabled.has('VOLATILITY_DATA_MISSING')) {
-    checked++;
+    judged('VOLATILITY_DATA_MISSING', typeof input.volatilityDataAvailable === 'boolean');
     const lev = input.currentLeverage ?? 1;
     const th = input.volatilityRequiredAboveLeverage ?? 5;
     if (input.volatilityDataAvailable === false) {
@@ -187,10 +264,12 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
   }
 
   // ② 변동성 급등
-  if (enabled.has('VOLATILITY_SPIKE') && input.currentAtrPct != null && input.baselineAtrPct != null) {
-    checked++;
+  if (enabled.has('VOLATILITY_SPIKE')) {
+    // 기준선이 0 이하인 것도 판정 불가다 — 예전에는 그것도 '통과'로 셌다.
+    judged('VOLATILITY_SPIKE',
+      fin(input.currentAtrPct) != null && (fin(input.baselineAtrPct) ?? 0) > 0);
     const mult = input.volSpikeMultiple ?? 2.0;
-    if (input.baselineAtrPct > 0) {
+    if (input.currentAtrPct != null && input.baselineAtrPct != null && input.baselineAtrPct > 0) {
       const ratio = input.currentAtrPct / input.baselineAtrPct;
       if (ratio >= mult) {
         push('VOLATILITY_SPIKE', `변동성이 평소의 ${ratio.toFixed(1)}배 (ATR ${input.currentAtrPct.toFixed(2)}% vs 평소 ${input.baselineAtrPct.toFixed(2)}%)`);
@@ -202,10 +281,10 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
 
   // ③ 펀딩비 극단 — 진입 방향을 고려한다
   //    +펀딩 극단 = 롱 과밀 → LONG 진입은 위험(차단), SHORT 진입은 오히려 유리(경고만)
-  if (enabled.has('FUNDING_EXTREME') && input.fundingRate != null) {
-    checked++;
+  if (enabled.has('FUNDING_EXTREME')) {
+    judged('FUNDING_EXTREME', fin(input.fundingRate) != null);
     const th = input.fundingExtremeThreshold ?? 0.08;
-    const f = input.fundingRate;
+    const f = input.fundingRate as number;
     if (Math.abs(f) >= th) {
       const crowdedSide = f > 0 ? 'LONG' : 'SHORT';
       const fStr = `${f >= 0 ? '+' : ''}${f.toFixed(4)}%`;
@@ -225,9 +304,12 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
   }
 
   // ④ 유동성 부족
-  if (enabled.has('LOW_LIQUIDITY') && input.currentVolume != null && input.avgVolume != null) {
-    checked++;
-    const ratio = input.avgVolume > 0 ? input.currentVolume / input.avgVolume : 1;
+  if (enabled.has('LOW_LIQUIDITY')) {
+    // 평균이 0 이하면 비율을 1로 두고 넘어갔다 — 그것도 판정 불가다.
+    judged('LOW_LIQUIDITY',
+      fin(input.currentVolume) != null && (fin(input.avgVolume) ?? 0) > 0);
+    const ratio = input.currentVolume != null && input.avgVolume != null && input.avgVolume > 0
+      ? input.currentVolume / input.avgVolume : 1;
     const th = input.lowLiquidityRatio ?? 0.4;
     if (ratio < th) {
       push('LOW_LIQUIDITY', `거래량이 평균의 ${(ratio * 100).toFixed(0)}% — 슬리피지가 손절 폭을 넘길 수 있습니다`);
@@ -235,28 +317,29 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
   }
 
   // ⑤ 갭 위험
-  if (enabled.has('GAP_RISK') && input.gapPct != null) {
-    checked++;
+  if (enabled.has('GAP_RISK')) {
+    judged('GAP_RISK', fin(input.gapPct) != null);
     const th = input.maxGapPct ?? 3;
-    if (Math.abs(input.gapPct) >= th) {
+    if (input.gapPct != null && Math.abs(input.gapPct) >= th) {
       push('GAP_RISK', `직전 봉 갭 ${input.gapPct >= 0 ? '+' : ''}${input.gapPct.toFixed(2)}% — 손절이 건너뛰어질 수 있습니다`);
     }
   }
 
   // ⑥ 청산 후 쿨다운
-  if (enabled.has('RECENT_LIQUIDATION') && input.hoursSinceLiquidation != null) {
-    checked++;
+  if (enabled.has('RECENT_LIQUIDATION')) {
+    judged('RECENT_LIQUIDATION', fin(input.hoursSinceLiquidation) != null);
     const cd = input.liquidationCooldownHours ?? 24;
-    if (input.hoursSinceLiquidation < cd) {
+    if (input.hoursSinceLiquidation != null && input.hoursSinceLiquidation < cd) {
       push('RECENT_LIQUIDATION', `${input.hoursSinceLiquidation.toFixed(1)}시간 전 청산 — ${cd}시간 쿨다운 중`);
     }
   }
 
   // ⑦ 연속 손실
-  if (enabled.has('CONSECUTIVE_LOSSES') && input.consecutiveLosses != null) {
-    checked++;
+  if (enabled.has('CONSECUTIVE_LOSSES')) {
+    judged('CONSECUTIVE_LOSSES', fin(input.consecutiveLosses) != null);
     const max = input.maxConsecutiveLosses ?? 4;
-    if (input.consecutiveLosses >= max) {
+    if (input.consecutiveLosses == null) { /* 판정 불가 — 위에 적었다 */ }
+    else if (input.consecutiveLosses >= max) {
       push('CONSECUTIVE_LOSSES', `연속 ${input.consecutiveLosses}회 손실 — 시장이 전략과 맞지 않는 국면일 수 있습니다`);
     } else if (input.consecutiveLosses >= max - 1) {
       push('CONSECUTIVE_LOSSES', `연속 ${input.consecutiveLosses}회 손실 — 다음 손실 시 중단됩니다`, 'warn');
@@ -264,22 +347,31 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
   }
 
   // ⑧ 데이터 노후
-  if (enabled.has('DATA_STALE') && input.dataAgeMinutes != null) {
-    checked++;
+  if (enabled.has('DATA_STALE')) {
+    judged('DATA_STALE', fin(input.dataAgeMinutes) != null);
     const max = input.maxDataAgeMinutes ?? 60;
-    if (input.dataAgeMinutes > max) {
+    if (input.dataAgeMinutes != null && input.dataAgeMinutes > max) {
       push('DATA_STALE', `데이터가 ${input.dataAgeMinutes.toFixed(0)}분 전 것 — 현재 시장과 어긋날 수 있습니다`);
     }
   }
 
   const vetoed = hits.length > 0;
-  const summary = vetoed
-    ? `${hits.length}개 조건에서 진입 차단: ${hits.map(h => h.label).join(', ')}`
-    : warnings.length
-      ? `진입 가능하지만 주의 ${warnings.length}건: ${warnings.map(w => w.label).join(', ')}`
-      : `${checked}개 위험 조건 통과 — 진입 가능`;
 
-  return { vetoed, hits, warnings, checkedCount: checked, summary };
+  // **판정하지 못한 것을 통과로 적지 않는다.** 차단 여부(`vetoed`)는
+  // 바꾸지 않는다 — 여기서 고치는 것은 "무엇을 확인했다고 말하는가"다.
+  // 문장은 `vetoUnverifiedNote` 하나에만 있다 — 아래 참조.
+  const note = vetoUnverifiedNote({ unverified }, rules);
+  const unverifiedNote = note ? ` · ${note}` : '';
+
+  const summary = vetoed
+    ? `${hits.length}개 조건에서 진입 차단: ${hits.map(h => h.label).join(', ')}${unverifiedNote}`
+    : warnings.length
+      ? `진입 가능하지만 주의 ${warnings.length}건: ${warnings.map(w => w.label).join(', ')}${unverifiedNote}`
+      : unverified.length
+        ? `${checked}개만 판정했습니다${unverifiedNote}`
+        : `${checked}개 위험 조건 통과 — 진입 가능`;
+
+  return { vetoed, hits, warnings, checkedCount: checked, unverified, summary };
 }
 
 /**

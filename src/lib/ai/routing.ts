@@ -174,3 +174,86 @@ export function providerRoutes(
 ): ProviderRoute[] {
   return ALL_PROVIDERS.map(p => resolveRoute(p, env));
 }
+
+// ── 키가 있다 ≠ 부르면 된다 ───────────────────────────────────
+//
+// `availableProviders()`는 **키가 있는지**만 본다. 그것으로 "사용 가능"을
+// 적으면 안 된다. 2026-12-02 운영에서 실측한 모양이 그 차이다:
+//
+//   GET /api/ai/providers/status  → openai: configured true · via direct
+//                                   "OPENAI_API_KEY로 직접 연결"
+//                                   message "… 사용 가능"
+//   POST /api/strategies/parse    → "OpenAI 호출 실패 (openai_status_401)"
+//
+// 같은 키로 한쪽은 "사용 가능"이라고 적고 다른 쪽은 거부당한다. 이 파일
+// 맨 위의 주석이 경고한 바로 그것이다 — *"화면에는 'Grok 사용 가능'이라고
+// 뜨는데 부르면 실패한다."*
+//
+// 여기서 하는 일은 **부르는 것이 아니라 말을 고르는 것**이다. 부르면 돈이
+// 들고, 화면을 열 때마다 유료 호출이 나가는 것은 더 나쁘다. 그래서 이
+// 판정은 아는 것만 적는다: 키가 있는지 없는지. 호출 성공 여부는 **모른다**
+// 고 적는다 — 0이나 "없음"이 아니다.
+
+export type ProviderReadiness = 'NO_KEY' | 'KEY_PRESENT_UNVERIFIED';
+
+export const READINESS_LABEL: Record<ProviderReadiness, string> = {
+  NO_KEY: '키 없음',
+  KEY_PRESENT_UNVERIFIED: '키 있음 (호출로 확인되지 않았습니다)',
+};
+
+/**
+ * 자기 키로 직접 가는데 OpenRouter 도 켜져 있을 때 생기는 덫.
+ *
+ * `resolveRoute`는 자기 키가 있으면 직접 간다 — 수수료가 없고 중계가 죽어도
+ * 살아 있기 때문이다. 그 선택은 옳다. 다만 **키가 거부되는 경우는 셈에
+ * 들어 있지 않다**: 죽은 자기 키 하나가 살아 있는 중계 경로를 막는다.
+ * 자동으로 넘어가지 않으므로, 그 사실을 적어 둔다.
+ */
+const DIRECT_BLOCKS_RELAY_NOTE =
+  '이 키가 거부되면(예: 401) OpenRouter 경유로 자동 전환되지 않습니다 — '
+  + '중계로 넘기려면 이 키를 지워야 합니다.';
+
+export interface ProviderAvailability {
+  provider: AiProvider;
+  /** 키가 있는가. **부르면 되는가가 아니다.** */
+  keyPresent: boolean;
+  readiness: ProviderReadiness;
+  readinessLabel: string;
+  /** 직접 경로인데 중계도 켜져 있다 — 죽은 키가 중계를 막는다 */
+  directBlocksRelay: boolean;
+  /** 덫이 있을 때만 채워진다. 없으면 빈 문자열 */
+  note: string;
+}
+
+export function providerAvailability(
+  route: ProviderRoute,
+  relayConfigured: boolean,
+): ProviderAvailability {
+  const keyPresent = route.via !== 'none';
+  const readiness: ProviderReadiness = keyPresent ? 'KEY_PRESENT_UNVERIFIED' : 'NO_KEY';
+  const directBlocksRelay = route.via === 'direct' && relayConfigured;
+  return {
+    provider: route.provider,
+    keyPresent,
+    readiness,
+    readinessLabel: READINESS_LABEL[readiness],
+    directBlocksRelay,
+    note: directBlocksRelay ? DIRECT_BLOCKS_RELAY_NOTE : '',
+  };
+}
+
+/**
+ * 화면에 그대로 쓸 한 줄.
+ *
+ * **"사용 가능"이라고 쓰지 않는다.** 이 엔드포인트는 제공자를 부르지
+ * 않으므로 그 말을 뒷받침할 증거가 없다.
+ */
+export function availabilityMessage(list: ProviderAvailability[]): string {
+  const withKey = list.filter(a => a.keyPresent);
+  if (withKey.length === 0) {
+    return 'AI 공급자 키가 하나도 없습니다. 뉴스 분석은 동작하지 않습니다.';
+  }
+  const names = withKey.map(a => PROVIDER_LABEL[a.provider]).join(' · ');
+  return `키 있음: ${names} — 이 화면은 키가 있는지만 봅니다. `
+    + '실제 호출이 되는지는 확인하지 않았습니다(UNKNOWN). AI 사용량 화면의 실패 수로 보세요.';
+}

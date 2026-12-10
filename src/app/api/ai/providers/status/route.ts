@@ -7,9 +7,21 @@
 // 키가 없어서 분석이 안 나오는 것과, 키는 있는데 모델이 실패하는 것은
 // 완전히 다른 문제인데 화면에서는 둘 다 "분석 없음"으로 보인다.
 // 여기서 그 둘을 갈라 준다.
+//
+// **그 약속을 지키지 못하고 있었다.** `configured`는 키가 있는지만 보는데
+// `message`에는 "사용 가능"이라고 적었다. 2026-12-02 운영 실측: 이 엔드
+// 포인트는 `openai: configured true · "OPENAI_API_KEY로 직접 연결"` ·
+// `"… 사용 가능"`을 돌려주는데, 같은 키로 `/api/strategies/parse`를 부르면
+// `openai_status_401`이다. 가짜 키 `'fixture-not-a-real-key'` 하나만 넣고
+// 이 라우트를 돌려도 "사용 가능"이라고 적는다.
+//
+// 이 라우트는 제공자를 **부르지 않는다** — 화면을 열 때마다 유료 호출이
+// 나가면 안 된다. 그래서 아는 것만 적는다: 키가 있는지. 호출이 되는지는
+// **모른다(UNKNOWN)**고 적는다. 0이나 "없음"이 아니다.
 import { NextRequest, NextResponse } from 'next/server';
 import {
   availableProviders, providerRoutes, ALL_PROVIDERS, PROVIDER_LABEL,
+  providerAvailability, availabilityMessage,
   type AiProvider,
 } from '@/lib/ai/providers';
 
@@ -28,6 +40,11 @@ export async function GET(_req: NextRequest) {
   const defaultProvider = (all as string[]).includes(wanted) ? wanted as AiProvider : null;
   const defaultUsable = defaultProvider ? avail.includes(defaultProvider) : false;
 
+  const relayConfigured = !!(process.env.OPENROUTER_API_KEY || '').trim();
+  // 판정은 routing.ts 한 곳에 있다 — 화면·집계·이 라우트가 같은 함수를 본다.
+  const avails = routes.map(r => providerAvailability(r, relayConfigured));
+  const availOf = (p: AiProvider) => avails.find(a => a.provider === p)!;
+
   const fallbacks = String(process.env.AI_FALLBACK_PROVIDERS || '')
     .split(',').map(s => s.trim().toLowerCase())
     .filter(s => (all as string[]).includes(s)) as AiProvider[];
@@ -36,12 +53,24 @@ export async function GET(_req: NextRequest) {
     ok: true,
     // 하나도 없으면 그 사실을 맨 앞에 둔다
     anyConfigured: avail.length > 0,
+    // 부른 적이 없으므로 "되는 것이 있는가"는 모른다. false 로 적지 않는다.
+    anyVerified: null,
+    verifiedNote: '이 엔드포인트는 제공자를 부르지 않습니다 — 호출이 되는지는 '
+                + '확인하지 않았습니다(UNKNOWN). 유료 호출이 화면을 열 때마다 '
+                + '나가지 않게 하려는 것입니다.',
     providers: all.map(p => {
       const route = routes.find(r => r.provider === p);
+      const a = availOf(p);
       return {
         id: p,
         label: PROVIDER_LABEL[p],
+        /** @deprecated 키가 있는지일 뿐이다. `keyPresent`·`readiness`를 보라 */
         configured: avail.includes(p),
+        keyPresent: a.keyPresent,
+        readiness: a.readiness,
+        readinessLabel: a.readinessLabel,
+        directBlocksRelay: a.directBlocksRelay,
+        note: a.note,
         // 직접 연결인지 OpenRouter 경유인지. 같은 '사용 가능'이라도 비용과
         // 장애 원인이 다르다 — 중계가 죽으면 경유하는 것만 전부 죽는다.
         via: route?.via ?? 'none',
@@ -64,8 +93,6 @@ export async function GET(_req: NextRequest) {
       ? `AI_DEFAULT_PROVIDER가 ${PROVIDER_LABEL[defaultProvider]}인데 키가 없습니다. 다른 공급자로 넘어갑니다.`
       : null,
     fallbacks,
-    message: avail.length === 0
-      ? 'AI 공급자 키가 하나도 없습니다. 뉴스 분석은 동작하지 않습니다.'
-      : `${avail.map(p => PROVIDER_LABEL[p]).join(' · ')} 사용 가능`,
+    message: availabilityMessage(avails),
   }, { headers: { 'Cache-Control': 'no-store' } });
 }

@@ -17,6 +17,16 @@ function toNum(v: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+/**
+ * 원화 표시. **`null` 은 '—' 다.**
+ *
+ * `formatKRW` 는 `null` 을 '₩0' 으로 그린다(`safeNumber(value, 0)`).
+ * 못 쟀다는 것과 0원은 다르다.
+ */
+function atrWon(v: number | null): string {
+  return v == null ? '—' : formatKRW(v);
+}
+
 // Mock candidate universe — in production fetched from /api/scanner
 const MOCK_CANDIDATES: CandidateAsset[] = [
   { symbol:'005930', name:'삼성전자',    market:'KOSPI',  price: 78_500,  marketCap: 4.7e14, volume: 1.2e12, roe:11.2, opMargin:18.5, debtRatio:35,  ma5:77_800, ma20:75_200, ma60:72_100, rsi:58 },
@@ -284,19 +294,30 @@ export default function AutoBotLabPage() {
               fontSize: 12, fontWeight: 700, marginBottom: 6 }}>
               {pullbackResult.hit ? '✅ 진입 시그널' : '❌ 진입 조건 외'}
             </div>
+            {/*
+              **못 쟀으면 숫자를 그리지 않는다.** 예전에는 종가를 비우면
+              `detectPullback` 이 0 · 0 · 1 을 돌려줬고, 이 칸이
+              "현재가 0.00 · MA 0.00 · 이격도 100.00%" 로 그렸다 —
+              이격도 100% 는 "MA에 정확히 붙어 있다"는 **판정**이다.
+            */}
             <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap: 6, fontSize: 11 }}>
               <div>
                 <span style={{ color: T.muted }}>현재가: </span>
-                <span style={{ color: T.txt, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>{pullbackResult.currentPrice.toFixed(2)}</span>
+                <span style={{ color: T.txt, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
+                  {pullbackResult.currentPrice == null ? '—' : pullbackResult.currentPrice.toFixed(2)}
+                </span>
               </div>
               <div>
                 <span style={{ color: T.muted }}>MA: </span>
-                <span style={{ color: T.txt, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>{pullbackResult.ma.toFixed(2)}</span>
+                <span style={{ color: T.txt, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
+                  {pullbackResult.ma == null ? '—' : pullbackResult.ma.toFixed(2)}
+                </span>
               </div>
               <div style={{ gridColumn:'1/-1' }}>
                 <span style={{ color: T.muted }}>이격도: </span>
-                <span style={{ color: T.acl, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums', fontWeight: 700 }}>
-                  {(pullbackResult.deviation * 100).toFixed(2)}%
+                <span style={{ color: pullbackResult.deviation == null ? T.muted : T.acl,
+                  fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums', fontWeight: 700 }}>
+                  {pullbackResult.deviation == null ? '—' : `${(pullbackResult.deviation * 100).toFixed(2)}%`}
                 </span>
               </div>
             </div>
@@ -335,13 +356,20 @@ export default function AutoBotLabPage() {
           ))}
 
           <div style={{ marginTop: 14, padding:'12px 14px', background: T.alt, borderRadius: 10 }}>
+            {/*
+              **못 읽은 값을 ₩0 으로 그리지 않는다.** `formatKRW(null)` 은
+              `safeNumber(null, 0)` 을 거쳐 '₩0' 이 된다 — 모르는 것이
+              0원으로 보인다. `calcATRExit` 이 `null` 을 주면 '—' 다.
+            */}
             {[
-              ['익절가 (TP)', formatKRW(atrResult.takeProfitPrice), T.grn],
-              ['손절가 (SL)', formatKRW(atrResult.stopLossPrice),   T.red],
-              ['현재 수익률', `${atrResult.unrealizedPct >= 0 ? '+' : ''}${atrResult.unrealizedPct.toFixed(2)}%`,
-                atrResult.unrealizedPct >= 0 ? T.grn : T.red],
-              ['TP까지 거리', formatKRW(atrResult.distanceToTP),    T.acl],
-              ['SL까지 거리', formatKRW(atrResult.distanceToSL),    T.muted],
+              ['익절가 (TP)', atrWon(atrResult.takeProfitPrice), T.grn],
+              ['손절가 (SL)', atrWon(atrResult.stopLossPrice),   T.red],
+              ['현재 수익률', atrResult.unrealizedPct == null ? '—'
+                : `${atrResult.unrealizedPct >= 0 ? '+' : ''}${atrResult.unrealizedPct.toFixed(2)}%`,
+                atrResult.unrealizedPct == null ? T.muted
+                : atrResult.unrealizedPct >= 0 ? T.grn : T.red],
+              ['TP까지 거리', atrWon(atrResult.distanceToTP),    T.acl],
+              ['SL까지 거리', atrWon(atrResult.distanceToSL),    T.muted],
             ].map(([l, v, c]: any) => (
               <div key={l} style={{ display:'flex', justifyContent:'space-between',
                 padding:'5px 0', borderBottom:`1px solid ${T.border}` }}>
@@ -349,7 +377,20 @@ export default function AutoBotLabPage() {
                 <span style={{ color: c, fontSize: 12, fontWeight: 700, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>{v}</span>
               </div>
             ))}
-            {(atrResult.shouldTakeProfit || atrResult.shouldStopLoss) && (
+            {/*
+              **못 쟀을 때 시그널 배너를 그리지 않는다.** 예전에는 ATR 칸을
+              비우면 손익절가가 둘 다 진입가가 되어 `shouldTakeProfit` 이
+              참이 됐고, 화면이 "익절 시그널 발동" 을 그렸다(실측).
+              이제 `usable` 이 거짓이면 무엇이 없는지 적는다.
+            */}
+            {!atrResult.usable && (
+              <div role="status" data-testid="atr-unusable" style={{ marginTop: 8, padding:'8px 10px',
+                background: A(T.muted,'20'), borderRadius: 8, color: T.muted,
+                fontSize: 11, fontWeight: 700, textAlign:'center' }}>
+                {atrResult.reason || '값을 읽지 못했습니다'}
+              </div>
+            )}
+            {atrResult.usable && (atrResult.shouldTakeProfit || atrResult.shouldStopLoss) && (
               <div style={{ marginTop: 8, padding:'8px 10px',
                 background: atrResult.shouldTakeProfit ? A(T.grn,'20') : A(T.red,'20'),
                 borderRadius: 8, color: atrResult.shouldTakeProfit ? T.grn : T.red,

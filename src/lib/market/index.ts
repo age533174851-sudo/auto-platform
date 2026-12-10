@@ -110,19 +110,129 @@ export function calcEMATrendScore(closes: number[]): number {
   return Math.max(-100, Math.min(100, score));
 }
 
+// ── 일목균형표 (Ichimoku) — 선 계산은 여기 한 곳에만 있다 ─────
+//
+// **왜 선 계산을 떼어내는가.** 이 선들은 두 곳에서 필요하다 —
+// 시장 점수(`calcIchimokuScore`)와 **사용자 전략 평가기**
+// (`src/lib/autotrade/engine.ts`의 `Ichimoku` 조건)다. 전략 빌더는
+// '일목구름'을 고르게 해 두고(`INDICATOR_LABEL`) 평가기에는 분기가
+// 없어서, 일목으로 만든 전략은 조건이 맞아도 **영원히 진입하지
+// 않았다**(실측: `userStrategySignal`이 "평가기가 모르는 조건:
+// Ichimoku"로 거부). 계산은 이미 여기 있었으니 **없던 것은 계산이
+// 아니라 배선이다**(`CLAUDE.md` "만들어 놓고 배선을 안 함").
+//
+// 그래서 평가기에 같은 식을 한 벌 더 쓰지 않는다. `CLAUDE.md`:
+// "로직을 복제하지 말고 같은 파일을 컴파일해서 쓴다."
+
+/** 전환선 기간 */
+export const ICHIMOKU_TENKAN = 9;
+/** 기준선 기간 — 선행스팬을 앞으로 미는 칸 수와 같다 */
+export const ICHIMOKU_KIJUN = 26;
+/** 선행스팬2 기간 */
+export const ICHIMOKU_SENKOU_B = 52;
+/** 네 선을 다 만들려면 필요한 최소 봉 수 */
+export const ICHIMOKU_MIN_BARS = ICHIMOKU_SENKOU_B;
+/**
+ * **지금 봉 자리의 구름**까지 보려면 필요한 봉 수 (52 + 26).
+ *
+ * 선행스팬은 이름 그대로 26봉 **앞에** 그려진다. 그래서 "가격이 구름
+ * 위"를 지금 봉에서 판정하려면 26봉 전에 계산된 스팬이 필요하고,
+ * 그 스팬이 52봉을 보므로 52 + 26 봉이 있어야 한다. 밀지 않은 스팬과
+ * 비교하면 차트에 그려진 구름과 **다른 것을 보고** 판정하게 된다.
+ */
+export const ICHIMOKU_CLOUD_MIN_BARS = ICHIMOKU_SENKOU_B + ICHIMOKU_KIJUN;
+
+export interface IchimokuLines {
+  /** 전환선 (9봉 중간값) */
+  tenkan: number;
+  /** 기준선 (26봉 중간값) */
+  kijun: number;
+  /** 선행스팬1 = (전환 + 기준) / 2 — 26봉 **앞에** 그려질 값 */
+  spanA: number;
+  /** 선행스팬2 = 52봉 중간값 — 26봉 **앞에** 그려질 값 */
+  spanB: number;
+  /**
+   * 지금 봉 자리에 그려져 있는 구름. 26봉 전에 계산된 스팬이다.
+   * 봉이 `ICHIMOKU_CLOUD_MIN_BARS` 미만이면 `null` — **밀지 않은
+   * 스팬으로 대신하지 않는다.**
+   */
+  cloud: { top: number; bottom: number } | null;
+}
+
+/**
+ * 구간 중간값 `(최고가 + 최저가) / 2`.
+ *
+ * 봉 하나라도 못 읽었으면(`NaN`·`null`·문자열) **`null`을 돌려준다.**
+ * 예전 `calcIchimokuScore`는 `Math.max(...)`를 그대로 써서 못 읽은
+ * 고가 하나가 섞이면 모든 비교가 거짓이 되어 **-50점(하락 쪽)**이
+ * 나왔다(실측). 못 읽은 것은 하락이 아니다.
+ */
+function ichimokuMid(
+  highs: readonly unknown[], lows: readonly unknown[], period: number, end: number,
+): number | null {
+  if (!Number.isInteger(end) || end < period || period <= 0) return null;
+  let hi = -Infinity;
+  let lo = Infinity;
+  for (let i = end - period; i < end; i++) {
+    const h = Number(highs[i]);
+    const l = Number(lows[i]);
+    if (!Number.isFinite(h) || !Number.isFinite(l)) return null;
+    if (h > hi) hi = h;
+    if (l < lo) lo = l;
+  }
+  const mid = (hi + lo) / 2;
+  return Number.isFinite(mid) ? mid : null;
+}
+
+/**
+ * 일목균형표의 선들. 못 만들면 `null`이다 — **0으로 메우지 않는다.**
+ *
+ * 고가·저가만 쓴다(종가는 선 계산에 들어가지 않는다). 길이가 다른
+ * 두 배열은 짝이 안 맞는 것이므로 맞춰 자르지 않고 거절한다.
+ */
+export function calcIchimoku(
+  highs: readonly unknown[] | null | undefined,
+  lows: readonly unknown[] | null | undefined,
+): IchimokuLines | null {
+  if (!Array.isArray(highs) || !Array.isArray(lows)) return null;
+  if (highs.length !== lows.length) return null;
+  const n = highs.length;
+  if (n < ICHIMOKU_MIN_BARS) return null;
+
+  const tenkan = ichimokuMid(highs, lows, ICHIMOKU_TENKAN, n);
+  const kijun  = ichimokuMid(highs, lows, ICHIMOKU_KIJUN, n);
+  const spanB  = ichimokuMid(highs, lows, ICHIMOKU_SENKOU_B, n);
+  if (tenkan == null || kijun == null || spanB == null) return null;
+  const spanA = (tenkan + kijun) / 2;
+
+  let cloud: { top: number; bottom: number } | null = null;
+  if (n >= ICHIMOKU_CLOUD_MIN_BARS) {
+    const past = n - ICHIMOKU_KIJUN;
+    const pastTenkan = ichimokuMid(highs, lows, ICHIMOKU_TENKAN, past);
+    const pastKijun  = ichimokuMid(highs, lows, ICHIMOKU_KIJUN, past);
+    const pastSpanB  = ichimokuMid(highs, lows, ICHIMOKU_SENKOU_B, past);
+    if (pastTenkan != null && pastKijun != null && pastSpanB != null) {
+      const pastSpanA = (pastTenkan + pastKijun) / 2;
+      cloud = {
+        top:    Math.max(pastSpanA, pastSpanB),
+        bottom: Math.min(pastSpanA, pastSpanB),
+      };
+    }
+  }
+
+  return { tenkan, kijun, spanA, spanB, cloud };
+}
+
 // ── Ichimoku cloud score (-100 to +100) ───────────────────────
 export function calcIchimokuScore(candles: OHLCV[]): number {
-  if (candles.length < 52) return 0;
-  const highs  = candles.map(c => c.h);
-  const lows   = candles.map(c => c.l);
-  const closes = candles.map(c => c.c);
-  const n      = candles.length;
-
-  const tenkan  = (Math.max(...highs.slice(-9))  + Math.min(...lows.slice(-9)))  / 2;
-  const kijun   = (Math.max(...highs.slice(-26)) + Math.min(...lows.slice(-26))) / 2;
-  const spanA   = (tenkan + kijun) / 2;
-  const spanB   = (Math.max(...highs.slice(-52)) + Math.min(...lows.slice(-52))) / 2;
-  const price   = closes[n - 1];
+  if (!Array.isArray(candles)) return 0;
+  const lines = calcIchimoku(candles.map(c => c?.h), candles.map(c => c?.l));
+  // 봉이 모자라거나 못 읽은 봉이 섞였다. 0은 이 함수에서 **중립**이고,
+  // 봉 부족일 때 예전에도 0을 돌려줬다 — 하락 쪽으로 기울이지 않는다.
+  if (!lines) return 0;
+  const price = Number(candles[candles.length - 1]?.c);
+  if (!Number.isFinite(price)) return 0;
+  const { tenkan, kijun, spanA, spanB } = lines;
 
   let score = 0;
   if (price > spanA && price > spanB) score += 50;

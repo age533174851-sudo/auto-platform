@@ -118,7 +118,21 @@ export function challengeStatusView(i: {
  * 읽을 수 없는 값이 하나라도 있으면 **null이다 — 0%로 적지 않는다.**
  */
 export function challengeProgressPct(i: {
-  balance: number | null | undefined;
+  /**
+   * **거래로 번 돈** (실현 + 미실현). 못 구했으면 `null` — 막대를 그리지 않는다.
+   *
+   * 예전에는 이 자리가 `balance` 였고 `(balance − initial) / span` 을 썼다.
+   * `balance` 는 **현금**이지 총자산이 아니다. 그래서 거래로 번 돈이 0인데도
+   * 막대가 움직였다 (기준 main `42e1ee90` 실측, 시작 10,000 · 목표 12,000):
+   *
+   *   증거금 3,000 이 묶여 현금 7,000   →  0%   (「하나도 못 왔다」로 보인다)
+   *   51,258.32 를 충전해 현금 61,258.32 →  **100%** (막대가 가득 찬다)
+   *
+   * 막대가 뜻해야 하는 것은 「거래로 번 돈이 목표 폭의 몇 %인가」다. 그 값은
+   * `challengeView` 가 판정 정본(`paperReturnVerdict`)으로 이미 구해
+   * `netPnl` 에 담아 준다 — 여기서 다시 계산하지 않는다.
+   */
+  netPnl: number | null | undefined;
   initialEquity: number | null | undefined;
   targetEquity: number | null | undefined;
 }): number | null {
@@ -126,13 +140,13 @@ export function challengeProgressPct(i: {
   // 0%로 새어 나가고, 화면은 "목표까지 하나도 못 왔다"로 읽는다 —
   // 확인하지 못한 것을 통과로 세는 그 고장이다. 시험이 이걸 잡았다.
   const num = (v: any): number => (v == null || v === '' ? NaN : Number(v));
-  const bal = num(i?.balance);
+  const net = num(i?.netPnl);
   const init = num(i?.initialEquity);
   const tgt = num(i?.targetEquity);
-  if (!Number.isFinite(bal) || !Number.isFinite(init) || !Number.isFinite(tgt)) return null;
+  if (!Number.isFinite(net) || !Number.isFinite(init) || !Number.isFinite(tgt)) return null;
   const span = tgt - init;
   if (!(span > 0)) return null;
-  const pct = ((bal - init) / span) * 100;
+  const pct = (net / span) * 100;
   // 목표를 넘겨도 100을 넘겨 적지 않고, 아래로 빠져도 0 아래로 적지 않는다.
   // 막대를 그리는 값이지 성적이 아니다.
   return Math.max(0, Math.min(100, pct));
