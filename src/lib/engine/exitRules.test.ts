@@ -1,5 +1,5 @@
 import { test, eq, assert } from '../../test/harness';
-import { exitOnBar, exitOnMark, type ExitPos, type Bar } from './exitRules';
+import { exitOnBar, exitOnMark, exitSide, type ExitPos, type Bar } from './exitRules';
 import { checkExitTrigger, type PaperFill } from './paperExecution';
 import { planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 
@@ -486,4 +486,70 @@ export function runExitRulesTests() {
       assert(bad.length === 0, bad.join(' | '));
     });
   }
+
+  // ── 방향을 못 읽으면 닫지 않는다 ─────────────────────────
+  //
+  // 예전 판정은 `'SHORT'` 가 아닌 **모든 값을 롱**으로 읽었다. 숏의
+  // 손절·청산가는 진입가보다 **위**에 있으므로 롱 부등호(`저가 <= 청산가`)는
+  // 숏이 이익 구간일 때조차 참이다 — 기준 SHA `b1032e91` 코드에 직접 돌려
+  // 본 값(숏 진입 100 · 손절 105 · 익절 90 · 청산 112 · 현재가 97):
+  //
+  //   side 'SHORT'  -> null (옳다)
+  //   side 'short' · 'Short' · 'SELL' · '' · null · undefined · 0
+  //                 -> LIQUIDATION @ 97 「청산가 112 도달」
+  //
+  // **이익 중인 숏이 청산으로 닫히고 그 체결이 모의 장부에 남았다.**
+  test('★ 방향을 못 읽으면 닫지 않는다 — 이익 중인 숏을 청산으로 적지 않는다', () => {
+    const shortPos = (side: unknown): ExitPos => ({
+      side, entry: 100, stop: 105, takeProfit: 90, liquidation: 112, openedAt: H,
+    } as any);
+    const bad: string[] = [];
+
+    // 방향을 **모르는** 값: 닫지 않는다
+    for (const side of ['SELL', 'BUY', '', '  ', 'longg', null, undefined, 0, 1, true, [], {}] as unknown[]) {
+      const hit = exitOnMark(shortPos(side), 97, H + 1000, CFG);
+      if (hit !== null) {
+        bad.push(`side=${String(JSON.stringify(side))}: ${hit.reason} @ ${hit.price} — 닫으면 안 된다`);
+      }
+    }
+
+    // 같은 값을 **다르게 적은 것**은 읽는다 — 'SHORT' 와 똑같이 판정돼야 한다
+    const canon = exitOnMark(shortPos('SHORT'), 97, H + 1000, CFG);
+    eq(canon, null, '대조군: 이익 중인 숏은 닫히지 않는다');
+    for (const side of ['short', 'Short', ' SHORT ', 'sHoRt'] as string[]) {
+      const hit = exitOnMark(shortPos(side), 97, H + 1000, CFG);
+      if (hit !== null) bad.push(`side='${side}': ${hit.reason} — 'SHORT' 와 같아야 한다`);
+    }
+    // 그리고 숏이 **실제로 손절에 닿으면** 표기가 달라도 닫힌다 (관문이 전부를 막은 것이 아니다)
+    for (const side of ['SHORT', 'short', ' Short '] as string[]) {
+      const hit = exitOnMark(shortPos(side), 106, H + 1000, CFG);
+      if (hit?.reason !== 'SL') bad.push(`side='${side}' 현재가 106: ${hit?.reason ?? 'null'} — SL 이어야 한다`);
+    }
+    // 롱도 대소문자만 다른 표기를 읽는다
+    for (const side of ['long', 'LONG', ' Long '] as string[]) {
+      const hit = exitOnMark({ side, entry: 100, stop: 98, takeProfit: 104, liquidation: 90, openedAt: H } as any,
+        97, H + 1000, CFG);
+      if (hit?.reason !== 'SL') bad.push(`롱 side='${side}' 현재가 97: ${hit?.reason ?? 'null'} — SL 이어야 한다`);
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
+  test('★ exitSide — 표기 차이는 읽고, 모르는 값은 null 이다', () => {
+    const bad: string[] = [];
+    for (const [v, want] of [
+      ['LONG', 'LONG'], ['long', 'LONG'], [' Long ', 'LONG'], ['\tLONG\n', 'LONG'],
+      ['SHORT', 'SHORT'], ['short', 'SHORT'], [' sHoRt ', 'SHORT'],
+    ] as Array<[string, string]>) {
+      const got = exitSide(v);
+      if (got !== want) bad.push(`exitSide(${JSON.stringify(v)}) = ${String(got)} ≠ ${want}`);
+    }
+    // 주문 표기(BUY|SELL)를 포지션 방향으로 **옮기지 않는다** — 지어내는 것이다
+    for (const v of ['BUY', 'SELL', 'buy', 'sell', 'LONGG', 'SHORTS', '', ' ', null, undefined,
+                     0, 1, -1, NaN, true, false, [], ['LONG'], {}] as unknown[]) {
+      const got = exitSide(v);
+      if (got !== null) bad.push(`exitSide(${String(JSON.stringify(v))}) = ${String(got)} — null 이어야 한다`);
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
 }
