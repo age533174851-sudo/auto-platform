@@ -167,6 +167,47 @@ export function placeOrder(
 }
 
 /* ── Metrics ── */
+
+/** 시세로 볼 수 있는 값인가 — 0·음수·NaN·Infinity는 시세가 아니다 */
+function usableMark(v: number | null | undefined): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+export interface HoldingMark {
+  /** 현재가를 확인했는가 */
+  priced:    boolean;
+  /** 확인한 현재가. 못 받았으면 null — 평단으로 메우지 않는다 */
+  markPrice: number | null;
+  /** 평가액. 시세가 없으면 **평단 기준**이다(`priced`로 구분한다) */
+  value:     number;
+  /** 평가손익. 시세가 없으면 null — 0으로 적으면 본전으로 읽힌다 */
+  pnl:       number | null;
+  pnlPct:    number | null;
+}
+
+/**
+ * 보유 한 줄의 평가.
+ *
+ * 예전 화면은 현재가가 없으면 평단을 현재가로 대신 써서 `+₩0 (+0.00%)`를
+ * 그렸다. 확인하지 못한 손익은 0이 아니다.
+ */
+export function holdingMark(
+  p: PaperPosition,
+  priceLookup: (symbol: string) => number | null
+): HoldingMark {
+  const mark = usableMark(priceLookup(p.symbol));
+  if (mark == null) {
+    return { priced: false, markPrice: null, value: p.avgPrice * p.qty, pnl: null, pnlPct: null };
+  }
+  return {
+    priced: true,
+    markPrice: mark,
+    value: mark * p.qty,
+    pnl: (mark - p.avgPrice) * p.qty,
+    pnlPct: p.avgPrice > 0 ? ((mark - p.avgPrice) / p.avgPrice) * 100 : null,
+  };
+}
+
 export function calcMetrics(
   account: PaperAccount,
   priceLookup: (symbol: string) => number | null
@@ -178,18 +219,18 @@ export function calcMetrics(
   realized: number;
   unrealized: number;
   winRate: number;
+  /** 현재가를 못 받아 평단 기준으로 계산된 종목. 비어 있지 않으면 위 평가값은 추정이다 */
+  unpricedSymbols: string[];
 } {
   const safe = Array.isArray(account?.positions) ? account.positions : [];
   let positionValue = 0;
   let unrealized = 0;
+  const unpricedSymbols: string[] = [];
   safe.forEach(p => {
-    const cur = priceLookup(p.symbol);
-    if (cur && Number.isFinite(cur)) {
-      positionValue += cur * p.qty;
-      unrealized += (cur - p.avgPrice) * p.qty;
-    } else {
-      positionValue += p.avgPrice * p.qty; // fallback
-    }
+    const m = holdingMark(p, priceLookup);
+    positionValue += m.value; // 시세가 없으면 평단 기준 — unpricedSymbols로 그 사실을 말한다
+    if (m.pnl != null) unrealized += m.pnl;
+    else unpricedSymbols.push(p.symbol);
   });
   const totalEquity = account.cash + positionValue;
   const initialCash = account.initialCash || INITIAL_CASH;
@@ -201,5 +242,5 @@ export function calcMetrics(
   const realized = sells.reduce((s, o) => s + (o.realized ?? 0), 0);
   const winRate = sells.length > 0 ? (wins.length / sells.length) * 100 : 0;
 
-  return { totalEquity, positionValue, pnl, pnlPct, realized, unrealized, winRate };
+  return { totalEquity, positionValue, pnl, pnlPct, realized, unrealized, winRate, unpricedSymbols };
 }
