@@ -200,12 +200,32 @@ export async function autoDisableAllStrategies(reason: string): Promise<AutoDisa
   };
   if (typeof window === 'undefined') return none;
 
+  // ★ **`listStrategies()` 가 던지기만 기다리면 못 잡는다.**
+  //
+  //   앞 커밋에서 이 catch 를 넣었지만, 같은 커밋의 `store.readAllCounted`
+  //   가 읽기 실패를 **빈 목록**으로 바꿔서 이 블록은 영원히 돌지 않았다.
+  //   2026-12-10 실측 (활성 전략 2개가 저장된 상태에서 `getItem` 이 던짐):
+  //
+  //     attempted 0 · disabled 0 · listReadFailed **false** · note 빈값
+  //     두 전략은 `enabled: true` 로 남고 정지 알림에도 적히지 않았다
+  //
+  //   그래서 예외만 보지 않고 **저장소가 읽혔는지(`readOk`)를 직접 본다.**
   let active: { id: string }[] = [];
   try {
-    const { listStrategies } = await import('@/lib/strategies/store');
-    active = listStrategies().filter(s => s.enabled);
+    const { listStrategiesVerdict } = await import('@/lib/strategies/store');
+    const v = listStrategiesVerdict();
+    if (!v.readOk) {
+      const out: AutoDisableResult = {
+        ...none, listReadFailed: true,
+        note: `전략 목록을 읽지 못해 한 건도 끄지 못했습니다 (${v.why})`
+          + ' — 켜져 있던 봇은 그대로 돕니다',
+      };
+      notifyStop(reason, out);
+      return out;
+    }
+    active = v.strategies.filter(s => s.enabled);
   } catch {
-    // **목록을 못 읽은 것은 "활성 전략 0개"가 아니다.**
+    // 모듈 자체를 못 불렀다. **"활성 전략 0개"가 아니다.**
     const out: AutoDisableResult = {
       ...none, listReadFailed: true,
       note: '전략 목록을 읽지 못해 한 건도 끄지 못했습니다 — 켜져 있던 봇은 그대로 돕니다',

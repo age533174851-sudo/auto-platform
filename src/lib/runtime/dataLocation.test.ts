@@ -287,4 +287,134 @@ export function runDataLocationTests() {
       assert(api.saveStrategy(okRow, { keepUpdatedAt: true }) != null, '대조군이 저장되지 않았다');
     });
   });
+
+  // ── 못 읽은 목록을 "빈 목록"으로 읽지 않는다 ──────────────
+  //
+  // 앞 커밋의 내 계약이 틀렸다: `getItem` 예외·파싱 실패·배열 아님을 모두
+  // `{ strategies: [], dropped: 0 }` 으로 바꿔서 **"읽었는데 비었다"와
+  // "못 읽었다"가 같은 값**이 됐고, 같은 커밋에서 더한
+  // `guard.listReadFailed` 는 영원히 false 였다. 아래 값은 2026-12-10 에
+  // `store.ts` 를 가짜 `localStorage` 로 직접 돌려서 잰 것이다.
+
+  /** 읽기/쓰기를 각각 던지게 만들 수 있는 저장소 */
+  function withBrokenStore<T>(
+    raw: string | undefined,
+    opts: { getThrows?: boolean; setThrows?: boolean },
+    body: (api: any, cell: Record<string, string>) => T,
+  ): T {
+    const g = globalThis as any;
+    const had = 'window' in g;
+    const prev = g.window;
+    const cell: Record<string, string> = {};
+    if (raw !== undefined) cell[KEY] = raw;
+    g.window = {
+      localStorage: {
+        getItem: (k: string) => {
+          if (opts.getThrows) throw new Error('SecurityError');
+          return k in cell ? cell[k] : null;
+        },
+        setItem: (k: string, v: string) => {
+          if (opts.setThrows) throw new Error('QuotaExceededError');
+          cell[k] = v;
+        },
+        removeItem: (k: string) => { delete cell[k]; },
+      },
+    };
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      return body(require('../strategies/store'), cell);
+    } finally {
+      if (had) g.window = prev; else delete g.window;
+    }
+  }
+
+  const TWO_ON = JSON.stringify([
+    { id: 'a', name: 'a', updatedAt: 1000, createdAt: 0, enabled: true },
+    { id: 'b', name: 'b', updatedAt: 2000, createdAt: 0, enabled: true },
+  ]);
+
+  test('★ 못 읽은 목록과 빈 목록을 구분한다', () => {
+    const bad: string[] = [];
+
+    // 못 읽은 세 가지
+    withBrokenStore(TWO_ON, { getThrows: true }, (api) => {
+      const v = api.listStrategiesVerdict();
+      if (v.readOk !== false) bad.push('getItem 예외인데 readOk=' + v.readOk);
+      if (!v.why) bad.push('getItem 예외인데 why 가 비었다');
+    });
+    withBrokenStore('[{"id":"a","updatedAt":1', {}, (api) => {
+      const v = api.listStrategiesVerdict();
+      if (v.readOk !== false) bad.push('잘린 JSON 인데 readOk=' + v.readOk);
+    });
+    withBrokenStore('{"not":"an array"}', {}, (api) => {
+      const v = api.listStrategiesVerdict();
+      if (v.readOk !== false) bad.push('배열이 아닌데 readOk=' + v.readOk);
+    });
+
+    // **읽었는데 비어 있는** 두 가지 — 이쪽은 readOk=true 여야 한다
+    withBrokenStore(undefined, {}, (api) => {
+      const v = api.listStrategiesVerdict();
+      if (v.readOk !== true) bad.push('값이 없는 것은 읽은 것이다: readOk=' + v.readOk);
+      if (v.strategies.length !== 0) bad.push('빈 목록이어야 한다');
+    });
+    withBrokenStore('[]', {}, (api) => {
+      const v = api.listStrategiesVerdict();
+      if (v.readOk !== true) bad.push('빈 배열은 읽은 것이다: readOk=' + v.readOk);
+      if (v.why !== '') bad.push('읽었으면 why 는 비어야 한다: ' + v.why);
+    });
+
+    eq(bad.join(' | '), '');
+  });
+
+  test('★ 못 읽은 목록 위에 쓰지 않는다 — 덮어쓰기로 전략을 잃지 않는다', () => {
+    // 고치기 전 실측: getItem 이 던진 뒤 saveStrategy(new) 를 부르면
+    // `[]` 위에 새 한 줄을 써서 **기존 2행이 사라졌다.**
+    const bad: string[] = [];
+
+    withBrokenStore(TWO_ON, { getThrows: true }, (api, cell) => {
+      eq(api.saveStrategy({ id: 'new', name: 'new', updatedAt: 5000, createdAt: 0 }), null);
+      eq(api.toggleEnabled('a', false), null);
+      eq(api.deleteStrategy('a'), false);
+      eq(api.duplicateStrategy('a'), null);
+      // 저장소는 손대지 않았다
+      const kept = JSON.parse(cell[KEY]).map((x: any) => x.id).join(',');
+      if (kept !== 'a,b') bad.push('저장소가 바뀌었다: [' + kept + ']');
+    });
+
+    // 파싱 실패에서도 같다
+    withBrokenStore('[{"id":"a","updatedAt":1', {}, (api, cell) => {
+      eq(api.saveStrategy({ id: 'new', name: 'new', updatedAt: 1, createdAt: 0 }), null);
+      if (cell[KEY] !== '[{"id":"a","updatedAt":1') bad.push('깨진 값을 덮어썼다');
+    });
+
+    eq(bad.join(' | '), '');
+  });
+
+  test('★ 복제도 쓰기 실패를 성공으로 적지 않는다', () => {
+    // 고치기 전: writeAll 의 false 를 무시하고 복제본을 돌려줬다.
+    withBrokenStore(TWO_ON, { setThrows: true }, (api, cell) => {
+      eq(api.duplicateStrategy('a'), null);
+      eq(JSON.parse(cell[KEY]).length, 2);
+    });
+    // 대조군 — 쓰기가 되면 복제된다
+    withBrokenStore(TWO_ON, {}, (api, cell) => {
+      const c = api.duplicateStrategy('a');
+      assert(c != null && c.id !== 'a', JSON.stringify(c));
+      eq(JSON.parse(cell[KEY]).length, 3);
+      eq(c.enabled, false);
+    });
+    // 없는 원본은 null
+    withBrokenStore(TWO_ON, {}, (api) => { eq(api.duplicateStrategy('없음'), null); });
+  });
+
+  test('★ 대조군 — 읽히는 저장소에서는 네 함수가 예전처럼 동작한다', () => {
+    withBrokenStore(TWO_ON, {}, (api, cell) => {
+      assert(api.saveStrategy({ id: 'c', name: 'c', updatedAt: 1, createdAt: 1 }) != null, 'save');
+      eq(JSON.parse(cell[KEY]).length, 3);
+      const off = api.toggleEnabled('a', false);
+      assert(off != null && off.enabled === false, JSON.stringify(off));
+      eq(api.deleteStrategy('b'), true);
+      eq(JSON.parse(cell[KEY]).map((x: any) => x.id).sort().join(','), 'a,c');
+    });
+  });
 }

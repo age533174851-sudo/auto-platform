@@ -32,20 +32,73 @@ function usableRow(v: unknown): v is UserStrategy {
   return typeof id === 'string' && id.trim() !== '';
 }
 
-function readAllCounted(): { strategies: UserStrategy[]; dropped: number } {
-  if (typeof window === 'undefined') return { strategies: [], dropped: 0 };
+/**
+ * 저장소를 **읽었는가**, 그리고 읽었다면 무엇이었는가.
+ *
+ * ★ **`readOk` 가 있는 이유 — 이 앞 커밋의 내 계약이 틀렸다.**
+ *
+ * 앞 커밋의 `readAllCounted` 는 `getItem` 예외·`JSON.parse` 실패·배열이
+ * 아닌 값을 모두 `{ strategies: [], dropped: 0 }` 으로 바꿨다. 그래서
+ * **"읽었는데 비어 있다"와 "못 읽었다"가 같은 값이 됐고**, 내가 같은
+ * 커밋에서 더한 `guard.listReadFailed` 는 영원히 `false` 였다.
+ *
+ * 2026-12-10 실측 (이 파일을 가짜 `localStorage` 로 그대로 돌림,
+ * 저장소에 활성 전략 2개가 들어 있는 상태):
+ *
+ *   getItem 이 던짐  → strategies 0 · dropped 0 · 못 읽었다는 표시 없음
+ *                      → `autoDisableAllStrategies` 가 **attempted 0 /
+ *                        listReadFailed false** 로 보고하고, 두 전략은
+ *                        `enabled: true` 로 남는다. 알림에도 안 적힌다
+ *   잘린 JSON        → 위와 같음 (정상 빈 목록과 구분되지 않는다)
+ *   getItem 이 던진 뒤 `saveStrategy(new)`
+ *                    → `readAll()` 이 `[]` 이므로 **기존 2행을 새 1행으로
+ *                      덮었다.** 읽지 못한 목록 위에 쓴 것이다 — 데이터 손실
+ *
+ * 그래서 **못 읽은 것과 빈 것을 분리한다.** 값이 없는 것(`raw == null`)만
+ * "읽었고 비어 있다"다. 예외·파싱 실패·모양 불일치는 **못 읽은 것**이고,
+ * 그 상태에서는 아래 쓰기 함수들이 **아무것도 쓰지 않는다.**
+ */
+type ReadVerdict =
+  | { readOk: true;  strategies: UserStrategy[]; dropped: number; why: '' }
+  | { readOk: false; strategies: UserStrategy[]; dropped: number; why: string };
+
+function readAllCounted(): ReadVerdict {
+  if (typeof window === 'undefined') {
+    return { readOk: false, strategies: [], dropped: 0, why: '브라우저가 아닙니다' };
+  }
+  let raw: string | null;
   try {
-    const raw = window.localStorage.getItem(KEY);
-    if (!raw) return { strategies: [], dropped: 0 };
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return { strategies: [], dropped: 0 };
-    const strategies = parsed.filter(usableRow);
-    return { strategies, dropped: parsed.length - strategies.length };
-  } catch { return { strategies: [], dropped: 0 }; }
+    raw = window.localStorage.getItem(KEY);
+  } catch {
+    return { readOk: false, strategies: [], dropped: 0,
+      why: '브라우저 저장소를 읽지 못했습니다 (차단되었거나 접근할 수 없습니다)' };
+  }
+  // **값이 없는 것만 "비어 있다"다.** 아직 아무 전략도 저장한 적이 없는 상태다.
+  if (raw == null || raw === '') return { readOk: true, strategies: [], dropped: 0, why: '' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { readOk: false, strategies: [], dropped: 0,
+      why: '저장된 전략 목록을 해석하지 못했습니다 (값이 깨져 있습니다)' };
+  }
+  if (!Array.isArray(parsed)) {
+    return { readOk: false, strategies: [], dropped: 0,
+      why: '저장된 전략 목록의 모양이 목록이 아닙니다' };
+  }
+  const strategies = parsed.filter(usableRow);
+  return { readOk: true, strategies, dropped: parsed.length - strategies.length, why: '' };
 }
 
-function readAll(): UserStrategy[] {
-  return readAllCounted().strategies;
+/**
+ * 쓰기 전에 **기존 목록을 읽는다.** 못 읽었으면 `null` 이다 —
+ * 부르는 쪽은 그때 **아무것도 쓰지 않는다.**
+ *
+ * 읽지 못한 목록 위에 read-modify-write 를 하면 모르는 것을 지운다.
+ */
+function listForWrite(): UserStrategy[] | null {
+  const r = readAllCounted();
+  return r.readOk ? r.strategies : null;
 }
 
 /**
@@ -90,8 +143,16 @@ export function listStrategiesVerdict(): {
   dropped: number;
   /** 수정 시각을 읽지 못해 최신순에서 뺀 전략 수 */
   undated: number;
+  /**
+   * 저장소를 **읽었는가.** `false` 면 `strategies` 가 빈 것은
+   * "전략이 없다"가 아니라 **"모른다"**다 — 화면·판정기는 그것을
+   * 0으로 적지 않는다.
+   */
+  readOk: boolean;
+  /** `readOk` 가 false 인 이유. 읽었으면 빈 문자열 */
+  why: string;
 } {
-  const { strategies, dropped } = readAllCounted();
+  const { strategies, dropped, readOk, why } = readAllCounted();
   const dated = strategies.filter(s => !updatedAtUnreadable(s));
   const undated = strategies.filter(s => updatedAtUnreadable(s));
   return {
@@ -101,6 +162,8 @@ export function listStrategiesVerdict(): {
     ],
     dropped,
     undated: undated.length,
+    readOk,
+    why,
   };
 }
 
@@ -132,7 +195,10 @@ export interface SaveOptions {
  * "방금 고친 것"이 되어 다른 기기의 진짜 변경을 이긴다.
  */
 export function saveStrategy(s: UserStrategy, opts?: SaveOptions): UserStrategy | null {
-  const list = readAll();
+  // **기존 목록을 못 읽었으면 쓰지 않는다.** 실측: `getItem` 이 던진 뒤
+  // 이 함수를 부르면 `[]` 위에 새 한 줄을 써서 **기존 2행을 덮었다.**
+  const list = listForWrite();
+  if (list === null) return null;
   const idx = list.findIndex(x => x.id === s.id);
   const now = Date.now();
   let updated: UserStrategy;
@@ -152,9 +218,16 @@ export function saveStrategy(s: UserStrategy, opts?: SaveOptions): UserStrategy 
   return updated;
 }
 
-/** 지웠는가. `false` 면 **저장소에는 아직 남아 있다.** */
+/**
+ * 지웠는가. `false` 면 **저장소에는 아직 남아 있다.**
+ *
+ * 기존 목록을 못 읽었으면 `false` 다 — 모르는 목록을 걸러 쓰면 **못 읽은
+ * 전략 전부를 지운다.**
+ */
 export function deleteStrategy(id: string): boolean {
-  return writeAll(readAll().filter(s => s.id !== id));
+  const list = listForWrite();
+  if (list === null) return false;
+  return writeAll(list.filter(s => s.id !== id));
 }
 
 /**
@@ -166,7 +239,8 @@ export function deleteStrategy(id: string): boolean {
  * 꺼졌다고 적으면 그 봇은 계속 돈다.
  */
 export function toggleEnabled(id: string, enabled: boolean): UserStrategy | null {
-  const list = readAll();
+  const list = listForWrite();
+  if (list === null) return null;
   const idx = list.findIndex(s => s.id === id);
   if (idx < 0) return null;
   const next = { ...list[idx], enabled, updatedAt: Date.now() };
@@ -175,8 +249,16 @@ export function toggleEnabled(id: string, enabled: boolean): UserStrategy | null
   return next;
 }
 
+/**
+ * 복제한다. `null` 은 **복제되지 않았다**는 뜻이다 — 원본이 없거나,
+ * 기존 목록을 못 읽었거나, 쓰기가 실패했다.
+ *
+ * ★ 실측: 예전에는 `writeAll(list)` 의 `false` 를 **무시하고** 복제본을
+ * 돌려줬다. 저장소에는 원래 2행만 남았는데 화면은 복제 성공으로 알았다.
+ */
 export function duplicateStrategy(id: string): UserStrategy | null {
-  const list = readAll();
+  const list = listForWrite();
+  if (list === null) return null;
   const src  = list.find(s => s.id === id);
   if (!src) return null;
   const now = Date.now();
@@ -192,7 +274,7 @@ export function duplicateStrategy(id: string): UserStrategy | null {
     updatedAt: now,
   };
   list.push(copy);
-  writeAll(list);
+  if (!writeAll(list)) return null;
   return copy;
 }
 
