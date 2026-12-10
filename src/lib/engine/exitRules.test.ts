@@ -1,6 +1,6 @@
 import { test, eq, assert } from '../../test/harness';
 import { exitOnBar, exitOnMark, exitSide, type ExitPos, type Bar } from './exitRules';
-import { checkExitTrigger, type PaperFill } from './paperExecution';
+import { checkExitTrigger, applySlippage, computeClose, unrealizedPnl, type PaperFill } from './paperExecution';
 import { planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 
 export function runExitRulesTests() {
@@ -550,6 +550,67 @@ export function runExitRulesTests() {
       if (got !== null) bad.push(`exitSide(${String(JSON.stringify(v))}) = ${String(got)} — null 이어야 한다`);
     }
     assert(bad.length === 0, bad.join('\n  '));
+  });
+
+
+  // ── 방향 표기가 돈을 뒤집던 것 ─────────────────────────────
+  //
+  // `paperExecution` 의 세 자리가 `side === 'LONG'` 글자 비교였다. 그 글자와
+  // 다른 모든 값이 숏으로 읽혔고, `paperStore.closePaperPosition` 은
+  // `side: pos.side` 로 DB 값을 날것으로 넘긴다(`paperStore.ts:209`).
+  // `paper_positions.side` 에는 CHECK 가 없다(`010_paper_trading.sql:14`).
+  //
+  // 기준 SHA `b1032e91` 에서 실행 — 롱 진입 100 을 110 에 닫는다(실제 +10):
+  //
+  //   side 'LONG'                     -> realizedPnl +10 · 미실현 +10 · 슬리피지 101
+  //   side 'long' · 'Long' · ' LONG '  -> realizedPnl -10 · 미실현 -10 · 슬리피지  99
+  //
+  // 이익이 손실로 **모의 장부와 계좌 잔고에** 적히고, 진입 슬리피지는
+  // 유리한 쪽으로 붙는다(그 함수 머리말이 막으려는 낙관 편향 그대로다).
+  test('★ 방향 표기만 달라도 손익 부호가 뒤집히지 않는다', () => {
+    const fill = (side: unknown): PaperFill => ({
+      side, entryPrice: 100, fillPrice: 100, quantity: 1, notional: 100,
+      leverage: 1, margin: 100, entryFee: 0, liquidationPrice: 50,
+    } as any);
+    const bad: string[] = [];
+
+    // 롱: 110 에 닫으면 +10 이어야 한다
+    for (const side of ['LONG', 'long', 'Long', ' LONG ', '\tlong\n'] as string[]) {
+      const c = computeClose(fill(side), 110, 'TP', { feeRatePct: 0 });
+      if (c.realizedPnl !== 10) bad.push(`롱 side='${side}' 실현손익 ${c.realizedPnl} ≠ +10`);
+      const u = unrealizedPnl(fill(side), 110);
+      if (u.pnl !== 10) bad.push(`롱 side='${side}' 미실현 ${u.pnl} ≠ +10`);
+      // 진입 슬리피지는 **불리한 쪽**이다 — 롱은 더 비싸게 산다
+      const sl = applySlippage(100, side as any, 1);
+      if (sl !== 101) bad.push(`롱 side='${side}' 슬리피지 ${sl} ≠ 101 (유리한 쪽으로 붙었다)`);
+    }
+
+    // 숏: 110 에 닫으면 -10 이어야 한다 (대조군 — 숏 판정이 깨지지 않았다)
+    for (const side of ['SHORT', 'short', ' Short '] as string[]) {
+      const c = computeClose(fill(side), 110, 'SL', { feeRatePct: 0 });
+      if (c.realizedPnl !== -10) bad.push(`숏 side='${side}' 실현손익 ${c.realizedPnl} ≠ -10`);
+      const sl = applySlippage(100, side as any, 1);
+      if (sl !== 99) bad.push(`숏 side='${side}' 슬리피지 ${sl} ≠ 99`);
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
+  // **아직 못 고친 절반을 시험으로 못 박는다.**
+  //
+  // `'SELL'` · `''` · `null` 처럼 **방향을 아예 모르는** 값은 이 세 함수가
+  // 거부할 수 없다 — `computeClose` 는 `PaperClose` 를 반드시 돌려주고,
+  // 거부는 호출부가 해야 한다(`paperStore` 가 `entryFee` 를 그렇게 막는다).
+  // 그 파일은 열린 PR #379 · #380 이 잡고 있다. 지금 동작은 **숏과 같다** —
+  // 바뀌지 않았다는 것을 적어 두어, 누가 고칠 때 이 줄이 먼저 빨개진다.
+  test('★ 방향을 아예 모르는 값은 아직 숏으로 계산된다 (호출부 점유 · 미해결 기록)', () => {
+    const fill = (side: unknown): PaperFill => ({
+      side, entryPrice: 100, fillPrice: 100, quantity: 1, notional: 100,
+      leverage: 1, margin: 100, entryFee: 0, liquidationPrice: 50,
+    } as any);
+    for (const side of ['SELL', 'BUY', '', null, undefined, 0] as unknown[]) {
+      eq(computeClose(fill(side), 110, 'SL', { feeRatePct: 0 }).realizedPnl, -10,
+        `side=${String(JSON.stringify(side))} 가 숏과 다른 답을 냈다 — 이 시험을 고치기 전에 호출부 거부를 먼저 넣어야 한다`);
+    }
   });
 
 }
