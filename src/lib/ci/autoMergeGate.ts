@@ -72,6 +72,9 @@ export interface CheckLike {
   conclusion: CheckConclusion;
   /** 이 검사가 어느 커밋에서 돌았는가 */
   headSha?: string | null;
+  /** Actions execution evidence; it may exist without a check-run/job. */
+  source?: 'workflow_run';
+  runId?: number;
 }
 
 /** commit status API(Vercel 등이 쓴다) */
@@ -136,7 +139,7 @@ export interface GateVerdict {
 
 /** 실패로 취급하는 결론. **성공이 아닌 것은 성공이 아니다** */
 const BAD_CONCLUSIONS = new Set([
-  'failure', 'cancelled', 'timed_out', 'action_required', 'stale',
+  'failure', 'cancelled', 'timed_out', 'action_required', 'stale', 'startup_failure',
 ]);
 /** 통과로 볼 수 있는 결론. neutral·skipped는 '안 돌았지만 막지 않는다'는 뜻이다 */
 const OK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
@@ -319,7 +322,8 @@ export function autoMergeTechnicalGate(pr: PrFacts): GateVerdict {
 
   // 끝났는데 결론이 성공 계열이 아닌 것 — 모르는 값도 여기서 걸린다.
   const unknown = mine.filter(c =>
-    c.status === 'completed' && !OK_CONCLUSIONS.has(String(c.conclusion)));
+    c.status === 'completed' && (c.source === 'workflow_run'
+      ? c.conclusion !== 'success' : !OK_CONCLUSIONS.has(String(c.conclusion))));
   if (unknown.length > 0) {
     return {
       merge: false, code: 'CHECKS_FAILED', details: d,

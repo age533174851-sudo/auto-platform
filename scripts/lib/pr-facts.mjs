@@ -30,6 +30,8 @@
 // 미해결 리뷰를 무시하고 통과시킨다. 판정기는 null을 받으면 막는다 —
 // 그게 맞는 결과다 (`CLAUDE.md`: UNKNOWN을 0으로 적지 않는다).
 
+import { workflowRunFacts } from './workflow-run-facts.mjs';
+
 /**
  * 리뷰 스레드 응답 → 미해결 개수. **모르면 null.**
  *
@@ -343,7 +345,8 @@ export async function baseTip({ api, repo, ref, log = () => {} }) {
 }
 
 /** 한 PR의 사실을 전부 모은다. 상세 조회 실패면 null. */
-export async function gatherFacts({ api, graphql, repo, owner, name, number, log = () => {}, sleep }) {
+export async function gatherFacts({ api, graphql, repo, owner, name, number, log = () => {}, sleep,
+  selfRunId = process.env.GITHUB_RUN_ID || null }) {
   const detail = await prDetail({ api, repo, number, log, sleep });
   if (!detail?.ok) {
     log(`#${number} 상세 조회 실패 HTTP ${detail?.status}`);
@@ -356,13 +359,19 @@ export async function gatherFacts({ api, graphql, repo, owner, name, number, log
   // 낡은 값과 비교하면 뒤처진 PR이 `ahead`로 통과한다 (`baseTip` 설명 참고).
   const tip = await baseTip({ api, repo, ref: pr.base?.ref, log });
 
-  const [runs, statuses, review, contains] = await Promise.all([
+  const [runs, statuses, review, contains, workflows] = await Promise.all([
     api(`/repos/${repo}/commits/${headSha}/check-runs?per_page=100`),
     api(`/repos/${repo}/commits/${headSha}/status`),
     reviewFacts({ api, graphql, repo, owner, name, number, log }),
     // tip을 못 읽었으면 **비교하지 않는다** — null이면 게이트가 막는다.
     tip ? headContainsBase({ api, repo, baseSha: tip, headSha, log })
         : Promise.resolve(null),
+    workflowRunFacts({ api, repo, headSha, headBranch: pr.head.ref, selfRunId }),
   ]);
-  return buildFacts({ pr, runs, statuses, review, contains, baseSha: tip });
+  const facts = buildFacts({ pr, runs, statuses, review, contains, baseSha: tip });
+  // Workflow records are CI facts, not invented job/check-run receipts. Their
+  // source/run ID survive normalization and the gate applies workflow semantics.
+  facts.checks = facts.checks === null || workflows === null
+    ? null : [...facts.checks, ...workflows];
+  return facts;
 }
