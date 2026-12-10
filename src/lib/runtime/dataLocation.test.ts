@@ -235,4 +235,56 @@ export function runDataLocationTests() {
       eq(api.listStrategies().some((s: any) => s.id === 'a'), false);
     });
   });
+
+  test('★ 저장이 안 된 이유를 지어내지 않는다 — 시각 탓과 저장소 탓을 가른다', () => {
+    // 앞 커밋에서 `saveStrategy` 의 null 이 두 가지를 뜻하게 됐다.
+    // `pullStrategies` 는 그중 하나만 적고 있었다 — 서버 탓을 하던 쪽이다.
+    const { downloadFailReason } = require('../strategies/sync');
+    const bad: string[] = [];
+
+    // ① 서버가 준 시각을 못 읽은 경우 → 시각을 말한다
+    for (const v of [undefined, null, NaN, 'nope', {}, [], true] as any[]) {
+      const why = downloadFailReason({ id: 'x', name: 'x', updatedAt: v, createdAt: 0 });
+      if (!why.includes('수정 시각')) bad.push(`시각=${String(v)}: ${why}`);
+      if (why.includes('저장 공간')) bad.push(`시각=${String(v)}: 저장소 탓을 했다`);
+    }
+
+    // ② 시각은 멀쩡한데 저장이 안 된 경우 → 저장소를 말한다. **서버 탓을 하지 않는다**
+    for (const v of [1, 5000, Date.now()] as any[]) {
+      const why = downloadFailReason({ id: 'x', name: 'x', updatedAt: v, createdAt: 0 });
+      if (!why.includes('저장하지 못했습니다')) bad.push(`시각=${String(v)}: ${why}`);
+      if (why.includes('서버')) bad.push(`시각=${String(v)}: **서버 탓을 했다** — ${why}`);
+    }
+
+    // 줄 자체가 전략이 아니면 시각도 못 읽은 것이다
+    for (const row of [null, undefined, 'x', 5] as any[]) {
+      const why = downloadFailReason(row);
+      if (!why.includes('수정 시각')) bad.push(`row=${JSON.stringify(row)}: ${why}`);
+    }
+
+    eq(bad.join(' | '), '');
+  });
+
+  test('★ 실제로 store 가 null 을 주는 두 경로가 서로 다른 사유를 받는다', () => {
+    // 문구만 보지 않고 **`store.saveStrategy` 를 실제로 돌려** 두 경로를 만든다.
+    const { downloadFailReason } = require('../strategies/sync');
+    const okRow = { id: 'z', name: 'z', updatedAt: 5000, createdAt: 0 };
+    const badTime = { id: 'z', name: 'z', updatedAt: NaN, createdAt: 0 };
+
+    // 쓰기 실패 경로: 시각은 멀쩡하다
+    withStore([], (api) => {
+      eq(api.saveStrategy(okRow, { keepUpdatedAt: true }), null);
+      assert(downloadFailReason(okRow).includes('저장하지 못했습니다'),
+        downloadFailReason(okRow));
+    }, true);
+
+    // 시각 경로: 쓰기는 멀쩡하다
+    withStore([], (api) => {
+      eq(api.saveStrategy(badTime, { keepUpdatedAt: true }), null);
+      assert(downloadFailReason(badTime).includes('수정 시각'),
+        downloadFailReason(badTime));
+      // 대조군 — 둘 다 멀쩡하면 저장된다
+      assert(api.saveStrategy(okRow, { keepUpdatedAt: true }) != null, '대조군이 저장되지 않았다');
+    });
+  });
 }
