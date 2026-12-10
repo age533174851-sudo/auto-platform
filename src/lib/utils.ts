@@ -5,6 +5,9 @@ export function cvt(p: number | null | undefined, cur = 'KRW'): string {
   // 유효하지 않은 값은 '—'로 표시 (0인 척하면 사용자 혼란)
   if (p == null || !Number.isFinite(Number(p))) return '—';
   p = Number(p);
+  // 음수(손실·매도 금액)는 크기를 그대로 적고 '-'를 단다. 예전에는 아래
+  // 분기가 전부 양수만 보고 끝에서 '₩0'/'$0'을 돌려줘 손실이 0으로 그려졌다.
+  if (p < 0) return '-' + cvt(-p, cur);
   const c = CURRENCIES[cur] ?? CURRENCIES.KRW;
   if (cur === 'KRW') {
     if (p >= 1e12) return '₩' + (p/1e12).toFixed(1) + '조';

@@ -3,7 +3,7 @@
 import { calcTradePnL } from './index';
 import { test, close, gt, lt, assert, eq } from '../../test/harness';
 import { formatKRW, safePercent } from '../format';
-import { fmtPct, fmtPctSafe } from '../utils';
+import { fmtPct, fmtPctSafe, cvt } from '../utils';
 import { quoteCurrencyOf, estimateCalcTax } from './calcCurrency';
 import { readFileSync, readdirSync, statSync } from 'fs';
 import { resolve, join } from 'path';
@@ -138,6 +138,24 @@ export function runPnlTests() {
       return doubled.some(re => re.test(src));
     }).map(f => f.split(/[\\/]src[\\/]/).pop());
     eq(bad.join(','), '');
+  });
+
+  // ── 금액 표시: 손실을 ₩0으로 지우지 않는다 ──
+  //
+  // `cvt()`는 음수를 받으면 '₩0'(외화는 '$0')을 돌려줬다. 손실 거래
+  // 복기(TradeReplayModal)의 결과 금액과 리밸런싱 제안의 매도 금액
+  // (AllocationPanel — deltaAmount가 음수)이 그 값을 그대로 넘겨
+  // −₩52,000 손실이 빨간 '₩0'으로 그려졌다. 0이 아닌 것을 0으로 적지 않는다.
+  test('cvt: 음수 금액은 −부호를 달고 크기를 지우지 않는다', () => {
+    eq(cvt(-52000), '-₩52,000');
+    eq(cvt(-1.5), '-₩1.50');
+    eq(cvt(-2.5e8), '-₩2.5억');
+    eq(cvt(52000), '₩52,000');
+    eq(cvt(0), '₩0');
+    eq(cvt(-1375 * 2000, 'USD'), '-$2000.00');
+    eq(cvt(1375 * 2000, 'USD'), '$2000.00');
+    eq(cvt(undefined), '—');
+    eq(cvt(NaN), '—');
   });
 
   test('safePercent는 상승에 스스로 + 를 단다 — 화면이 덧붙일 필요가 없다', () => {
