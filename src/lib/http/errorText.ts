@@ -69,6 +69,13 @@ const TEXT: Record<string, string> = {
   missing_symbol: '종목이 지정되지 않았습니다',
   symbol_required: '종목이 지정되지 않았습니다',
 
+  // ── 수로 읽지 못한 입력 ──
+  // 라우트가 `message`를 같이 보내지만, `error`만 읽는 화면도 있어서
+  // 코드만 와도 사람 문장이 나오게 둔다. **기본값으로 대체하지 않는다**는
+  // 것이 이 두 문장의 요점이다 — 못 읽은 값을 1000 으로 읽으면 상한이 열린다.
+  unreadable_budget: '예산을 수로 읽지 못했습니다 — 숫자만 적어 주세요 (쉼표·단위 없이)',
+  invalid_budget: '예산은 0보다 커야 합니다',
+
   // ── 거래소 연결 ──
   connection_not_found: '거래소 연결을 찾지 못했습니다 — 지워졌거나 내 연결이 아닙니다',
   missing_connectionId: '거래소 연결이 지정되지 않았습니다 — 위쪽에서 연결을 고르세요',
