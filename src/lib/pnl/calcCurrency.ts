@@ -63,3 +63,22 @@ export function estimateCalcTax(i: {
     default:         return Math.max(0, i.grossProfit) * (i.taxRatePct / 100);
   }
 }
+
+/**
+ * 계산기를 연 화면이 넘긴 현재가를 **가격 칸에 넣어도 되는가.**
+ *
+ * 화면의 현재가(`Asset.p`)는 **원화**다. 계산기는 미국주식·ETF를 달러로
+ * 적는다고 본다(`quoteCurrencyOf`). 원화 201,000을 달러 칸에 넣으면
+ * $201,000짜리 주식이 되어 매수금액·수수료·세금이 환율 배수만큼 부푼다.
+ * 그래서 달러로 적는 자산에는 넣지 않는다 — 환율로 나눠 넣으면 화면 가격에
+ * 섞인 고정 환율이 계산기 칸에 박힌다.
+ *
+ * 모르는 현재가(0·음수·숫자 아님)도 넣지 않는다. 0은 가격이 아니다.
+ *
+ * @returns 넣을 값, 넣지 않으면 null
+ */
+export function prefillBuyPrice(assetType: string, krwPrice: unknown): number | null {
+  if (quoteCurrencyOf(assetType) !== 'KRW') return null;
+  return typeof krwPrice === 'number' && Number.isFinite(krwPrice) && krwPrice > 0
+    ? krwPrice : null;
+}
