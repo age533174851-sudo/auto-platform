@@ -3,7 +3,7 @@ import { A } from '@/lib/theme/colors';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { safeNumber, formatKRW, safePercent } from '@/lib/format';
 // 가격의 통화와 세금 공제의 통화를 맞추는 규칙은 lib 한 곳에만 둔다.
-import { quoteCurrencyOf, estimateCalcTax } from '@/lib/pnl/calcCurrency';
+import { quoteCurrencyOf, estimateCalcTax, prefillBuyPrice } from '@/lib/pnl/calcCurrency';
 
 // Re-exports for backward compatibility
 export { calcTradePnL, calcMinViableProfit, applyBacktestCosts } from '@/lib/pnl';
@@ -173,7 +173,10 @@ export default function PnLCalculatorPage({
   });
   const [symbol,    setSymbol]    = useState(prefill?.symbol || prefill?.assetName || '');
   const [side,      setSide]      = useState<Side>(prefill?.side === 'short' ? 'short' : 'long');
-  const [buyPrice,  setBuyPrice]  = useState(prefill?.currentPrice ? String(prefill.currentPrice) : '');
+  // 화면이 넘긴 현재가는 **원화**다. 달러로 적는 자산(미국주식·ETF)의 가격
+  // 칸에 넣으면 환율 배수만큼 부푼 주식이 된다 — 판정은 calcCurrency 한 곳.
+  const [prefilledPrice] = useState(() => prefillBuyPrice(assetType, prefill?.currentPrice));
+  const [buyPrice,  setBuyPrice]  = useState(prefilledPrice != null ? String(prefilledPrice) : '');
   const [sellPrice, setSellPrice] = useState('');
   const [investment,setInvestment]= useState('');
   const [quantity,  setQuantity]  = useState('');
@@ -523,7 +526,11 @@ export default function PnLCalculatorPage({
               {prefill.assetName || prefill.symbol}에서 가져옴
             </div>
             <div style={{ color: T.muted, fontSize: 10 }}>
-              현재가 {formatPrice(prefill.currentPrice)} · 자동 입력됨
+              {prefilledPrice != null
+                ? <>현재가 {formatPrice(prefilledPrice, 'KRW')} · 자동 입력됨</>
+                : quoteCurrencyOf(assetType) === 'USD' && Number(prefill.currentPrice) > 0
+                  ? <>화면 현재가는 원화({formatPrice(prefill.currentPrice, 'KRW')})라 달러 가격 칸에 넣지 않았습니다 · 직접 입력하세요</>
+                  : <>현재가를 알 수 없어 넣지 않았습니다 · 직접 입력하세요</>}
             </div>
           </div>
         </div>
