@@ -2,6 +2,7 @@
 // 가상 체결(Paper) 엔진 — 실주문 없이 체결·손익을 계산한다.
 // 손익 계산은 순수 함수로 분리해 검증 가능하게 유지한다.
 import { paperFeeRate } from './paperPlan';
+import { exitOnBar } from './exitRules';
 import type { PositionPlan } from './riskManager';
 
 export type ExitReason = 'TP' | 'SL' | 'LIQUIDATION' | 'MANUAL' | 'REVERSE';
@@ -94,30 +95,32 @@ export function computeClose(
   return { exitPrice, exitReason, exitFee, grossPnl, realizedPnl, pnlPct, holdMs: Math.max(0, closedAt - openedAt) };
 }
 
-// 현재가로 청산 조건 판정 (TP/SL/청산 중 무엇이 먼저 걸리는지)
-// 보수적 판정: 같은 봉에서 SL과 TP가 동시에 걸리면 SL을 우선한다.
+// 현재 호출부가 없는 호환 helper다. 실제 PAPER 실행 경로를 새로 배선하지 않는다.
+// 가격과 우선순위는 실제 실행기가 쓰는 exitOnBar에 맡긴다. 설정 가격은
+// 숫자 문자열도 허용하지만, 봉 가격은 숫자 타입만 받는 기존 계약을 보존한다.
+// 이 helper는 청산·손절·익절 사유만 반환하고 시간 청산은 지원하지 않는다.
 export function checkExitTrigger(
   fill: PaperFill,
   price: { high: number; low: number; last: number }
 ): ExitReason | null {
-  const isLong = fill.side === 'LONG';
+  const hit = exitOnBar({
+    side: fill.side,
+    entry: fill.fillPrice,
+    stop: fill.stopLoss,
+    takeProfit: fill.takeProfit,
+    liquidation: fill.liquidationPrice,
+    openedAt: 0,
+  }, {
+    t: 0,
+    o: price?.last,
+    h: price?.high,
+    l: price?.low,
+    c: price?.last,
+  }, { maxHoldHours: 0 });
 
-  // 1) 청산 먼저 확인 (가장 치명적)
-  if (isLong && price.low <= fill.liquidationPrice) return 'LIQUIDATION';
-  if (!isLong && price.high >= fill.liquidationPrice) return 'LIQUIDATION';
-
-  // 2) 손절 (같은 봉에서 익절과 겹치면 손절 우선 — 보수적)
-  if (fill.stopLoss != null) {
-    if (isLong && price.low <= fill.stopLoss) return 'SL';
-    if (!isLong && price.high >= fill.stopLoss) return 'SL';
+  if (hit?.reason === 'LIQUIDATION' || hit?.reason === 'SL' || hit?.reason === 'TP') {
+    return hit.reason;
   }
-
-  // 3) 익절
-  if (fill.takeProfit != null) {
-    if (isLong && price.high >= fill.takeProfit) return 'TP';
-    if (!isLong && price.low <= fill.takeProfit) return 'TP';
-  }
-
   return null;
 }
 

@@ -40,6 +40,20 @@
 
 import type { UserStrategy } from './types';
 
+/**
+ * `fromRow` 가 돌려주는 모양.
+ *
+ * `UserStrategy` 를 넓히지 않는다 — 그 타입은 점유된 파일들이 함께
+ * 읽는다. 여기서만 쓰는 두 깃발을 더해, **0 이 사실인지 자리인지**를
+ * 같은 파일 안의 판정이 구분할 수 있게 한다.
+ */
+export type StrategyWithTimeRead = UserStrategy & {
+  /** `updatedAt` 을 실제로 읽었는가. `false` 면 그 숫자는 자리다 */
+  updatedAtReadable?: boolean;
+  /** `createdAt` 을 실제로 읽었는가 */
+  createdAtReadable?: boolean;
+};
+
 /** 한 항목을 어떻게 할 것인가 */
 export type SyncAction =
   /** 브라우저 것을 서버에 올린다 */
@@ -273,15 +287,30 @@ export function listVerdict(
   const r = Array.isArray(remote) ? remote : [];
   const seen = new Set(r.map(s => String(s?.id ?? '')));
   const localOnly = l.filter(s => !seen.has(String(s?.id ?? '')));
-  const merged = [...(r as UserStrategy[]), ...localOnly]
-    .sort((a: any, b: any) => (ms(b?.updatedAt ?? b?.updated_at) ?? 0) - (ms(a?.updatedAt ?? a?.updated_at) ?? 0));
+  const all = [...(r as UserStrategy[]), ...localOnly];
+  // ★ **시각을 못 읽은 줄은 최신순에 끼우지 않는다.** 끼우면 0 때문에
+  //   "가장 옛날" 이라는 **하지 않은 주장**을 하게 된다. 읽은 것만
+  //   정렬하고, 못 읽은 것은 뒤에 모아 **몇 개인지 화면에 말한다.**
+  const undated = all.filter(updatedAtUnreadable);
+  const merged = [
+    ...all.filter(s => !updatedAtUnreadable(s))
+      .sort((a: any, b: any) => (ms(b?.updatedAt ?? b?.updated_at) ?? 0) - (ms(a?.updatedAt ?? a?.updated_at) ?? 0)),
+    ...undated,
+  ];
+
+  const timeNote = undated.length > 0
+    ? `수정 시각을 읽지 못한 전략 ${undated.length}개가 있습니다 —`
+      + ' 최신순에서 빼 두었습니다. 이 전략은 동기화에서 다른 기기의 수정에'
+      + ' 밀릴 수 있습니다'
+    : '';
 
   if (localOnly.length > 0) {
+    const local = `아직 서버에 올라가지 않은 전략 ${localOnly.length}개가 있습니다 —`
+      + ' 이 브라우저에만 있어 기기를 바꾸면 보이지 않습니다';
     return { strategies: merged, complete: true, source: 'MERGED',
-      warning: `아직 서버에 올라가지 않은 전략 ${localOnly.length}개가 있습니다 —`
-        + ' 이 브라우저에만 있어 기기를 바꾸면 보이지 않습니다' };
+      warning: timeNote ? `${local}. ${timeNote}` : local };
   }
-  return { strategies: merged, complete: true, source: 'SERVER', warning: '' };
+  return { strategies: merged, complete: true, source: 'SERVER', warning: timeNote };
 }
 
 /**
@@ -294,12 +323,55 @@ export function fromRow(row: any): UserStrategy | null {
   if (!row || typeof row !== 'object') return null;
   const id = String(row.id ?? '');
   if (!id) return null;
+  const upd = ms(row.updatedAt ?? row.updated_at);
+  const crt = ms(row.createdAt ?? row.created_at);
   return {
     ...row,
     id,
     name: String(row.name ?? ''),
     enabled: row.enabled === true,
-    updatedAt: ms(row.updatedAt ?? row.updated_at) ?? 0,
-    createdAt: ms(row.createdAt ?? row.created_at) ?? 0,
-  } as UserStrategy;
+    // ★ **이 0 은 사실이 아니라 자리다.** 아래 두 깃발이 그것을 말한다.
+    //
+    //   이 칸의 타입이 `number` 이고 `sync.ts`·`store.ts`·
+    //   `api/strategies/sync/route.ts` 가 그렇게 읽으므로 모양은 바꾸지
+    //   않는다. 대신 **읽었는지 여부를 따로 남겨** 판정이 0 을 최신순의
+    //   사실로 쓰지 않게 한다 (`listVerdict` 가 그 깃발을 본다).
+    updatedAt: upd ?? 0,
+    createdAt: crt ?? 0,
+    updatedAtReadable: upd !== null,
+    createdAtReadable: crt !== null,
+  } as StrategyWithTimeRead;
+}
+
+/**
+ * 수정 시각을 **읽지 못한** 줄인가.
+ *
+ * 2026-12-05 실측 — 이 판정이 없을 때 `fromRow` 가 돌려준 값:
+ *
+ *   updated_at: undefined · null · '' · '  ' · 'not-a-date' · '2026-13-45'
+ *               · true · {} · [] · NaN · Infinity   → **전부 `updatedAt: 0`**
+ *
+ * 그 0 이 세 곳으로 흘렀다:
+ *
+ *  1. `listVerdict` 의 최신순 정렬 → **가장 옛날**로 맨 뒤에 놓이고
+ *     `warning` 은 빈 문자열이었다. 화면은 아무 말도 하지 않았다
+ *  2. `sync.ts:52` 의 `r.updatedAt > l.updatedAt` → **항상 false** →
+ *     다른 기기에서 고친 원격 전략이 **흔적 없이 밀린다.** 이 파일의
+ *     시험 머리글이 적어 둔 "진 쪽의 변경은 흔적도 없이 사라진다" 가
+ *     바로 이것이다
+ *  3. `api/strategies/sync/route.ts:54` 의
+ *     `new Date(s.updatedAt).toISOString()` → **`1970-01-01T00:00:00.000Z`
+ *     가 DB 에 다시 쓰인다.** 한 번 그렇게 적히면 그 전략은 이후 모든
+ *     충돌에서 진다
+ *
+ * `fromRow` 주석이 "모르는 칸을 그럴듯한 기본값으로 채우지 않는다"고
+ * 적어 둔 바로 아래 줄에서 시각을 0 으로 채우고 있었다.
+ *
+ * ★ `fromRow` 를 거치지 않은 줄(브라우저 저장소 등)도 본다 — 깃발이
+ *   없으면 원래 값을 직접 읽어 판단한다. 멀쩡한 로컬 전략은
+ *   `Date.now()` 로 저장되므로 여기에 걸리지 않는다.
+ */
+export function updatedAtUnreadable(s: any): boolean {
+  if (s?.updatedAtReadable === false) return true;
+  return ms(s?.updatedAt ?? s?.updated_at) === null;
 }

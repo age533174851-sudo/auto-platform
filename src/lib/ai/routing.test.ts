@@ -10,7 +10,10 @@
 // 합의 분석이 중계를 한 번만 부르고, 그건 모델 하나에게 물어본 것과 같다.
 
 import { test, eq, assert } from '../../test/harness';
-import { resolveRoute, availableProviders, ALL_PROVIDERS, PROVIDER_LABEL } from './routing';
+import {
+  resolveRoute, availableProviders, ALL_PROVIDERS, PROVIDER_LABEL,
+  providerAvailability, availabilityMessage, READINESS_LABEL,
+} from './routing';
 import { priceOf } from './pricing';
 
 const envOf = (o: Record<string, string>) => (k: string) => o[k];
@@ -110,5 +113,66 @@ export function runRoutingTests() {
     const mini = priceOf('openai/gpt-4o-mini');
     const full = priceOf('openai/gpt-4o');
     assert((mini as any).inPerM < (full as any).inPerM, '미니가 더 싸야 한다');
+  });
+
+  console.log('[AI 준비 상태 — 키가 있다 ≠ 부르면 된다]');
+
+  // 2026-12-02 운영 실측: /api/ai/providers/status 는 openai 를
+  // "사용 가능 · OPENAI_API_KEY로 직접 연결"로 적는데, 같은 키로
+  // /api/strategies/parse 를 부르면 openai_status_401 이다.
+  // 이 파일 맨 위의 주석이 경고한 바로 그 갈라짐이다.
+
+  test('★ 키가 있다고 "사용 가능"이라고 적지 않는다 — 부른 적이 없다', () => {
+    const env = envOf({ OPENAI_API_KEY: 'fixture-not-a-real-key', OPENROUTER_API_KEY: 'fixture-not-a-real-key' });
+    const list = ALL_PROVIDERS.map(p => providerAvailability(resolveRoute(p, env), true));
+    const msg = availabilityMessage(list);
+    assert(!msg.includes('사용 가능'), msg);
+    assert(msg.includes('키 있음'), msg);
+    assert(msg.includes('UNKNOWN'), msg);
+  });
+
+  test('키가 하나도 없을 때의 문구는 그대로다', () => {
+    const list = ALL_PROVIDERS.map(p => providerAvailability(resolveRoute(p, envOf({})), false));
+    eq(availabilityMessage(list), 'AI 공급자 키가 하나도 없습니다. 뉴스 분석은 동작하지 않습니다.');
+  });
+
+  test('키 없음과 키 있음(미확인)을 다른 말로 적는다', () => {
+    const none = providerAvailability(resolveRoute('grok', envOf({})), false);
+    eq(none.keyPresent, false);
+    eq(none.readiness, 'NO_KEY');
+    eq(none.readinessLabel, '키 없음');
+
+    const some = providerAvailability(resolveRoute('grok', envOf({ XAI_API_KEY: 'k' })), false);
+    eq(some.keyPresent, true);
+    eq(some.readiness, 'KEY_PRESENT_UNVERIFIED');
+    assert(some.readinessLabel.includes('확인되지 않'), some.readinessLabel);
+  });
+
+  test('모든 준비 상태에 사람이 읽을 이름표가 있다', () => {
+    for (const k of ['NO_KEY', 'KEY_PRESENT_UNVERIFIED'] as const) {
+      assert(!!READINESS_LABEL[k] && READINESS_LABEL[k].length > 1, k);
+    }
+  });
+
+  test('★ 죽은 자기 키가 살아 있는 중계를 막는다는 것을 적는다', () => {
+    // 운영이 이 모양이다: OpenAI 는 자기 키(거부됨)로 direct, 나머지는 OpenRouter.
+    const env = envOf({ OPENAI_API_KEY: 'dead', OPENROUTER_API_KEY: 'alive' });
+    const openai = providerAvailability(resolveRoute('openai', env), true);
+    eq(openai.directBlocksRelay, true);
+    assert(openai.note.includes('401'), openai.note);
+    assert(openai.note.includes('지워야'), openai.note);
+
+    // 중계로 가는 제공자에는 그 덫이 없다 — 없는 경고를 붙이지 않는다.
+    eq(resolveRoute('gemini', env).via, 'openrouter');
+    const gemini = providerAvailability(resolveRoute('gemini', env), true);
+    eq(gemini.directBlocksRelay, false);
+    eq(gemini.note, '');
+  });
+
+  test('중계가 꺼져 있으면 직접 경로에도 그 덫이 없다', () => {
+    const env = envOf({ OPENAI_API_KEY: 'k' });
+    const a = providerAvailability(resolveRoute('openai', env), false);
+    eq(a.directBlocksRelay, false);
+    eq(a.note, '');
   });
 }

@@ -23,6 +23,7 @@ import {
   entrySignal, DEFAULT_ENTRY_SIGNAL, ENTRY_SIGNAL_LABEL,
   type EntrySignalId,
 } from './entrySignals';
+import type { UserStrategySignalSpec } from './userStrategySignal';
 import type { RegimeView } from '../risk/regime';
 import type { Bar } from '../risk/bars';
 
@@ -150,6 +151,14 @@ export interface EntryInput {
    * 되므로, 기본값은 고정이고 바꾸려면 **명시해야** 한다.
    */
   signal?: EntrySignalId;
+  /**
+   * 사용자가 만든 전략. `signal === 'user-strategy'` 일 때만 쓰인다.
+   *
+   * **여기서 조건을 평가하지 않는다** — 그 판정은 `entrySignals` 가
+   * 하고, 이 파일은 수량·증거금·손절 집행만 한다. 전략마다 수량 식이
+   * 달라지면 성적표를 비교할 수 없다.
+   */
+  userStrategy?: UserStrategySignalSpec | null;
   markPrice: number | null;
   /** 진입에 쓸 수 있는 가상 잔고 */
   availableUsd: number | null;
@@ -172,6 +181,75 @@ export interface EntryInput {
  * 어느 규칙이 돈을 번다고 말하지 않는다. 정해진 규칙을 그대로 지키는지
  * 보려는 것이고, 우위가 있는지는 백테스트가 답할 질문이다.
  */
+/**
+ * 사용자가 전략에 적은 **최대 배율**과 봇이 쓰는 배율이 어긋나는가.
+ *
+ * **이 함수는 수량을 바꾸지 않는다.** 지금 모의 봇의 증거금 상한은
+ * `cfg.leverage`(봇 설정 · 기본 `PAPER_LEVERAGE`)만 쓰고, 전략에 적은
+ * 상한은 어느 경로도 읽지 않는다. 그래서 「최대 2배」로 만든 전략이
+ * 봇 배율 5배로 돌아도 사용자는 그 사실을 어디서도 볼 수 없었다.
+ *
+ * 어느 쪽을 따를지는 **사람이 정할 일**이다 — 봇 배율과 전략 상한은
+ * 둘 다 사용자가 넣은 값이고, 한쪽을 자동으로 낮추는 것은
+ * `CLAUDE.md` 가 금지한다. 그래서 이 함수는 **적기만 한다.**
+ *
+ * 못 읽은 값을 0·무한으로 적지 않는다 — 칸이 비어 있는 것과
+ * 쓰레기가 적혀 있는 것은 다른 상태이고, 뒤쪽은 그대로 말한다.
+ */
+export interface OwnLeverageCap {
+  /** 전략이 적은 상한. 칸이 없거나 못 읽으면 `null` — 0 으로 적지 않는다 */
+  declared: number | null;
+  /** 칸은 있는데 수로 읽을 수 없었나 (빈칸과 구분한다) */
+  unreadable: boolean;
+  /** 봇 배율이 전략 상한을 넘는가. 상한을 모르면 `null` */
+  exceeds: boolean | null;
+  /** 사유에 덧붙일 문장. 덧붙일 것이 없으면 빈 문자열 */
+  note: string;
+}
+
+export function ownLeverageCap(
+  spec: UserStrategySignalSpec | null | undefined,
+  botLeverage: unknown,
+): OwnLeverageCap {
+  const none: OwnLeverageCap = { declared: null, unreadable: false, exceeds: null, note: '' };
+  if (spec == null || typeof spec !== 'object') return none;
+
+  const raw = (spec as Record<string, unknown>).maxLeverage
+    ?? (spec as Record<string, unknown>).max_leverage;
+  // 칸 자체가 없으면 사용자가 적지 않은 것이다 — 할 말이 없다.
+  if (raw === undefined || raw === null) return none;
+
+  const declared = posNum(raw);
+  const bot = posNum(botLeverage);
+  if (declared == null) {
+    return { declared: null, unreadable: true, exceeds: null,
+      note: bot == null
+        ? ' · 전략에 적은 최대 배율을 읽지 못했습니다 — 상한을 지켰다고 적지 않습니다'
+        : ` · 전략에 적은 최대 배율을 읽지 못했습니다 — 봇 배율 ${bot}배로 돕니다.`
+          + ' 상한을 지켰다고 적지 않습니다' };
+  }
+  if (bot == null) {
+    return { declared, unreadable: false, exceeds: null,
+      note: ` · 봇 배율을 읽지 못해 전략 상한 ${declared}배와 맞는지 확인하지 못했습니다` };
+  }
+  if (bot > declared) {
+    return { declared, unreadable: false, exceeds: true,
+      note: ` · ⚠ 전략에 적은 최대 ${declared}배보다 봇 배율 ${bot}배가 높습니다`
+          + ' — 이 회차는 봇 배율로 돕니다' };
+  }
+  return { declared, unreadable: false, exceeds: false, note: '' };
+}
+
+/** 배율로 쓸 수 있는 양수인가. `Number('')`·`Number([])` 가 0 이라 직접 본다 */
+function posNum(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? v : null;
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (t === '') return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 export function planEntry(i: EntryInput): RunnerAction {
   const cfg: RunnerConfig = { ...DEFAULT_RUNNER, ...(i.cfg ?? {}) };
 
@@ -184,7 +262,8 @@ export function planEntry(i: EntryInput): RunnerAction {
   // 방향은 **전략이** 정한다. 수량·손절·익절은 아래에서 전략과 무관하게
   // 같은 식으로 정한다 — 그래야 전략들의 성적표를 비교할 수 있다.
   const signalId = i.signal ?? DEFAULT_ENTRY_SIGNAL;
-  const sig = entrySignal(signalId, { trend: i.trend, view: i.view, markPrice: i.markPrice, bars: i.bars, nowMs: i.nowMs });
+  const sig = entrySignal(signalId, { trend: i.trend, view: i.view, markPrice: i.markPrice,
+    bars: i.bars, nowMs: i.nowMs, userStrategy: i.userStrategy ?? null });
   if (!sig.side) {
     return { kind: 'NONE',
       reason: signalId === DEFAULT_ENTRY_SIGNAL
@@ -235,19 +314,63 @@ export function planEntry(i: EntryInput): RunnerAction {
     takeProfit: takeProfit != null ? Number(takeProfit.toFixed(6)) : undefined,
     ...(sig.signalDay != null ? { signalDay: sig.signalDay } : {}),
     reason: `${sig.reason} (위험 ${cfg.riskPctPerTrade}% · 손절 ${sig.stopPrice == null
-      ? cfg.stopPct : +(stopDist / price * 100).toFixed(2)}%)`,
+      ? cfg.stopPct : +(stopDist / price * 100).toFixed(2)}%)`
+      + ownLeverageCap(i.userStrategy, cfg.leverage).note,
   };
 }
 
-/** 환경변수에서 데모 설정을 읽는다 */
-export function readRunnerConfig(env: (k: string) => string | undefined): RunnerConfig {
+/** 적어 놨지만 쓰이지 못한 설정 한 건 */
+export interface UnusableRunnerKey {
+  /** 환경변수 이름. **값은 싣지 않는다** — 설정값은 로그에 남기지 않는다 */
+  key: string;
+  /** 대신 쓴 값 */
+  used: number;
+}
+
+export interface RunnerConfigRead {
+  cfg: RunnerConfig;
+  /**
+   * **비어 있지 않게 적었는데 쓰이지 못한** 키. 미설정은 여기 들어오지
+   * 않는다 — 안 적은 것과 잘못 적은 것은 다르다.
+   */
+  unusable: UnusableRunnerKey[];
+}
+
+/**
+ * 환경변수에서 데모 설정을 읽고, **쓰이지 못한 키를 함께 돌려준다.**
+ *
+ * 왜 따로 돌려주나
+ * ────────────────
+ * 규칙(`유한한 양수만`)은 그대로다. `PAPER_STOP_PCT=0`을 기본값으로
+ * 되돌리는 것은 옳다 — 손절 0%짜리 설정이 들어가면 안 된다(그 시험이
+ * 이미 있다). 문제는 **되돌린 사실이 아무 데도 남지 않는다**는 것이다.
+ * 오타(`abc`)와 미설정(``)과 범위를 벗어난 값(`-5`)이 전부 "기본값으로
+ * 돌았다"는 **같은 결과**가 되고, 적은 사람은 자기 값이 먹었다고 생각한다.
+ *
+ * `maxHoldHours`는 특히 그렇다. 시간청산을 끄는 값은 이 저장소에서
+ * `NO_TIME_EXIT_HOURS`(= `Infinity`)이고 `exitRules`는 `0`도 끄기로 읽는다
+ * (`cfg.maxHoldHours > 0`). 그런데 아래 규칙은 **둘 다 유한한 양수가
+ * 아니므로** 기본값으로 되돌린다. 실측(이 회차):
+ *
+ *   PAPER_MAX_HOLD_HOURS="0"        → 72  (끄려 했는데 켜짐)
+ *   PAPER_MAX_HOLD_HOURS="Infinity" → 72  (선언된 끄는 값인데 켜짐)
+ *   PAPER_MAX_HOLD_HOURS="abc"      → 72  (오타와 구별 안 됨)
+ *
+ * **숫자를 바꾸지 않았다.** 끄는 값을 받아들이는 것은 청산 동작을 바꾸는
+ * 일이라 따로 결정할 몫이고, 여기서는 되돌린 사실만 적는다.
+ */
+export function readRunnerConfigRead(env: (k: string) => string | undefined): RunnerConfigRead {
+  const unusable: UnusableRunnerKey[] = [];
   const num = (k: string, fallback: number): number => {
     const raw = env(k);
+    // 안 적은 것은 알릴 일이 아니다.
     if (raw == null || String(raw).trim() === '') return fallback;
     const v = Number(raw);
-    return Number.isFinite(v) && v > 0 ? v : fallback;
+    if (Number.isFinite(v) && v > 0) return v;
+    unusable.push({ key: k, used: fallback });
+    return fallback;
   };
-  return {
+  const cfg: RunnerConfig = {
     riskPctPerTrade: num('PAPER_RISK_PCT', DEFAULT_RUNNER.riskPctPerTrade),
     stopPct: num('PAPER_STOP_PCT', DEFAULT_RUNNER.stopPct),
     takeProfitPct: num('PAPER_TP_PCT', DEFAULT_RUNNER.takeProfitPct),
@@ -255,4 +378,15 @@ export function readRunnerConfig(env: (k: string) => string | undefined): Runner
     maxOpenPositions: num('PAPER_MAX_POSITIONS', DEFAULT_RUNNER.maxOpenPositions),
     maxHoldHours: num('PAPER_MAX_HOLD_HOURS', DEFAULT_RUNNER.maxHoldHours),
   };
+  return { cfg, unusable };
+}
+
+/**
+ * 환경변수에서 데모 설정을 읽는다.
+ *
+ * **판정은 `readRunnerConfigRead` 한 곳에만 있다.** 여기서 규칙을 다시
+ * 적으면 두 벌이 되고, 언젠가 한쪽만 고쳐진다.
+ */
+export function readRunnerConfig(env: (k: string) => string | undefined): RunnerConfig {
+  return readRunnerConfigRead(env).cfg;
 }

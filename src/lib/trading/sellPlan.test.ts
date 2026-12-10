@@ -232,4 +232,66 @@ export function runSellPlanTests() {
       eq(r.priceBasis, 'ORIGINAL_FILL_UNREADABLE');
     }
   });
+
+  // ══════════ 못 읽은 보유 — 「없다」가 아니다 ══════════
+  //
+  // 088의 `paper_sell_holding`은 `remaining_entry_fee_basis`를 못 읽은 줄을
+  // `UNREADABLE_LOT`으로 **거부한다.** 그 판정이 화면에도 있어야 버튼과
+  // DB가 같은 말을 한다. 판정 정본은 `paperHoldingRow.holdingUnreadable`이고
+  // 여기서는 **관문이 그것을 실제로 묻는지**만 본다.
+
+  test('★ 못 읽은 칸이 있는 보유는 「없음」이 아니라 「확인 불가」다', () => {
+    const g = sellGate({
+      supported: SPOT_OK, holdingRead: true,
+      holding: H({ entryFeeBasis: null, unreadable: ['entryFeeBasis'] }),
+      request: sellRequestOf({ mode: 'PERCENT', percent: 50, quantityText: '' }),
+    });
+    eq(g.ready, false);
+    eq(g.block, 'HOLDING_UNKNOWN');
+    assert(g.block !== 'NO_HOLDING', '못 읽은 보유를 "없다"고 적었습니다');
+    eq(sellSubmitLabel(g, 'BTCUSDT'), '보유 확인 불가');
+  });
+
+  test('★ 수량을 못 읽어도 「없음」으로 떨어지지 않는다 — 판정 순서', () => {
+    // `Number(null) > 0`은 거짓이다. 수량 분기를 먼저 물으면 이 줄이
+    // "팔 수 있는 보유가 없습니다"로 끝난다 — 자산이 사라졌다는 말이 된다.
+    const g = sellGate({
+      supported: SPOT_OK, holdingRead: true,
+      holding: H({ quantity: null, unreadable: ['quantity'] }),
+      request: sellRequestOf({ mode: 'PERCENT', percent: 50, quantityText: '' }),
+    });
+    eq(g.block, 'HOLDING_UNKNOWN');
+    assert(/보유 수량/.test(g.reason!), g.reason!);
+    assert(/보유가 없다는 뜻이 아닙니다/.test(g.reason!), g.reason!);
+  });
+
+  test('★ 읽은 보유는 그대로 열린다 — 이 규칙이 막는 것이 아니다', () => {
+    const g = sellGate({
+      supported: SPOT_OK, holdingRead: true, holding: H({ unreadable: [] }),
+      request: sellRequestOf({ mode: 'PERCENT', percent: 50, quantityText: '' }),
+    });
+    eq(g.ready, true);
+    eq(g.block, 'NONE');
+  });
+
+  test('★ 옛 응답(unreadable 칸 없음)은 지금까지와 같게 열린다', () => {
+    const legacy = { symbol: 'BTCUSDT', market: 'SPOT', quantity: 10,
+                     totalNotional: 1000, entryFeeBasis: 0.5, avgPrice: 100, lots: 2 };
+    const g = sellGate({
+      supported: SPOT_OK, holdingRead: true,
+      holding: holdingFor([legacy as any], 'BTCUSDT', 'SPOT'),
+      request: sellRequestOf({ mode: 'PERCENT', percent: 50, quantityText: '' }),
+    });
+    eq(g.ready, true);
+  });
+
+  test('★ 신원 없는 줄은 어느 종목에도 귀속되지 않는다 — String(null)은 "NULL"이다', () => {
+    const nameless = [H({ symbol: null, market: null })];
+    eq(holdingFor(nameless, 'NULL', 'NULL'), null);
+    eq(holdingFor(nameless, 'BTCUSDT', 'SPOT'), null);
+  });
+
+  test('비율 예상 수량은 못 읽은 수량에서 값을 만들지 않는다', () => {
+    eq(approxSellQuantity(H({ quantity: null }), 50), null);
+  });
 }

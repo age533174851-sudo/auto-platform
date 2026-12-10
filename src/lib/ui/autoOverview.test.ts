@@ -9,6 +9,8 @@
 //  4. 문제가 있는데 접혀 있는 것 / 정상인데 늘 펼쳐져 있는 것
 //  5. 모르는 mode를 실전으로도 모의로도 읽는 것
 //  6. '전략 중지'가 열린 포지션 관리까지 멈추는 것으로 읽히는 것
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { test, assert, eq } from '../../test/harness';
 import {
   AUTO_TABS, tabOf, envOf, autoTitle, ENV_TONE, headerEnvOf,
@@ -17,6 +19,7 @@ import {
   primaryCardOf, stopStrategyEffect,
   alertsOf, FEED_LAG_WARN_SEC,
   scheduleSummaryOf,
+  paperEvalViewOf,
 } from './autoOverview';
 import { evaluateBattle, DEFAULT_MIN_MARGIN } from '../strategies/dailyBattle';
 
@@ -411,5 +414,123 @@ export function runAutoOverviewTests() {
 
   test('심볼이 없으면 빈 칸으로 두지 않는다', () => {
     eq(scheduleSummaryOf({}).symbol, '심볼 없음');
+  });
+
+  console.log('[모의 개요 카드 — 마지막 평가]');
+
+  // 2026-12-04 실측 RED 네 건. 화면 안의 두 줄이
+  //   (data?.bots ?? []).filter(b => b.enabled && b.evaluation?.at)
+  //   .sort((a,b) => Date.parse(b.at) - Date.parse(a.at))[0]
+  // 로 하던 판정이다.
+  const EV = (at: any, code: string, message: string) =>
+    ({ enabled: true, evaluation: { at, code, message } });
+
+  test('★ 봇 목록을 못 받은 것을 "완료된 평가 기록 없음"으로 적지 않는다', () => {
+    for (const bad of [undefined, null, '서버오류', 0, {}, true]) {
+      const v = paperEvalViewOf(bad);
+      eq(v.kind, 'UNKNOWN', `입력 ${JSON.stringify(bad)}`);
+      eq(v.pick, null);
+      // **0으로 세지 않는다.** 못 읽은 것은 모름이다.
+      eq(v.enabledBots, null);
+      eq(v.unreadableBots, null);
+      assert(!v.note.includes('완료된 평가 기록 없음'), v.note);
+      assert(v.note.includes('읽지 못'), v.note);
+    }
+  });
+
+  test('★ 배열이 아닌 봇 목록에서 렌더가 터지지 않는다', () => {
+    // `?? []`는 null·undefined만 막는다. 문자열이 오면 `.filter`에서
+    // TypeError가 나고 카드가 통째로 사라졌다 — 실측으로 재현한 것이다.
+    const v = paperEvalViewOf('서버오류');
+    eq(v.kind, 'UNKNOWN');
+  });
+
+  test('★ 라우트가 보낸 evaluationUnreadable 을 "기록 없음"으로 적지 않는다', () => {
+    // `/api/paper/automation`이 봇마다 이 칸을 보내 준다. 봇 관리 화면은
+    // 그것을 읽는데 개요 카드는 안 읽어서, 같은 봇이 두 화면에서 다르게
+    // 적혔다.
+    const v = paperEvalViewOf([{ enabled: true, evaluation: null, evaluationUnreadable: true }]);
+    eq(v.kind, 'UNREADABLE');
+    eq(v.pick, null);
+    eq(v.unreadableBots, 1);
+    assert(v.note.includes('평가를 읽지 못했습니다'), v.note);
+    assert(v.note.includes('완료된 평가가 없다는 뜻이 아닙니다'), v.note);
+  });
+
+  test('★ 시각을 못 읽은 평가가 섞여도 최신이 밀리지 않는다', () => {
+    // RED 실측: 01:00 WAIT · 파싱불가 · 18:00 ENTERED 를 넣으면 NaN 비교자
+    // 때문에 **01:00 WAIT 가 [0]에 남아** 8시간 전 회차가 "지금 모의 엔진
+    // 상태"로 찍혔다.
+    const v = paperEvalViewOf([
+      EV('2026-12-04T01:00:00Z', 'WAIT', '아주 오래된 회차'),
+      EV('없음', 'WAIT', '시각 못 읽음'),
+      EV('2026-12-04T18:00:00Z', 'ENTERED', '모의 계좌에 체결했습니다'),
+    ]);
+    eq(v.kind, 'LATEST');
+    eq(v.pick!.code, 'ENTERED');
+    eq(v.pick!.message, '모의 계좌에 체결했습니다');
+    eq(v.pick!.atMs, Date.parse('2026-12-04T18:00:00Z'));
+    // 뺀 것을 조용히 버리지 않는다 — 몇 건을 못 읽었는지 적는다.
+    eq(v.untimedEvals, 1);
+    assert(v.note.includes('시각을 읽지 못했습니다'), v.note);
+  });
+
+  test('★ 평가 시각을 하나도 못 읽으면 아무것도 최신이라고 고르지 않는다', () => {
+    const v = paperEvalViewOf([EV('없음', 'WAIT', 'a'), EV('', 'WAIT', 'b')]);
+    eq(v.kind, 'NO_TIME');
+    eq(v.pick, null);
+    eq(v.untimedEvals, 2);
+    assert(v.note.includes('최신인지 고르지 않았습니다'), v.note);
+  });
+
+  test('★ "완료된 평가 기록 없음"은 정말 없을 때만 적는다 (대조군)', () => {
+    // 이 한 줄이 관문을 더한 것이 기능을 없앤 것이 아님을 고정한다.
+    const v = paperEvalViewOf([{ enabled: true, evaluation: null }]);
+    eq(v.kind, 'NONE');
+    eq(v.enabledBots, 1);
+    eq(v.unreadableBots, 0);
+    eq(v.untimedEvals, 0);
+    eq(v.note, '완료된 평가 기록 없음');
+  });
+
+  test('★ 켠 봇이 없는 것은 고장이 아니다 — 꺼진 봇의 평가를 최신으로 쓰지 않는다', () => {
+    const v = paperEvalViewOf([
+      { enabled: false, evaluation: { at: '2026-12-04T18:00:00Z', code: 'ENTERED', message: '꺼진 봇' } },
+    ]);
+    eq(v.kind, 'OFF');
+    eq(v.pick, null);
+    eq(v.enabledBots, 0);
+  });
+
+  test("★ enabled 가 문자열 'false' 인 봇을 켜진 것으로 세지 않는다", () => {
+    // 문자열 'false'는 truthy다. 이 저장소가 반복해서 밟은 함정이다.
+    const v = paperEvalViewOf([{ enabled: 'false', evaluation: { at: '2026-12-04T18:00:00Z', code: 'ENTERED', message: 'x' } }]);
+    eq(v.kind, 'OFF');
+    eq(v.enabledBots, 0);
+  });
+
+  test('★ code·message 가 비어 있으면 빈 문자열을 적지 않는다 (null)', () => {
+    const v = paperEvalViewOf([EV('2026-12-04T18:00:00Z', '  ', '')]);
+    eq(v.kind, 'LATEST');
+    eq(v.pick!.code, null);
+    eq(v.pick!.message, null);
+  });
+
+  test('★ 배선 — 개요 카드가 제 나름의 판정으로 되돌아가지 않는다', () => {
+    // 이 저장소에서 가장 자주 나는 고장 둘을 고정한다:
+    //   ① 만들어 놓고 배선을 안 함  ② 경로가 둘인데 한쪽만 고침
+    // 아래 세 줄이 깨지면 카드가 다시 자기 안에서 최신을 고르고 있다는 뜻이다.
+    //
+    // ★ 이 파일에 주석 제거기를 세 번째로 복제하지 않는다
+    //   (`pendingReconcile.test.ts`·`paperWiring.test.ts`에 이미 두 벌이 있다).
+    //   대신 **대상 파일의 주석이 이 토큰들을 담지 않도록** 적어 두었다.
+    const src = readFileSync(
+      join(process.cwd(), 'src/components/trading/PaperOperationsOverview.tsx'), 'utf8');
+    assert(src.includes("from '@/lib/ui/autoOverview'"), '정본을 import 하지 않는다');
+    assert(src.includes('paperEvalViewOf(data?.bots)'), '정본을 부르지 않는다');
+    // 못 읽은 목록을 빈 목록으로 접는 자리
+    assert(!src.includes('?? []'), '봇 목록을 빈 배열로 접고 있다');
+    // NaN 비교자로 최신을 고르는 자리
+    assert(!src.includes('.sort('), '카드가 다시 자기 안에서 정렬한다');
   });
 }

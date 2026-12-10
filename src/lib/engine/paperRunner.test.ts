@@ -11,10 +11,12 @@
 //   · 같은 봉에서 여러 개가 닿으면 **가장 나쁜 것**이 먼저다
 //   · 수량은 손절까지의 거리로 정한다 (잔고 × 배율은 위험을 정한 것이 아니다)
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, eq, assert } from '../../test/harness';
 import {
-  planExits, planEntry, readRunnerConfig,
-  DEFAULT_RUNNER, type OpenPaperPos,
+  planExits, planEntry, readRunnerConfig, readRunnerConfigRead,
+  ownLeverageCap, DEFAULT_RUNNER, type OpenPaperPos,
 } from './paperRunner';
 import {
   ENTRY_SIGNAL_IDS, DEFAULT_ENTRY_SIGNAL, BREAKOUT_BUFFER_ATR,
@@ -250,6 +252,67 @@ export function runPaperRunnerTests() {
     eq(c.riskPctPerTrade, DEFAULT_RUNNER.riskPctPerTrade);
   });
 
+  // ── 적어 놨는데 쓰이지 못한 설정을 **조용히 넘기지 않는다** ──
+  //
+  // 규칙은 그대로다(유한한 양수만). 바뀐 것은 되돌린 사실이 기록에
+  // 남는다는 것뿐이다 — 오타와 미설정이 같은 모양으로 남으면, 적은
+  // 사람은 자기 값이 먹었다고 생각한 채 다른 설정의 성적을 읽는다.
+
+  test('★ 숫자는 하나도 바뀌지 않았다 — readRunnerConfig 와 .cfg 가 같다', () => {
+    const envs: Record<string, string>[] = [
+      {},
+      { PAPER_RISK_PCT: '2', PAPER_STOP_PCT: '3', PAPER_TP_PCT: '9',
+        PAPER_LEVERAGE: '10', PAPER_MAX_POSITIONS: '3', PAPER_MAX_HOLD_HOURS: '12' },
+      { PAPER_STOP_PCT: 'abc', PAPER_RISK_PCT: '-1' },
+      { PAPER_MAX_HOLD_HOURS: '0' },
+      { PAPER_MAX_HOLD_HOURS: 'Infinity' },
+      { PAPER_LEVERAGE: '   ' },
+    ];
+    for (const e of envs) {
+      const a = readRunnerConfig(envOf(e));
+      const b = readRunnerConfigRead(envOf(e)).cfg;
+      eq(JSON.stringify(b), JSON.stringify(a), `설정이 달라졌다: ${JSON.stringify(e)}`);
+    }
+  });
+
+  test('★ 안 적은 것은 알리지 않는다 — 기본값으로 도는 것이 정상이다', () => {
+    eq(readRunnerConfigRead(envOf({})).unusable.length, 0, '미설정을 고장으로 적었다');
+    eq(readRunnerConfigRead(envOf({ PAPER_LEVERAGE: '' })).unusable.length, 0, '빈 값을 고장으로 적었다');
+    eq(readRunnerConfigRead(envOf({ PAPER_LEVERAGE: '   ' })).unusable.length, 0, '공백을 고장으로 적었다');
+    eq(readRunnerConfigRead(envOf({ PAPER_LEVERAGE: '10' })).unusable.length, 0, '쓸 수 있는 값을 고장으로 적었다');
+  });
+
+  test('★ 비어 있지 않게 적었는데 되돌아간 것은 적는다', () => {
+    const r = readRunnerConfigRead(envOf({ PAPER_STOP_PCT: 'abc', PAPER_RISK_PCT: '-1' }));
+    eq(r.unusable.length, 2, '되돌린 두 건을 적지 않았다');
+    eq(r.unusable.map(u => u.key).sort().join(','), 'PAPER_RISK_PCT,PAPER_STOP_PCT');
+    eq(r.unusable.find(u => u.key === 'PAPER_STOP_PCT')!.used, DEFAULT_RUNNER.stopPct);
+  });
+
+  test('★ 시간청산을 끄려는 두 값 모두 되돌아가고, 되돌아간 것이 적힌다', () => {
+    for (const v of ['0', 'Infinity']) {
+      const r = readRunnerConfigRead(envOf({ PAPER_MAX_HOLD_HOURS: v }));
+      eq(r.cfg.maxHoldHours, DEFAULT_RUNNER.maxHoldHours, `${v}가 그대로 들어갔다`);
+      eq(r.unusable.length, 1, `${v}를 되돌렸는데 적지 않았다`);
+      eq(r.unusable[0].key, 'PAPER_MAX_HOLD_HOURS');
+    }
+  });
+
+  test('★ 값 자체는 싣지 않는다 — 키 이름과 대신 쓴 값만', () => {
+    const r = readRunnerConfigRead(envOf({ PAPER_LEVERAGE: 'secret-looking-value' }));
+    eq(r.unusable.length, 1);
+    eq(JSON.stringify(Object.keys(r.unusable[0]).sort()), JSON.stringify(['key', 'used']));
+    eq(JSON.stringify(r.unusable).includes('secret-looking-value'), false, '적은 값이 실렸다');
+  });
+
+  test('★ /api/paper/run 이 이 기록을 실제로 내보낸다 (배선)', () => {
+    const src = readFileSync(
+      join(process.cwd(), 'src/app/api/paper/run/route.ts'), 'utf8');
+    eq(src.includes('readRunnerConfigRead'), true, '라우트가 정본 reader 를 부르지 않는다');
+    eq(/steps\.push\(\{\s*step: 'config'/.test(src), true, '쓰이지 못한 설정을 steps 에 넣지 않는다');
+    eq(src.includes('read.unusable'), true, 'unusable 을 응답에 싣지 않는다');
+  });
+
   console.log('[진입 전략 — 방향은 전략이, 크기는 공유]');
 
   // 전에는 "추세 방향으로만 들어간다"가 planEntry 안에 박혀 있었다.
@@ -395,5 +458,102 @@ export function runPaperRunnerTests() {
         }
       }
     }
+  });
+  console.log('[사용자 전략 — 적어 놓은 최대 배율]');
+
+  // 수량 식은 손절 거리로 정해진다. 상한이 **실제로 물리게** 하려면
+  // 위험 기준 수량이 상한을 넘겨야 한다 — 그래서 riskPctPerTrade 를 올린다.
+  // (기본값으로는 수량이 두 상한 아래라 차이가 안 나고, 그 상태의
+  //  통과는 아무것도 증명하지 않는다.)
+  const BARS60 = Array.from({ length: 60 }, (_, k) => ({
+    time: 1700000000000 + k * 60000,
+    open: 100, high: 101, low: 99, close: 100 + k * 0.01, volume: 10,
+  }));
+  const userEntry = (spec: any, lev: number) => planEntry({
+    symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '', trend: null, view: null,
+    bars: BARS60, nowMs: 1700000000000 + 60 * 60000,
+    signal: 'user-strategy', userStrategy: spec,
+    markPrice: 100, availableUsd: 1000, openCount: 0,
+    cfg: { leverage: lev, riskPctPerTrade: 10 },
+  } as any);
+  const baseSpec = (over: any = {}) => ({
+    id: 's1', name: '내 전략', action: 'buy', stopLossPct: 0.5,
+    conditions: [{ indicator: 'RSI', operator: '>=', value: 50 }], ...over,
+  });
+
+  test('판정만 한다 — 봇 배율이 전략 상한보다 높으면 어긋남이다', () => {
+    const v = ownLeverageCap(baseSpec({ maxLeverage: 2 }), 5);
+    eq(v.declared, 2);
+    eq(v.exceeds, true);
+    eq(v.unreadable, false);
+    assert(v.note.includes('2배') && v.note.includes('5배'), v.note);
+  });
+
+  test('snake_case max_leverage 도 같은 값으로 읽는다 — 저장 경로가 둘이다', () => {
+    eq(ownLeverageCap(baseSpec({ max_leverage: 3 }), 5).declared, 3);
+    eq(ownLeverageCap(baseSpec({ max_leverage: 3 }), 5).exceeds, true);
+  });
+
+  test('봇 배율이 상한 안이면 할 말이 없다 — 사유를 더럽히지 않는다', () => {
+    const v = ownLeverageCap(baseSpec({ maxLeverage: 10 }), 5);
+    eq(v.exceeds, false);
+    eq(v.note, '');
+  });
+
+  test('같으면 어긋남이 아니다 (경계)', () => {
+    eq(ownLeverageCap(baseSpec({ maxLeverage: 5 }), 5).exceeds, false);
+  });
+
+  test('칸이 없으면 아무 말도 하지 않는다 — 안 적은 것은 어긋남이 아니다', () => {
+    const v = ownLeverageCap(baseSpec(), 5);
+    eq(v.declared, null);
+    eq(v.unreadable, false);
+    eq(v.exceeds, null);
+    eq(v.note, '');
+  });
+
+  test('★ 못 읽은 상한을 0·무한으로 적지 않는다 — 읽지 못했다고 말한다', () => {
+    for (const bad of ['', '  ', 'abc', true, {}, [], NaN, Infinity, 0, -2, null]) {
+      const v = ownLeverageCap(baseSpec({ maxLeverage: bad }), 5);
+      eq(v.declared, null);
+      eq(v.exceeds, null);
+      if (bad === null) { eq(v.unreadable, false); eq(v.note, ''); continue; }
+      eq(v.unreadable, true);
+      assert(v.note.includes('읽지 못'), `${String(bad)} → ${v.note}`);
+      // 「지켰다」고 **단정**하지 않는지 본다. 정직한 문장은
+      // "지켰다고 적지 않습니다" 이므로 '지켰' 글자 자체는 들어 있다 —
+      // 없는지 봐야 하는 것은 단정형이다.
+      assert(!v.note.includes('지켰습니다') && !v.note.includes('상한 안입니다'), v.note);
+    }
+  });
+
+  test('★ 봇 배율을 못 읽으면 맞는지 확인하지 못했다고 적는다', () => {
+    const v = ownLeverageCap(baseSpec({ maxLeverage: 2 }), NaN);
+    eq(v.declared, 2);
+    eq(v.exceeds, null);
+    assert(v.note.includes('확인하지 못'), v.note);
+  });
+
+  test('★ 배선 — 어긋나면 진입 사유에 그 문장이 들어간다', () => {
+    const a = userEntry(baseSpec({ maxLeverage: 2 }), 5);
+    eq(a.kind, 'OPEN');
+    assert(a.reason.includes('전략에 적은 최대 2배'), a.reason);
+    assert(a.reason.includes('봇 배율 5배'), a.reason);
+  });
+
+  test('★ 동작은 바뀌지 않는다 — 상한을 적어도 수량·손절·익절이 같다', () => {
+    const withCap = userEntry(baseSpec({ maxLeverage: 2 }), 5);
+    const without = userEntry(baseSpec(), 5);
+    eq(withCap.quantity, without.quantity);
+    eq(withCap.stopPrice, without.stopPrice);
+    eq(withCap.takeProfit, without.takeProfit);
+    eq(withCap.side, without.side);
+    // 실질 배율도 그대로다 — 이 변경은 적기만 한다.
+    eq((withCap.quantity! * 100) / 1000, 5);
+  });
+
+  test('어긋나지 않으면 사유가 예전과 같다', () => {
+    eq(userEntry(baseSpec({ maxLeverage: 10 }), 5).reason,
+       userEntry(baseSpec(), 5).reason);
   });
 }

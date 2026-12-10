@@ -25,30 +25,19 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
-import { loadBinanceCreds } from '@/lib/exchanges/loadCreds';
-import {
-  getFuturesPositions, getFuturesOpenOrders, getFuturesOpenAlgoOrders,
-} from '@/lib/exchanges/binanceFutures';
-import { legacySmokeExposureVerdict } from '@/lib/smoke/smokePlan';
-import { planAttestation, observationOf, attestationVerdict } from '@/lib/smoke/exposureAttestation';
+// 관측 수행·기록과 후보 변환은 **공용 모듈 한 벌**이다. 워커 경로
+// (`attest-continue`)가 같은 것을 부른다 — 복사하면 두 벌이 된다.
+import { observeAndRecord } from '@/lib/smoke/attestObserve';
+import { attestCandidateOf, stepState } from '@/lib/smoke/attestContinue';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
 const NO_STORE = { 'Cache-Control': 'private, no-store' };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const METHOD = 'positionRisk+openOrders+openAlgoOrders';
 
 const bad = (code: string, status: number, extra: Record<string, any> = {}) =>
   NextResponse.json({ ok: false, code, ...extra }, { status, headers: NO_STORE });
-
-/** 단계 상태 읽기 — 옛 행의 문자열 형태도 받는다 */
-function stepState(steps: any, id: string): string | null {
-  const v = steps?.[id];
-  if (v == null) return null;
-  const st = typeof v === 'string' ? v : v?.state;
-  return st == null ? null : String(st).toUpperCase();
-}
 
 /** Owner-facing discovery only; never decrypt credentials or query the venue. */
 export async function GET(req: NextRequest) {
@@ -71,13 +60,12 @@ export async function GET(req: NextRequest) {
       .eq('state', 'UNKNOWN').in('symbol', ['BTCUSDT', 'ETHUSDT'])
       .order('created_at', { ascending: true }).limit(100);
     if (rows.error || !Array.isArray(rows.data)) return bad('SMOKE_ROW_UNREADABLE', 503);
-    return NextResponse.json({ ok: true, candidates: rows.data.map((row: any) => ({
-      id: row.id, symbol: row.symbol,
-      canObserve: stepState(row.steps, 'ORDERS_ZERO') !== 'FAIL'
-        && stepState(row.steps, 'POSITION_ZERO') !== 'FAIL',
-      attested: attestationVerdict(row.steps?._attestation, Date.now()).accepted,
-      firstObservedAt: row.steps?._attestation?.first?.at ?? null,
-    })), truncated: rows.data.length === 100 }, { headers: NO_STORE });
+    const nowMs = Date.now();
+    return NextResponse.json({
+      ok: true,
+      candidates: rows.data.map((row: any) => attestCandidateOf(row, nowMs)),
+      truncated: rows.data.length === 100,
+    }, { headers: NO_STORE });
   } catch { return bad('SMOKE_ROW_UNREADABLE', 503); }
 }
 
@@ -116,86 +104,29 @@ export async function POST(req: NextRequest) {
     return bad('RECORDED_FAILURE_NOT_ATTESTABLE', 409);
   }
 
-  const creds = await loadBinanceCreds(sb, userId, row.connection_id);
-  if (!creds.ok || creds.exchange !== 'binance'
-      || creds.isTestnetRaw !== true || creds.testnet !== true
-      || !creds.key || !creds.secret) {
-    return bad('VERIFIED_TESTNET_REQUIRED', 409);
-  }
-
-  // GET 세 번. 하나라도 못 읽으면 `legacySmokeExposureVerdict`가 UNKNOWN이다.
-  let observed: ReturnType<typeof legacySmokeExposureVerdict>;
-  try {
-    const [positionRead, regularOrderRead, algoOrderRead] = await Promise.all([
-      getFuturesPositions(creds.key, creds.secret, true),
-      getFuturesOpenOrders(creds.key, creds.secret, true, row.symbol),
-      getFuturesOpenAlgoOrders(creds.key, creds.secret, true, row.symbol),
-    ]);
-    observed = legacySmokeExposureVerdict({
-      symbol: row.symbol, positionRead, regularOrderRead, algoOrderRead,
-    });
-  } catch {
-    observed = legacySmokeExposureVerdict({
-      symbol: row.symbol, positionRead: null, regularOrderRead: null, algoOrderRead: null,
-    });
-  }
-
   const nowMs = Date.now();
-  const plan = planAttestation({
-    current: row.steps?._attestation,
-    observation: observationOf(observed, nowMs),
-    nowMs, method: METHOD, env: 'TESTNET',
+  const out = await observeAndRecord({
+    sb, nowMs, row: { ...row, user_id: userId },
     sha: process.env.VERCEL_GIT_COMMIT_SHA || null,
   });
-
-  // ── 쓰기 ──
-  //
-  // **덧붙이기만 한다.** 기존 steps를 통째로 바꾸지 않고 `_attestation`
-  // 칸만 교체한다. 그리고 id·user_id·connection_id를 전부 조건에 걸고
-  // 되읽어 **정확히 한 줄**을 확인한다. 0행은 성공이 아니다 — 그 사이에
-  // 줄이 바뀌었거나 남의 줄을 건드린 것이다.
-  const steps = { ...(row.steps && typeof row.steps === 'object' ? row.steps : {}) };
-  if (plan.attestation == null) delete (steps as any)._attestation;
-  else (steps as any)._attestation = plan.attestation;
-
-  let wrote: any;
-  try {
-    wrote = await (sb as any).from('smoke_tests')
-      .update({ steps })
-      .eq('id', row.id).eq('user_id', userId).eq('connection_id', row.connection_id)
-      .eq('state', 'UNKNOWN').eq('mode', 'TESTNET')
-      // Compare the snapshot as jsonb. A concurrent settler/observer must win
-      // rather than have new failure evidence erased by our stale copy.
-      .eq('steps', JSON.stringify(row.steps))
-      .select('id');
-  } catch (e: any) {
-    return bad('ATTESTATION_WRITE_FAILED', 503, { reason: String(e?.message ?? e) });
-  }
-  if (wrote?.error) {
-    return bad('ATTESTATION_WRITE_FAILED', 503, { reason: String(wrote.error?.message ?? wrote.error) });
-  }
-  // `error: null`인데 0행인 경우가 있다. 그걸 성공으로 적으면 적히지도
-  // 않은 관측 위에 다음 회차가 열린다.
-  if (!Array.isArray(wrote?.data) || wrote.data.length !== 1 || wrote.data[0]?.id !== row.id) {
-    return bad('ATTESTATION_WRITE_UNCONFIRMED', 409,
-      { rows: Array.isArray(wrote?.data) ? wrote.data.length : null });
-  }
+  if (out.kind === 'REFUSED') return bad(out.code, out.status, out.extra ?? {});
+  const observed = out.observed;
 
   return NextResponse.json({
     ok: true,
-    phase: plan.phase,
+    phase: out.phase,
     code: observed.code,
     testId: row.id,
     symbol: row.symbol,
-    observedAt: new Date(nowMs).toISOString(),
+    observedAt: new Date(out.observedAtMs).toISOString(),
     currentPositionCount: observed.positionCount,
     currentRegularOpenOrderCount: observed.regularOrderCount,
     currentConditionalAlgoOrderCount: observed.algoOrderCount,
-    nextCheckInMs: plan.waitMs,
+    nextCheckInMs: out.waitMs,
     // 과거 판정은 그대로다. 이 경로는 과거를 고치지 않는다.
     priorSmokeVerdictUnchanged: true,
     // 진입 허가는 여기서 내리지 않는다. 시작 직전에 거래소를 다시 읽는다.
     mayStartSmoke: false,
-    reason: plan.reason,
+    reason: out.reason,
   }, { status: 200, headers: NO_STORE });
 }

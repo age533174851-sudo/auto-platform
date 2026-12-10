@@ -24,6 +24,7 @@ import type { RegimeView, TrendRegime } from '../risk/regime';
 import { wedomScaleIn } from '../strategies/wedomScaleIn';
 import { type Bar, lastBar, priorAvgVolume, body, inZone } from '../risk/bars';
 
+import { userStrategySignal, type UserStrategySignalSpec } from './userStrategySignal';
 import { PAPER_SWING_RECLAIM, planSwingReclaim } from './paperSwingReclaim';
 
 export type EntrySignalId =
@@ -36,12 +37,18 @@ export type EntrySignalId =
   // 쪽이고, 봉 간격을 길게 두면 스윙이 된다. 축이 서로 달라 **함께 등록한다**
   // — `PAPER_SWING_RECLAIM`(#858)은 일봉 저점 회복, `wedom-pullback`은 눌림목.
   // 규칙은 `strategies/wedomScaleIn.ts`에 있다 (#724 작업 17번의 '분할').
-  | 'wedom-pullback';
+  | 'wedom-pullback'
+  // ── 사용자가 전략 빌더에서 만든 것 ──
+  // 위 아홉은 **이 저장소가 적어 둔** 전략이다. 이것은 사용자가 화면에서
+  // 조건을 조립한 전략을 그대로 돌린다. 조건은 봇 설정(`config`)에 담겨
+  // `SignalInput.userStrategy`로 들어온다 — 규칙이 데이터이므로 id 하나로
+  // 모든 사용자 전략을 받는다.
+  | 'user-strategy';
 
 export const ENTRY_SIGNAL_IDS: readonly EntrySignalId[] =
   ['trend-follow', 'mean-revert', 'breakout',
     'volume-breakout', 'liquidity-sweep', 'fvg-fill', 'order-block',
-    PAPER_SWING_RECLAIM, 'wedom-pullback'] as const;
+    PAPER_SWING_RECLAIM, 'wedom-pullback', 'user-strategy'] as const;
 
 /**
  * 기본값은 지금 돌고 있는 그 전략이다.
@@ -64,6 +71,7 @@ export const ENTRY_SIGNAL_LABEL: Record<EntrySignalId, string> = {
   // `maxOpenPositions`가 1이라 실제로는 1단계 한 번만 들어간다 —
   // 실측과 근거는 `strategies/wedomScaleIn.ts` 머리말에 있다.
   'wedom-pullback': '웨돔 눌림목 진입 (단타 아님)',
+  'user-strategy': '내가 만든 전략',
 };
 
 /** 박스 양끝으로 볼 구간. 0.2 = 아래 20% / 위 20% */
@@ -98,6 +106,14 @@ export interface SignalInput {
    */
   bars?: Bar[] | null;
   nowMs?: number;
+  /**
+   * 사용자가 만든 전략. `'user-strategy'` 신호만 읽는다.
+   *
+   * **다른 신호는 이 칸을 보지 않는다.** 보면 저장소가 적어 둔 전략의
+   * 판정이 사용자 데이터에 따라 달라지고, 그러면 전략들의 성적표를
+   * 비교할 수 없다.
+   */
+  userStrategy?: UserStrategySignalSpec | null;
 }
 
 export interface SignalVerdict {
@@ -415,6 +431,9 @@ const SIGNALS: Record<EntrySignalId, (i: SignalInput) => SignalVerdict> = {
     return { ...signal, side: signal.side ?? null };
   },
   'wedom-pullback': wedomPullbackSignal,
+  'user-strategy': i => userStrategySignal({
+    spec: i.userStrategy, bars: i.bars, markPrice: i.markPrice,
+  }),
 };
 
 /**
