@@ -77,7 +77,7 @@ globalThis.fetch = async (url) => {
 
 const ROUTE = 'src/app/api/strategies/spot/route.ts';
 const { GET } = require(resolve(root, ROUTE));
-const { numOrNull } = require(resolve(root, 'src/lib/ui/display.ts'));
+const { positionAmountOrNull } = require(resolve(root, 'src/lib/engine/closeEvidence.ts'));
 const { humanError } = require(resolve(root, 'src/lib/http/errorText.ts'));
 
 const stripComments = (src) =>
@@ -97,12 +97,17 @@ const call = (qs) => GET(req(qs));
  */
 const CAP_BYPASS = ['5,0', '1,000', '50원', '50 USD', 'abc', 'NaN', 'Infinity'];
 /**
- * 수로 읽을 수 없는 것 전부. `-Infinity`는 상한 비교를 통과하지는 않지만
- * (`avail`이 0으로 접혀 "예산 소진"이라는 **거짓 사유**가 된다) 예산이 아니다.
+ * 정본이 수로 읽지 않는 것 전부.
+ * - `-Infinity`는 상한 비교를 통과하지는 않지만 `avail`이 0으로 접혀
+ *   "예산 소진"이라는 **거짓 사유**가 된다.
+ * - `' '`·`'\t'`는 `Number()`로는 **0**이 된다 — 그래서 옛 코드에서
+ *   "예산 소진"이 나왔다. 정본은 모름으로 둔다.
+ * - `'0x32'`·`'0b11'`은 `Number()`가 50·3으로 읽는다. 사용자가 예산 칸에
+ *   16진수를 적었다고 보지 않는다 — 정본의 십진 정규식이 거른다.
  */
-const UNREADABLE = [...CAP_BYPASS, '-Infinity'];
+const UNREADABLE = [...CAP_BYPASS, '-Infinity', ' ', '\t', '0x32', '0b11'];
 /** 수로는 읽히지만 예산이 될 수 없는 것 */
-const NOT_POSITIVE = [' ', '\t', '0', '-500', '-0.5'];
+const NOT_POSITIVE = ['0', '-500', '-0.5', '0.0'];
 
 test('전제: CAP_BYPASS 글자들은 `Number()`를 지나 예산 상한 비교를 통과한다', () => {
   for (const v of CAP_BYPASS) {
@@ -112,40 +117,44 @@ test('전제: CAP_BYPASS 글자들은 `Number()`를 지나 예산 상한 비교�
       `100 > avail(${JSON.stringify(v)}) 가 true 라면 이 시험의 전제가 틀렸다`);
   }
   assert.equal(Number(' '), 0, "`Number(' ')`가 0이 아니면 '예산 소진' 거짓 사유의 전제가 바뀐다");
+  assert.equal(Number('0x32'), 50, '16진수 전제가 바뀌었다');
   assert.equal(100 > Math.max(0, Number('-Infinity')), true,
     '-Infinity 는 상한을 통과하지 않는다 — 대신 "예산 소진" 거짓 사유가 된다');
 });
 
-test('정본 numOrNull 이 그 글자들을 모름으로 돌려준다', () => {
+test('정본 positionAmountOrNull 이 그 글자들을 모름으로 돌려준다', () => {
   for (const v of UNREADABLE) {
-    assert.equal(numOrNull(v), null, `numOrNull(${JSON.stringify(v)})`);
+    assert.equal(positionAmountOrNull(v), null, `positionAmountOrNull(${JSON.stringify(v)})`);
   }
-  assert.equal(numOrNull('50'), 50);
-  assert.equal(numOrNull('50.5'), 50.5);
-  assert.equal(numOrNull(' 50 '), 50, '앞뒤 공백은 사람이 흔히 넣는다 — 읽어야 한다');
-  assert.equal(numOrNull('1e3'), 1000, '지수 표기는 수다');
+  assert.equal(positionAmountOrNull('50'), 50);
+  assert.equal(positionAmountOrNull('50.5'), 50.5);
+  assert.equal(positionAmountOrNull(' 50 '), 50, '앞뒤 공백은 사람이 흔히 넣는다 — 읽어야 한다');
+  assert.equal(positionAmountOrNull('1e3'), 1000, '지수 표기는 수다');
 });
 
-test('측정 기록: 16진수 표기는 정본이 수로 읽는다 (막지 않는다)', () => {
-  // `Number('0x32')`는 50이다. 정본 `numOrNull`도 50으로 읽고, 이 라우트는
-  // 그 50을 예산으로 받는다. **이것은 못 읽은 값이 아니다** — JS가 정의한
-  // 수 표기다. 여기 적어 두는 이유는, 나중에 누가 "0x32 가 통과한다"를
-  // 보고 이 관문이 샌다고 오해하지 않게 하기 위해서다.
-  assert.equal(numOrNull('0x32'), 50);
-  assert.equal(numOrNull('0b11'), 3);
+test('16진수·2진수 표기는 예산으로 받지 않는다 (느슨한 정본과의 차이)', () => {
+  // `Number('0x32')`는 50이다. `ui/display`의 `numOrNull`은 그 50을 돌려주고,
+  // 처음 이 관문을 그 함수로 썼을 때는 `0x32`가 예산 50으로 통과했다.
+  // 형제 라우트가 쓰는 정본은 십진 정규식이라 거른다 — 사용자가 예산 칸에
+  // 16진수를 적었다고 보지 않는다.
+  const loose = require(resolve(root, 'src/lib/ui/display.ts'));
+  assert.equal(loose.numOrNull('0x32'), 50, '느슨한 쪽의 동작이 바뀌었다');
+  assert.equal(positionAmountOrNull('0x32'), null);
+  assert.equal(positionAmountOrNull('0b11'), null);
 });
 
-test('못 읽은 예산이면 평가하지 않고 400 unreadable_budget 을 돌려준다', async () => {
+test('못 읽은 예산이면 평가하지 않고 400 invalid_query_number 를 돌려준다', async () => {
   for (const v of UNREADABLE) {
     const res = await call(`symbol=BTCUSDT&budget=${encodeURIComponent(v)}`);
     assert.equal(res.status, 400, `budget=${v} 가 ${res.status} 로 통과했다`);
-    assert.equal(res.__json.error, 'unreadable_budget', `budget=${v}`);
+    assert.equal(res.__json.error, 'invalid_query_number', `budget=${v}`);
+    assert.deepEqual(res.__json.fields, ['budget'], `budget=${v}`);
     assert.ok(/읽지 못했습니다/.test(res.__json.message), `budget=${v} 사유가 비었다`);
     assert.equal(res.__json.results, undefined, `budget=${v} 인데 평가 결과를 냈다`);
   }
 });
 
-test('0·음수·공백 예산은 400 invalid_budget — 「예산 소진」으로 적지 않는다', async () => {
+test('0 과 음수 예산은 400 invalid_budget — 「예산 소진」으로 적지 않는다', async () => {
   for (const v of NOT_POSITIVE) {
     const res = await call(`symbol=BTCUSDT&budget=${encodeURIComponent(v)}`);
     assert.equal(res.status, 400, `budget=${JSON.stringify(v)} 가 ${res.status} 로 통과했다`);
@@ -179,9 +188,21 @@ test('예산을 적지 않으면 화면 기본값 1000 으로 평가한다 (없�
 test('예산 판정은 한 곳에서 한다 — 라우트가 Number(get(budget)) 로 접지 않는다', () => {
   assert.ok(!/Number\(\s*req\.nextUrl\.searchParams\.get\(\s*['"]budget['"]/.test(code),
     "`Number(searchParams.get('budget'))`이 남아 있다 — NaN 이 예산 상한을 통과한다");
-  assert.ok(/numOrNull\s*\(/.test(code), 'numOrNull 을 부르지 않는다');
-  assert.ok(/from\s+['"]@\/lib\/ui\/display['"]/.test(code),
+  assert.ok(/positionAmountOrNull\s*\(/.test(code), 'positionAmountOrNull 을 부르지 않는다');
+  assert.ok(/from\s+['"]@\/lib\/engine\/closeEvidence['"]/.test(code),
     '수 읽기 판정을 라우트 안에 또 쓰고 있다 — 정본에서 가져와야 한다');
+});
+
+test('형제 라우트와 판정이 갈리지 않는다 — combined 도 같은 정본·같은 코드', () => {
+  // 같은 화면 묶음(터미널 전략 패널)의 두 라우트가 **같은 질문**을 받는다:
+  // 쿼리로 온 평가 수치를 못 읽었을 때 무엇을 하는가. 한쪽만 고치면
+  // 언젠가 갈린다 — 이 시험이 그것을 막는다.
+  const sibling = stripComments(
+    readFileSync(resolve(root, 'src/app/api/strategies/combined/route.ts'), 'utf8'));
+  assert.ok(/positionAmountOrNull\s*\(/.test(sibling),
+    'combined 가 정본을 바꿨다 — 이 시험과 라우트를 같이 고쳐야 한다');
+  assert.ok(/invalid_query_number/.test(sibling), 'combined 의 코드가 바뀌었다');
+  assert.ok(/invalid_query_number/.test(code), 'spot 이 형제와 다른 코드를 쓴다');
 });
 
 test('코드만 받은 화면도 사람 문장을 본다 (errorText 정본에 등록돼 있다)', () => {
@@ -191,9 +212,9 @@ test('코드만 받은 화면도 사람 문장을 본다 (errorText 정본에 �
   // 있는가**로 본다.
   assert.match(humanError('zzz_unknown_code', 'FALLBACK'), /zzz_unknown_code/,
     '이 시험의 전제(모르는 코드는 괄호에 남는다)가 바뀌었다');
-  for (const c of ['unreadable_budget', 'invalid_budget']) {
+  for (const c of ['invalid_query_number', 'invalid_budget']) {
     const t = humanError(c, 'FALLBACK');
     assert.ok(!t.includes(c), `${c} 가 errorText 표에 없다 — 화면에 코드가 그대로 보인다: ${t}`);
-    assert.match(t, /예산/, `${c} 문장이 무엇에 대한 것인지 적지 않았다: ${t}`);
+    assert.match(t, /숫자|예산/, `${c} 문장이 무엇에 대한 것인지 적지 않았다: ${t}`);
   }
 });
