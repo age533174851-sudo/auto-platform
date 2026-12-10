@@ -264,3 +264,85 @@ test('라우트가 그 모듈을 실제로 쓴다 — 배선 확인', () => {
   // 판단이 라우트로 되돌아오지 않았는지 — 봉 정규식이 라우트에 다시 생기면 경로가 둘이 된다.
   assert.ok(!/15\s*\\s\*분/.test(src), '라우트에 봉 정규식이 다시 생겼다');
 });
+
+// ─── 기준값을 수로 읽는다 (main b1032e91 에서 평가기를 실제로 돌려 측정) ───
+//
+//   `{ indicator:'RSI', operator:'>=', value:'70' }` · RSI 35
+//     → 저장된 값 `"70"` (글자) · 경고 0건
+//     → 평가기: `expected ">= 30"` · **PASS** — 진입이 열렸다
+//   같은 조건의 값을 수 `70` 으로 주면
+//     → `expected ">= 70"` · FAIL — 이것이 사용자가 적은 조건이다
+//
+// 모델은 JSON 숫자를 글자로 돌려주는 일이 흔하다. 평가기는
+// `typeof value === 'number'` 만 쓰므로, 글자로 온 수는 **지표별 기본
+// 임계값으로 조용히 갈아치워졌다.**
+
+const engine = () => loader()(resolve(ROOT, 'src/lib/autotrade/engine.ts'));
+
+/** 모델이 준 조건 하나를 실제 평가기에 먹인다 — 저장까지가 아니라 판정까지 본다. */
+function judge(value, snap) {
+  const { reconcileParsed } = mod();
+  const r = reconcileParsed({
+    asset: 'BTC', market: 'crypto', timeframe: '1h', action: 'buy',
+    conditions: [{ indicator: 'RSI', operator: '>=', value }],
+    order: { type: 'market', amount: 100000, currency: 'KRW' },
+    risk: { takeProfitPct: 5, stopLossPct: 2 },
+  }, 'RSI 70 이상이면 비트코인 매수, 1시간봉, 10만원, 익절 5% 손절 2%');
+  const cond = r.strategy.conditions[0];
+  return { cond, warnings: r.warnings, ev: engine().evaluateCondition(cond, snap) };
+}
+
+test('★ 글자로 온 기준값이 조건을 느슨하게 만들지 않는다 — 평가기까지 확인', () => {
+  const snap = { rsi: 35, currentPrice: 100 };
+  const got = judge('70', snap);
+  assert.equal(got.cond.value, 70);
+  assert.equal(typeof got.cond.value, 'number');
+  assert.equal(got.ev.expected, '>= 70', JSON.stringify(got.ev));
+  assert.equal(got.ev.pass, false, 'RSI 35 는 70 이상이 아니다');
+
+  // 수로 준 것과 글자로 준 것의 판정이 같아야 한다 — 같은 조건이다.
+  const asNumber = judge(70, snap);
+  assert.deepEqual(got.cond, asNumber.cond);
+  assert.equal(got.ev.pass, asNumber.ev.pass);
+  assert.equal(got.ev.expected, asNumber.ev.expected);
+});
+
+test('사람이 적는 꼴을 읽는다 — 앞뒤 공백 · 자릿쉼표 · 퍼센트 기호 · 음수 · 0', () => {
+  const cases = [[' 70 ', 70], ['70.5', 70.5], ['1,000', 1000], ['70%', 70], ['70％', 70],
+    ['-3', -3], ['0', 0], ['+5', 5], ['.5', 0.5]];
+  for (const [given, want] of cases) {
+    const { cond, warnings } = judge(given, { rsi: 35, currentPrice: 100 });
+    assert.equal(cond.value, want, `${given} → ${want}`);
+    assert.ok(!warnings.some(w => w.includes('기준값')), `${given}: ${JSON.stringify(warnings)}`);
+  }
+});
+
+test('★ 수로 못 읽은 기준값은 비우고 경고에 적는다 — 통과로 적지 않는다', () => {
+  for (const bad of ['abc', '', '   ', '0x1f', '1e3', 'NaN', true, {}, [], Infinity, NaN]) {
+    const { cond, warnings } = judge(bad, { rsi: 35, currentPrice: 100 });
+    assert.equal(cond.value, undefined, `${JSON.stringify(bad)} 를 값으로 남겼다`);
+    assert.ok(warnings.some(w => w.includes('기준값')),
+      `${JSON.stringify(bad)}: 경고가 없다 — ${JSON.stringify(warnings)}`);
+  }
+  // `null` · 없음은 "모델이 값을 안 준 것" 이라 기준값 경고를 붙이지 않는다.
+  for (const none of [null, undefined]) {
+    const { warnings } = judge(none, { rsi: 35, currentPrice: 100 });
+    assert.ok(!warnings.some(w => w.includes('기준값')), JSON.stringify(warnings));
+  }
+});
+
+test('기준값을 수로 읽는 자리는 하나다 — 베낀 사본이 아니라 그 파일을 쓴다', () => {
+  const { conditionThreshold } = loader()(resolve(ROOT, 'src/lib/strategies/conditionValue.ts'));
+  assert.equal(conditionThreshold('70'), 70);
+  assert.equal(conditionThreshold('1,000'), 1000);
+  assert.equal(conditionThreshold(0), 0);
+  assert.equal(conditionThreshold(-3.5), -3.5);
+  assert.equal(conditionThreshold('abc'), null);
+  assert.equal(conditionThreshold(NaN), null);
+  assert.equal(conditionThreshold(undefined), null);
+  const src = readFileSync(resolve(ROOT, MODULE), 'utf8');
+  assert.match(src, /from '\.\/conditionValue'/);
+  assert.match(src, /conditionThreshold\(/);
+  // 판정이 이 모듈로 되돌아오지 않았는지 — 문자열 통과 분기가 다시 생기면 경로가 둘이 된다.
+  assert.ok(!/typeof cc\.value === 'string'/.test(src), '문자열 통과 분기가 다시 생겼다');
+});
