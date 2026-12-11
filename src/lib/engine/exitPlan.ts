@@ -19,6 +19,7 @@
 // 워커가 이어받을 수 있게 한다. 지금 워커가 없더라도 손절과 분할 익절은
 // 거래소에 걸리므로, 서버가 죽어도 손실은 고정된다.
 import { rToPrice, type AsymmetricConfig } from './asymmetricExit';
+import { floorToStep as kernelFloorToStep } from '../kernel/quantize';
 
 export interface ExitOrder {
   kind: 'STOP' | 'PARTIAL_TP';
@@ -44,11 +45,16 @@ export interface ExitPlan {
   notes: string[];
 }
 
-/** 거래소 수량 단위에 맞춰 내림. stepSize가 없으면 그대로 둔다. */
+/**
+ * 거래소 수량 단위에 맞춰 내림. stepSize가 없으면 그대로 둔다.
+ *
+ * **내림 규칙을 여기서 다시 쓰지 않는다.** 예전에는 `Math.floor(qty / step)`
+ * 을 직접 썼고, 0.3 / 0.1 = 2.9999…가 되어 단위에 딱 맞는 분할(보유 1의
+ * 30% = 0.3)이 0.2로 한 칸 덜 나갔다. 경계 보정이 들어 있는
+ * `kernel/quantize.floorToStep` 한 벌을 쓴다 — 올리지는 않는다.
+ */
 function floorToStep(qty: number, step?: number): number {
-  if (!step || step <= 0) return qty;
-  const precision = Math.max(0, Math.round(-Math.log10(step)));
-  return Number((Math.floor(qty / step) * step).toFixed(precision));
+  return step == null ? qty : kernelFloorToStep(qty, step);
 }
 
 export const DEFAULT_PARTIAL_LADDER = [
