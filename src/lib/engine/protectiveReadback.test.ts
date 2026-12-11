@@ -125,4 +125,104 @@ export function runProtectiveReadbackTests() {
     const r = readbackProtective({ orders: null, positionSide: 'LONG', error: 'timeout' });
     eq(r.readOk, false); eq(r.stop.readOk, false);
   });
+
+  // ── 종류·방향은 읽혔는데 **트리거 가격을 못 읽은** 줄 ──
+  //
+  // 판별 불가(UNKNOWN) 줄은 트리거를 못 읽으면 후보로 남긴다(위의
+  // `couldBe`). 그런데 종류·방향이 판별된 손절 줄은 트리거를 못 읽으면
+  // "가격이 안 맞는 남의 주문"으로 세어졌다 — 그 결과 `readOk:true ·
+  // found:false`, 확인된 없음이 됐다. 가격을 **못 읽은 것**은 가격이
+  // **다른 것**이 아니다. Gate 진입은 그 확인된 없음을 보고 REQUIRED에서
+  // 진입을 되돌린다(포지션 청산) — 거래소에 걸려 있는 손절을 두고.
+
+  for (const [label, price] of [
+    ['비어 있음', ''], ['글자', 'abc'], ['0', '0'], ['음수', '-1'],
+  ] as const) {
+    test(`Gate: 판별된 LONG 손절의 트리거가 ${label}이면 확인된 없음이 아니다`, () => {
+      const r = readbackProtective({
+        venue: 'gate', positionSide: 'LONG',
+        orders: [gateRow('1', 2, price)],
+        expectedStop: 2993.97,
+      });
+      eq(r.stop.found, false);
+      eq(r.stop.readOk, false);
+      eq(r.readOk, false);
+      const stopConfirmedMissing = r.readOk && !r.stop.found;
+      eq(stopConfirmedMissing, false);
+    });
+  }
+
+  test('Gate: 판별된 손절의 trigger 칸 자체가 없어도 확인된 없음이 아니다', () => {
+    const row: any = gateRow('1', 2, '2993.97');
+    delete row.trigger.price;
+    const r = readbackProtective({
+      venue: 'gate', positionSide: 'LONG', orders: [row], expectedStop: 2993.97,
+    });
+    eq(r.stop.readOk, false); eq(r.readOk, false);
+  });
+
+  test('Binance: 판별된 STOP_MARKET의 stopPrice가 없으면 확인된 없음이 아니다', () => {
+    const r = readbackProtective({
+      venue: 'binance', positionSide: 'LONG',
+      orders: [{ orderId: 7, type: 'STOP_MARKET', side: 'SELL', closePosition: true }],
+      expectedStop: 2993.97,
+    });
+    eq(r.stop.found, false); eq(r.stop.readOk, false); eq(r.readOk, false);
+  });
+
+  test('익절도 같다 — 판별된 익절의 트리거를 못 읽으면 익절은 확인 불가', () => {
+    const r = readbackProtective({
+      venue: 'gate', positionSide: 'LONG',
+      orders: [gateRow('1', 2, '2993.97'), gateRow('2', 1, '')],
+      expectedStop: 2993.97, expectedTakeProfit: 3030.05,
+    });
+    eq(r.stop.found, true);
+    eq(r.takeProfit.found, false); eq(r.takeProfit.readOk, false);
+    eq(r.readOk, false);
+  });
+
+  // ── 바꾸지 않는 것 ──
+
+  test('판별된 손절의 트리거가 **읽혔고** 기대값과 다르면 여전히 확인된 없음이다', () => {
+    const r = readbackProtective({
+      venue: 'gate', positionSide: 'LONG',
+      orders: [gateRow('1', 2, '2500')],
+      expectedStop: 2993.97,
+    });
+    eq(r.stop.found, false); eq(r.stop.readOk, true); eq(r.readOk, true);
+  });
+
+  test('트리거를 못 읽은 손절이 있어도 기대값과 맞는 손절을 찾았으면 확인이다', () => {
+    const r = readbackProtective({
+      venue: 'gate', positionSide: 'LONG',
+      orders: [gateRow('9', 2, ''), gateRow('1', 2, '2993.97')],
+      expectedStop: 2993.97,
+    });
+    eq(r.stop.found, true); eq(r.stop.readOk, true); eq(r.stop.orderId, '1'); eq(r.readOk, true);
+  });
+
+  test('트리거를 못 읽은 손절을 **찾음**으로 세지 않는다 — 가격을 모르면 보호 확인이 아니다', () => {
+    const r = readbackProtective({
+      venue: 'gate', positionSide: 'LONG',
+      orders: [gateRow('1', 2, '')],
+      expectedStop: 2993.97,
+    });
+    eq(r.stop.found, false);
+  });
+
+  test('반대 포지션을 닫는 손절의 트리거를 못 읽은 것은 이 포지션과 무관하다', () => {
+    const r = readbackProtective({
+      venue: 'gate', positionSide: 'LONG',
+      orders: [gateRow('1', 1, '', 'close_short')],
+      expectedStop: 2993.97,
+    });
+    eq(r.stop.readOk, true); eq(r.readOk, true); eq(r.stop.found, false);
+  });
+
+  test('기대 가격을 묻지 않으면(복구 경로) 트리거를 못 읽어도 손절은 이미 있음이다', () => {
+    const r = readbackProtective({
+      venue: 'gate', positionSide: 'LONG', orders: [gateRow('1', 2, '')],
+    });
+    eq(r.stop.found, true); eq(r.stop.readOk, true);
+  });
 }

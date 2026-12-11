@@ -160,12 +160,16 @@ export function readbackProtective(i: {
     // **번호는 십진 문자열이다.** 숫자로 읽혀 반올림된 int64를 여기서
     // 받아 적으면, 그 번호로 나가는 취소가 전부 "그런 주문 없다"가 된다.
     const id = venueIdOf(binance ? (row?.orderId ?? row?.id) : row?.id);
+    // **트리거를 못 읽은 것은 트리거가 다른 것이 아니다.** 비어 있거나
+    // 수가 아니거나 0 이하인 값은 가격이 아니다 — 그 줄이 기대한 그
+    // 주문인지 아닌지를 가격으로는 말할 수 없다.
+    const triggerKnown = trigger != null && trigger > 0;
 
     // 판별 불가 줄 중 이 포지션을 닫을 수도 있는 것. 트리거가 읽혔는데
     // 기대값과 다르면 내가 건 그 주문이 아니다.
     if (cls.kind === 'UNKNOWN' && (cls.closes == null || cls.closes === i.positionSide)) {
       const couldBe = (expected: number | null | undefined) =>
-        expected == null || trigger == null || triggerMatches(trigger, expected, tol);
+        expected == null || !triggerKnown || triggerMatches(trigger, expected, tol);
       if (couldBe(i.expectedStop)) maybeStop++;
       if (couldBe(i.expectedTakeProfit)) maybeTp++;
       other++;
@@ -175,6 +179,18 @@ export function readbackProtective(i: {
     // **이 포지션을 닫는 주문만 센다.** 반대 방향을 닫는 주문은 남의
     // 것이거나 옛 포지션의 고아다.
     if (cls.kind === 'NOT_PROTECTIVE' || cls.closes !== i.positionSide) { other++; continue; }
+
+    // **이 포지션을 닫는 손절·익절인데 트리거를 못 읽었다.** 예전에는 아래
+    // '가격이 안 맞는 것'으로 떨어져 무관으로 세어졌고, 그 결과가 확인된
+    // 없음(`readOk:true · found:false`)이었다. Gate 진입은 그것을 보고
+    // REQUIRED에서 진입을 되돌린다 — 거래소에 걸려 있는 손절을 두고.
+    // 판별 불가 줄과 같은 규칙으로 **후보**로만 센다: 찾음도, 없음의
+    // 근거도 아니다. 기대 가격을 묻지 않은 경우(복구 경로)는 아래에서
+    // 지금처럼 '이미 있음'이다.
+    if (!triggerKnown) {
+      if (cls.kind === 'STOP' && i.expectedStop != null) { maybeStop++; other++; continue; }
+      if (cls.kind === 'TAKE_PROFIT' && i.expectedTakeProfit != null) { maybeTp++; other++; continue; }
+    }
 
     if (cls.kind === 'STOP' && !stop.found
         && (i.expectedStop == null || triggerMatches(trigger, i.expectedStop, tol))) {
