@@ -137,11 +137,18 @@ export async function POST(req: NextRequest) {
     // "0 · NaN · null 은 0달러짜리 주문이 아니라 **못 읽은 것**"이라고
     // 적어 둔 그 범주다.
     const notional = (() => {
-      const byQuote = positionAmountOrNull(body.quoteOrderQty);
-      if (byQuote != null && byQuote > 0) return byQuote;
+      // 실행기와 같은 선택: 금액을 보낸 시장가 매수만 quoteOrderQty를 쓴다.
+      // 지정가의 미사용 금액으로 실제 수량×가격의 상한을 바꾸지 않는다.
+      const byQuote = spotSide === 'BUY'
+        && String(body.type || 'MARKET').toUpperCase() === 'MARKET'
+        && body.quoteOrderQty != null;
+      if (byQuote) {
+        const quote = positionAmountOrNull(body.quoteOrderQty);
+        return quote != null && quote > 0 ? quote : null;
+      }
       const q = positionAmountOrNull(body.quantity);
       const p = positionAmountOrNull(body.price);
-      if (q != null && p != null) {
+      if (q != null && q > 0 && p != null && p > 0) {
         const byQtyPrice = q * p;
         if (Number.isFinite(byQtyPrice) && byQtyPrice > 0) return byQtyPrice;
       }

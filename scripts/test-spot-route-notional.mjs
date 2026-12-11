@@ -195,3 +195,49 @@ test('문자열로 온 금액도 읽는다 — 정본은 십진 문자열을 받
   const m = await modeVerdict({ side: 'BUY', type: 'MARKET', quoteOrderQty: '50' });
   assert.equal(m.status, 'pass');
 });
+
+// MODE가 보는 금액은 실행기가 실제로 소비하는 필드에서만 나온다.
+// 인증·DB·실행기는 위 합성 경계이며 LIVE_SMALL은 상한 판정용 모형이다.
+for (const [name, body, status, reason] of [
+  ['지정가의 미사용 금액으로 $500 주문을 $50로 낮추지 않는다',
+    { side: 'BUY', type: 'LIMIT', quantity: 0.01, price: 50000, quoteOrderQty: 50 }, 'fail', /요청 \$500\.00/],
+  ['지정가의 미사용 금액으로 $50 주문을 $500로 높이지 않는다',
+    { side: 'BUY', type: 'LIMIT', quantity: 0.001, price: 50000, quoteOrderQty: 500 }, 'pass', null],
+  ['지정가의 미사용 boolean 금액 대신 수량과 가격을 본다',
+    { side: 'BUY', type: 'LIMIT', quantity: 0.01, price: 50000, quoteOrderQty: true }, 'fail', /요청 \$500\.00/],
+  ['금액 시장가 매수는 미사용 수량·가격 대신 $50를 본다',
+    { side: 'BUY', type: 'MARKET', quantity: 0.01, price: 50000, quoteOrderQty: 50 }, 'pass', null],
+  ['금액 미전달 시장가 매수의 기존 수량×가격 경로는 보존한다',
+    { side: 'BUY', type: 'MARKET', quantity: 0.001, price: 50000 }, 'pass', null],
+  ['지정가의 미사용 금액이 있어도 가격 미확인은 그대로다',
+    { side: 'BUY', type: 'LIMIT', quantity: 0.001, quoteOrderQty: 50 }, 'fail', /확인하지 못해/],
+  ['음수 수량과 음수 가격을 곱해 양수 명목가를 만들지 않는다',
+    { side: 'BUY', type: 'LIMIT', quantity: -0.001, price: -50000 }, 'fail', /확인하지 못해/],
+  ['주문 유형의 대소문자가 달라도 지정가는 수량×가격이다',
+    { side: 'buy', type: 'limit', quantity: 0.01, price: 50000, quoteOrderQty: 50 }, 'fail', /요청 \$500\.00/],
+]) {
+  test(name, async () => {
+    const m = await modeVerdict(body);
+    assert.equal(m.status, status, m.detail);
+    if (reason) assert.match(m.detail, reason);
+    if (status === 'fail') assert.equal(m.sent, 0);
+  });
+}
+for (const quoteOrderQty of ['abc', true, 0, -50]) {
+  test(`금액 시장가 매수의 ${JSON.stringify(quoteOrderQty)}를 수량×가격으로 대신하지 않는다`, async () => {
+    const m = await modeVerdict({ side: 'BUY', type: 'MARKET',
+      quoteOrderQty, quantity: 0.001, price: 50000 });
+    assert.equal(m.status, 'fail', m.detail);
+    assert.match(m.detail, /확인하지 못해/);
+    assert.equal(m.sent, 0);
+  });
+}
+for (const type of [undefined, '', false]) {
+  test(`주문 유형 ${JSON.stringify(type)}의 기존 MARKET 기본값과 같은 금액을 본다`, async () => {
+    const m = await modeVerdict({ side: 'BUY', type,
+      quoteOrderQty: 500, quantity: 0.001, price: 50000 });
+    assert.equal(m.status, 'fail', m.detail);
+    assert.match(m.detail, /요청 \$500\.00/);
+    assert.equal(m.sent, 0);
+  });
+}
