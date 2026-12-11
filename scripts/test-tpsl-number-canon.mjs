@@ -192,7 +192,7 @@ test('대조군 — 트레일링 발동가 51000 은 그대로 넘어간다', as
 // ── 보내지 않고 "설정 완료"라고 답하던 것 ───────────────
 
 test('★ slPrice 를 못 읽으면 손절 0건에 ok:true 였다', async () => {
-  for (const v of ['abc', 0, -5, [], false, '', true, [48000], {}]) {
+  for (const v of ['abc', 0, -5, [], false, true, [48000], {}]) {
     const r = await post({ slPrice: v });
     const label = `slPrice ${JSON.stringify(v)}`;
     assert.equal(r.status, 400, `${label}: ${JSON.stringify(r.json)}`);
@@ -203,7 +203,7 @@ test('★ slPrice 를 못 읽으면 손절 0건에 ok:true 였다', async () => 
 });
 
 test('★ tpPrice 를 못 읽으면 익절 0건에 ok:true 였다', async () => {
-  for (const v of ['abc', 0, -5, [], false, '', true, [53000], {}]) {
+  for (const v of ['abc', 0, -5, [], false, true, [53000], {}]) {
     const r = await post({ tpPrice: v });
     const label = `tpPrice ${JSON.stringify(v)}`;
     assert.equal(r.status, 400, `${label}: ${JSON.stringify(r.json)}`);
@@ -233,6 +233,52 @@ test('못 읽었다는 사유가 응답에 적힌다 — "설정 완료"로 적�
   assert.match(r.json.message, /읽지 못/);
   assert.match(r.json.message, /설정 완료/);   // "…로 적지 않습니다" 라는 설명
   assert.ok(!/^설정 완료/.test(r.json.message), r.json.message);
+});
+
+// ── `''` 는 「안 보냈다」다 ──────────────────────────────
+//
+// ⚠ 앞 커밋의 관문은 `''` 를 **「보냈는데 못 읽음」**으로 읽어서 400 을
+// 돌려줬다. 그것이 틀렸다. 같은 파일이 `portionPct` 와
+// `trailing.activationPrice` 에서는 `''` 를 **미전달**로 읽는다 — 한 파일
+// 안에서 같은 값이 두 가지를 뜻하면 언젠가 갈리고, 실제로 갈렸다:
+// "익절만 걸겠다"는 뜻으로 `slPrice: ''` 를 같이 보낸 요청이 **전부**
+// 거절됐다(익절 0건 · 손절 0건).
+
+test("★ 익절만 걸려고 slPrice: '' 를 같이 보낸 요청을 거절하던 것", async () => {
+  const r = await post({ tpPrice: 52000, slPrice: '' });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.equal(r.seen.tp.length, 1, '익절이 나가야 한다');
+  assert.equal(r.seen.tp[0].stopPrice, 52000);
+  assert.equal(r.seen.sl.length, 0, '손절은 요청하지 않았다');
+  assert.equal(r.json.ok, true);
+});
+
+test("★ 손절만 걸려고 tpPrice: '' 를 같이 보낸 요청도 같다", async () => {
+  const r = await post({ slPrice: 49000, tpPrice: '' });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.equal(r.seen.sl.length, 1);
+  assert.equal(r.seen.sl[0].stopPrice, 49000);
+  assert.equal(r.seen.tp.length, 0);
+});
+
+test("`''` 하나만 오면 걸 것이 없다 — 조용히 ok:true 로 나가지 않는다", async () => {
+  for (const extra of [{ slPrice: '' }, { tpPrice: '' }, { tpPrice: '', slPrice: '' }]) {
+    const r = await post(extra);
+    const label = JSON.stringify(extra);
+    assert.equal(r.status, 400, `${label}: ${JSON.stringify(r.json)}`);
+    assert.equal(r.json.error, 'no_tp_sl', label);
+    assertNothingSent(r, label);
+    assertNotClaimedDone(r, label);
+  }
+});
+
+test("`''` 판정이 한 곳에서 만들어진다 — 두 벌로 만들지 않는다", () => {
+  const src = readFileSync(resolve(ROOT, ROUTE), 'utf8');
+  assert.match(src, /const tpGiven = tpPrice != null && tpPrice !== '';/);
+  assert.match(src, /const slGiven = slPrice != null && slPrice !== '';/);
+  assert.match(src, /const tpAsked = tpGiven;/);
+  assert.match(src, /const slAsked = slGiven;/);
+  assert.match(src, /if \(!tpGiven && !slGiven && !trailing\)/);
 });
 
 // ── 보호 범위가 조용히 줄던 것 ──────────────────────────

@@ -35,7 +35,25 @@ export async function POST(req: NextRequest) {
   const trailing = body?.trailing || null;
   if (!symbol || !positionSide) return NextResponse.json({ error: 'missing_params' }, { status: 400 });
   if (positionSide !== 'LONG' && positionSide !== 'SHORT') return NextResponse.json({ error: 'invalid_position_side' }, { status: 400 });
-  if (tpPrice == null && slPrice == null && !trailing) {
+  // ── `''` 는 「안 보냈다」다 ──
+  //
+  // 같은 파일이 `portionPct` 와 `trailing.activationPrice` 에서 이미 그렇게
+  // 읽는다(`== null || === ''`). 한 파일 안에서 같은 값이 두 가지를 뜻하면
+  // 언젠가 갈린다 — 실제로 갈렸다: 앞 커밋의 관문은 `tpPrice: ''` 를
+  // **「보냈는데 못 읽음」**으로 읽어서, "익절만 걸겠다"는 뜻으로
+  // `slPrice: ''` 를 같이 보낸 요청을 **전부 거절했다.** 실행으로 본 값:
+  //
+  //   tpPrice 52000 + slPrice ''  → 400, 익절 0건 손절 0건  ← 거짓 차단
+  //   tpPrice 52000 만            → 200, 익절 1건
+  //   slPrice 49000 + portionPct ''      → 200   ← 같은 파일, 같은 `''`
+  //   slPrice 49000 + activationPrice '' → 200   ← 같은 파일, 같은 `''`
+  //
+  // 그래서 판정을 **한 곳**에서 만들고 아래 관문도 이 둘을 쓴다.
+  // `''` 하나만 와서 걸 것이 없으면 여기 `no_tp_sl` 이 그대로 막는다 —
+  // 조용히 `ok: true` 로 나가지 않는다.
+  const tpGiven = tpPrice != null && tpPrice !== '';
+  const slGiven = slPrice != null && slPrice !== '';
+  if (!tpGiven && !slGiven && !trailing) {
     return NextResponse.json({ error: 'no_tp_sl', message: 'TP·SL 또는 트레일링 중 하나는 있어야 합니다' }, { status: 400 });
   }
 
@@ -123,8 +141,9 @@ export async function POST(req: NextRequest) {
   // 읽을 수 있는 값은 그대로 쓴다: `'1e2'` 비율은 전량이고, 방향이 거꾸로인
   // 값·청산가 너머는 기존 `checkTakeProfit` · `checkStopLoss` ·
   // `checkTrailing`이 그대로 막는다.
-  const tpAsked = tpPrice != null;
-  const slAsked = slPrice != null;
+  // 위에서 만든 판정을 그대로 쓴다 — 두 벌로 만들지 않는다.
+  const tpAsked = tpGiven;
+  const slAsked = slGiven;
   const tpNum = tpAsked ? positionAmountOrNull(tpPrice) : null;
   const slNum = slAsked ? positionAmountOrNull(slPrice) : null;
   if (tpAsked && !(tpNum != null && tpNum > 0)) {
