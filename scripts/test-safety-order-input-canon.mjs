@@ -329,3 +329,50 @@ test('이 라우트의 두 자리가 같은 정본 하나를 쓴다', async () =
   assert.equal((code.match(/positionAmountOrNull\(/g) || []).length, 2);
   assert.ok(code.includes('const usesLoss = !isWin;'), '손실 금액을 소비 분기에 묶는다');
 });
+
+// 승패 분기도 입력 계약이다. 실제 safety 모듈의 격리 메모리만 사용한다.
+// 문자열 "false"를 승리로 접어 연속 손실 잠금을 해제하지 않아야 한다.
+for (const isWin of ['false', 'true', 0, 1, null, undefined, [], [false], {}, '', 'loss', 'win']) {
+  test(`승패 ${JSON.stringify(isWin)} — 판정 불명·재시도가 손실 기록을 바꾸지 않는다`, async () => {
+    const uid = newUser();
+    for (let i = 0; i < 3; i++) await record({ isWin: false, lossAmount: 50_000 }, uid);
+    const before = await validate(OK, uid);
+    assert.equal(check(before.json, 'CONSECUTIVE_LOSS').pass, false);
+    const auditBefore = safety.getAuditLog(uid).length;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await record({ isWin, lossAmount: 600_000 }, uid);
+      const state = { daily: safety.getDailyLoss(uid), streak: safety.getConsecutiveLoss(uid),
+        audits: safety.getAuditLog(uid).length };
+      assert.equal(result.status, 400, JSON.stringify({ result, state }));
+      assert.equal(result.json.error, 'is_win_unreadable');
+      assert.equal(state.daily, 150_000);
+      assert.equal(state.streak, 3);
+      assert.equal(state.audits, auditBefore, '거절한 결과를 성공 감사 기록으로 남기지 않는다');
+    }
+    const after = await validate(OK, uid);
+    assert.equal(check(after.json, 'CONSECUTIVE_LOSS').pass, false);
+    assert.equal(after.json.allowed, false);
+  });
+}
+
+test('실제 boolean 승리는 기존처럼 연속 손실만 초기화한다', async () => {
+  const uid = newUser();
+  for (let i = 0; i < 3; i++) await record({ isWin: false, lossAmount: 50_000 }, uid);
+  const result = await record({ isWin: true, lossAmount: 'unused' }, uid);
+  assert.equal(result.status, 200);
+  assert.equal(safety.getConsecutiveLoss(uid), 0);
+  assert.equal(safety.getDailyLoss(uid), 150_000);
+  const after = await validate(OK, uid);
+  assert.equal(check(after.json, 'CONSECUTIVE_LOSS').pass, true);
+});
+
+test('실제 boolean 손실은 기존처럼 손실 금액과 연속 횟수를 더한다', async () => {
+  const uid = newUser();
+  for (let i = 0; i < 2; i++) await record({ isWin: false, lossAmount: 50_000 }, uid);
+  const result = await record({ isWin: false, lossAmount: 50_000 }, uid);
+  assert.equal(result.status, 200);
+  assert.equal(safety.getConsecutiveLoss(uid), 3);
+  assert.equal(safety.getDailyLoss(uid), 150_000);
+  const after = await validate(OK, uid);
+  assert.equal(check(after.json, 'CONSECUTIVE_LOSS').pass, false);
+});

@@ -159,6 +159,13 @@ export async function POST(req: NextRequest) {
   // ── Record trade result (for consecutive loss tracking) ───
   if (action === 'record-result') {
     const { isWin, lossAmount } = body;
+    // 승패를 모르면 기록하지 않는다. 문자열 "false"도 truthy라 연패를 지웠다.
+    if (typeof isWin !== 'boolean') {
+      return NextResponse.json({
+        error: 'is_win_unreadable',
+        message: '승패를 확인하지 못해 연속 손실과 손실 금액을 바꾸지 않았습니다',
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
 
     // 손실 금액도 같은 정본으로 읽는다. 예전에는 `lossAmount > 0` 뒤에
     // `parseFloat(lossAmount)` 였다. `true > 0` 은 `1 > 0` 이라 **통과하고**
@@ -184,7 +191,7 @@ export async function POST(req: NextRequest) {
       }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
     }
 
-    recordTradeResult(uid, !!isWin);
+    recordTradeResult(uid, isWin);
     if (loss != null && loss > 0) recordLoss(uid, loss);
     logAudit({ userId: uid, action: 'TRADE_RESULT', resource: body.symbol || '?', detail: { isWin, lossAmount }, result: 'success' });
     return NextResponse.json({ ok: true });
