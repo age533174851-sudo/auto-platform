@@ -200,3 +200,70 @@ test('이 라우트는 수 읽기 정본을 쓰고 본문을 Number() 로 직접
   const raw = src.match(/Number\(body[?.]/g) || [];
   assert.deepEqual(raw, [], `본문을 Number() 로 읽는 자리가 남았다: ${raw.join(', ')}`);
 });
+
+// 읽기 경계도 같은 가격 계약이다. 22건은 전부 합성 장부이고 DB는 부르지 않는다.
+async function readScore(first = {}) {
+  const start = Date.now() - 2 * 3_600_000;
+  const rows = Array.from({ length: 22 }, (_, i) => ({
+    id: `s${i}`, channel_id: 'ch1', symbol: 'BTCUSDT', side: 'LONG', action: 'ENTRY',
+    confidence: 0.8, detected_at: new Date(start).toISOString(),
+    market_price: i < 11 ? 99 : 101, exit_price: 100,
+    exit_at: new Date(start + 3_600_000).toISOString(),
+  }));
+  Object.assign(rows[0], first);
+  const queries = [];
+  const sb = { from: table => {
+    const q = { table, filters: [] }; queries.push(q);
+    const chain = {};
+    for (const method of ['select', 'order', 'gte', 'limit']) chain[method] = () => chain;
+    chain.eq = (field, value) => { q.filters.push([field, value]); return chain; };
+    chain.then = resolve => Promise.resolve({ error: null, data: table === 'trader_channels'
+      ? [{ id: 'ch1', name: 'A', user_id: 'u1' }] : rows }).then(resolve);
+    return chain;
+  } };
+  const { GET } = loadModule(ROUTE, {
+    '@/lib/supabase/admin': { getSupabaseAdmin: () => sb, resolveUserId: async () => 'u1' },
+  });
+  const res = await GET({ headers: { get: () => null } });
+  const json = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(json));
+  assert.equal(json.ok, true);
+  assert.equal(json.traders.length, 1);
+  for (const q of queries) assert.deepEqual(q.filters, [['user_id', 'u1']]);
+  return json.traders[0];
+}
+
+for (const [name, first, unscorable, tier, open = 0] of [
+  ['숫자 대조군', {}, 0, 'paper'],
+  ['십진 문자열 진입가', { market_price: '99' }, 0, 'paper'],
+  ['지수 문자열 진입가', { market_price: '9.9e1' }, 0, 'paper'],
+  ['실제 숫자 1 진입가는 보존', { market_price: 1 }, 0, 'semi_auto'],
+  ['boolean 진입가', { market_price: true }, 1, 'notify'],
+  ['배열 진입가', { market_price: [99] }, 1, 'notify'],
+  ['중첩 배열 진입가', { market_price: [[99]] }, 1, 'notify'],
+  ['객체 진입가', { market_price: { value: 99 } }, 1, 'notify'],
+  ['boolean 종료가', { exit_price: true }, 0, 'notify', 1],
+  ['배열 종료가', { exit_price: [100] }, 0, 'notify', 1],
+  ['중첩 배열 종료가', { exit_price: [[100]] }, 0, 'notify', 1],
+  ['객체 종료가', { exit_price: { value: 100 } }, 0, 'notify', 1],
+  ['십진 문자열 종료가', { exit_price: '100' }, 0, 'paper'],
+  ['지수 문자열 종료가', { exit_price: '1e2' }, 0, 'paper'],
+  ['실제 숫자 1 종료가는 보존', { exit_price: 1 }, 0, 'notify'],
+  ['결측 진입가', { market_price: null }, 1, 'notify'],
+  ['결측 종료가', { exit_price: null }, 0, 'notify', 1],
+  ['0 진입가', { market_price: 0 }, 1, 'notify'],
+  ['미전달 종료가', { exit_price: undefined }, 0, 'notify', 1],
+  ['음수 진입가', { market_price: -5 }, 1, 'notify'],
+  ['음수 종료가', { exit_price: -5 }, 0, 'notify', 1],
+  ['읽기 불가 문자열 진입가', { market_price: 'abc' }, 1, 'notify'],
+]) {
+  test(`GET ${name} — 못 읽은 가격은 채점에서 구분한다`, async () => {
+    const trader = await readScore(first);
+    assert.equal(trader.stats.unscorable, unscorable, JSON.stringify(trader.stats));
+    assert.equal(trader.stats.open, open, JSON.stringify(trader.stats));
+    assert.equal(trader.stats.closed, 22 - unscorable - open);
+    assert.equal(trader.tier, tier, JSON.stringify(trader));
+    if (unscorable) assert.match(trader.stats.note, /채점하지 못했습니다/);
+    if (open) assert.match(trader.stats.note, /아직 청산 신호가 없어/);
+  });
+}

@@ -66,8 +66,9 @@ export async function GET(req: NextRequest) {
         side: r.side,
         confidence: r.confidence,
         detectedAtMs: Date.parse(String(r.detected_at)) || 0,
-        entryPrice: r.market_price != null ? Number(r.market_price) : null,
-        exitPrice: r.exit_price != null ? Number(r.exit_price) : null,
+        // 조회 응답도 등록과 같은 정본을 쓴다. 미지 값을 가격 1로 바꾸지 않는다.
+        entryPrice: positionAmountOrNull(r.market_price),
+        exitPrice: positionAmountOrNull(r.exit_price),
         exitAtMs: r.exit_at ? Date.parse(String(r.exit_at)) : null,
       }));
 
