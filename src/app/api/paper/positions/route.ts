@@ -11,6 +11,9 @@
 // **청산은 여기에 없다.** `/api/paper/close` 하나뿐이다 (아래 POST 주석 참고).
 import { NextRequest, NextResponse } from 'next/server';
 import { paperReturnVerdict } from '@/lib/portfolio/paperAccount';
+import { paperClosedRowView } from '@/lib/portfolio/stats';
+import { paperClosedWindowStats, PAPER_CLOSED_WINDOW }
+  from '@/lib/portfolio/paperClosedWindow';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -33,7 +36,6 @@ export async function GET(req: NextRequest) {
   if (!userId) return NextResponse.json({ ok: false, error: 'auth_required' }, { status: 401 });
 
   try {
-    const { getPaperAccount } = await import('@/lib/engine/paperStore');
     const { resolvePaperScope, paperScopeFailed } = await import('@/lib/engine/paperScope');
     const { resolveChallengeScope, challengeScopeFailed } =
       await import('@/lib/engine/paperChallengeScope');
@@ -47,7 +49,6 @@ export async function GET(req: NextRequest) {
     // 계좌를 못 정하면 **0건으로 읽지 않는다** — 0건은 "포지션이 없다"로
     // 보이고 그건 확인된 사실이 아니다.
     let accountId: string;
-    let account: any;
     if (rawChallengeId) {
       const cs = await resolveChallengeScope(sb, userId, rawChallengeId);
       if (challengeScopeFailed(cs)) {
@@ -59,17 +60,7 @@ export async function GET(req: NextRequest) {
         }, { status: unreadable ? 503 : 404, headers: { 'Cache-Control': 'no-store' } });
       }
       accountId = cs.accountId;
-      // 챌린지 계좌는 **찾기만 한다.** `getPaperAccount`는 기본 계좌를 찾고
-      // 없으면 만든다 — 여기서 부르면 아무도 고르지 않은 계좌가 생긴다.
-      const { data: ca } = await sb.from('paper_accounts')
-        .select('*').eq('id', accountId).eq('user_id', userId).maybeSingle();
-      if (!ca?.id) {
-        return NextResponse.json({
-          ok: false, error: 'account_unreadable',
-          message: '챌린지 계좌를 읽지 못했습니다 — 계좌가 없다는 뜻이 아닙니다',
-        }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
-      }
-      account = ca;
+      // 챌린지 계좌는 **찾기만 한다.** (아래 한 번의 조회)
     } else {
       const scope = await resolvePaperScope(sb, userId);
       if (paperScopeFailed(scope)) {
@@ -78,7 +69,27 @@ export async function GET(req: NextRequest) {
         }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
       }
       accountId = scope.accountId;
-      account = await getPaperAccount(sb, userId);
+    }
+
+    // ── 잔고는 **방금 정한 그 계좌**에서, 오류를 받아 **찾기만** 한다 ──
+    //
+    // 예전 기본 장부 경로는 여기서 `getPaperAccount`를 다시 불렀다. 그
+    // 함수는 조회 `error`를 받지 않고, 못 읽으면 **잔고 10,000짜리 새 계좌
+    // 행을 지어내 돌려주며** INSERT까지 시도한다. 두 번째 조회만 잠깐
+    // 실패하면 응답은 200 · `balance: 10000` · `available: 10000`이었고,
+    // 사이징 슬라이더가 그 가짜 잔고를 나눠 수량을 정했다.
+    //
+    // 두 장부가 같은 한 줄을 쓴다 — 계좌 id는 위에서 이미 정해졌고,
+    // 조회 라우트는 계좌를 만들지 않는다.
+    const { data: account, error: acctErr } = await sb.from('paper_accounts')
+      .select('*').eq('id', accountId).eq('user_id', userId).maybeSingle();
+    if (acctErr || !account?.id) {
+      return NextResponse.json({
+        ok: false, error: 'account_unreadable',
+        message: rawChallengeId
+          ? '챌린지 계좌를 읽지 못했습니다 — 계좌가 없다는 뜻이 아닙니다'
+          : '모의 계좌를 읽지 못했습니다 — 잔고가 0이나 기본값이라는 뜻이 아닙니다',
+      }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
     }
 
     // ── **조회 실패를 "없음"으로 적지 않는다** ──
@@ -105,7 +116,8 @@ export async function GET(req: NextRequest) {
 
     const { data: closed, error: closedErr } = await sb.from('paper_positions')
       .select('*').eq('user_id', userId).eq('paper_account_id', accountId)
-      .eq('status', 'closed').order('closed_at', { ascending: false }).limit(20);
+      .eq('status', 'closed').order('closed_at', { ascending: false })
+      .limit(PAPER_CLOSED_WINDOW);
     if (closedErr || !Array.isArray(closed)) {
       return NextResponse.json({
         ok: false, error: 'positions_unreadable',
@@ -115,9 +127,16 @@ export async function GET(req: NextRequest) {
     }
 
     const closedList = closed;
-    const wins = closedList.filter((p: any) => Number(p.realized_pnl) > 0).length;
-    const winRate = closedList.length ? (wins / closedList.length) * 100 : 0;
-    const totalPnl = closedList.reduce((a: number, p: any) => a + (Number(p.realized_pnl) || 0), 0);
+    // **손익을 못 읽은 청산을 본전(0)이나 패배로 세지 않는다** — 판단은
+    // `paperClosedSummary`/`paperClosedRowView` 한 곳이다.
+    //
+    // 그리고 **이 목록은 최근 20건 창이다.** 예전에는 창의 요약을 그대로
+    // `stats`로 내보냈고, 필드 이름이 `closedCount`·`winRate`·`totalPnl`이라
+    // 전체처럼 읽혔다. 실제 라우트를 돌려 보면 청산 50건(30승)인 장부에서
+    // 같은 응답이 `account.totalPnl: +2000`과 `stats.totalPnl: −1000`을
+    // 동시에 적었다 — 창이 전체로 둔갑하면 손익의 부호까지 뒤집힌다.
+    // 창이 상한에 닿으면 전체는 이 조회로 모르는 것이고, 모르는 것은 null이다.
+    const summary = paperClosedWindowStats(closedList, PAPER_CLOSED_WINDOW);
 
     // 새 주문에 배정할 수 있는 잔고. 판단은 `/api/paper/account`와 **같은
     // 함수**다 — 사이징 슬라이더가 어느 라우트를 읽든 같은 답을 봐야 한다.
@@ -171,13 +190,8 @@ export async function GET(req: NextRequest) {
         liquidationPrice: ledgerLiquidationPrice(p),
         openedAt: p.opened_at,
       })),
-      recentClosed: closedList.map((p: any) => ({
-        symbol: p.symbol, side: p.side, exitReason: p.exit_reason,
-        fillPrice: Number(p.fill_price), exitPrice: Number(p.exit_price),
-        realizedPnl: Number(p.realized_pnl), pnlPct: Number(p.pnl_pct),
-        closedAt: p.closed_at,
-      })),
-      stats: { closedCount: closedList.length, winRate, totalPnl },
+      recentClosed: closedList.map(paperClosedRowView),
+      stats: summary,
     }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (e: any) {
     return NextResponse.json({ ok: false, error: e?.message || '조회 실패' }, { status: 500 });

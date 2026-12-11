@@ -21,6 +21,9 @@ import {
 import { computeCostBasis } from '@/lib/markets/costBasis';
 import { strategyOf } from '@/lib/strategies/ledger';
 import { priceAssets, totalValueUsd } from '@/lib/markets/pricing';
+import {
+  readSpotHeld, readSpotAmounts, spotTotalKnown, readSpotTrades, spotTradesKnown,
+} from '@/lib/markets/wallets';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -71,8 +74,15 @@ export async function GET(req: NextRequest) {
   // 모르는 값에서는 보류한다.
   let heldQty = 0;
   let avgPrice: number | null = null;
+  /** 못 읽은 체결 줄 수. **목록을 못 읽었으면 `null`**(0 이 아니다) */
+  let tradesUnreadable: number | null = null;
+  let avgPriceUnknownReason = '';
   let portfolioValueUsd: number | null = null;
   let holdingsReadable = false;
+  /** 보유를 못 읽은 이유. 화면이 '0' 으로 오해하지 않게 적는다 */
+  let heldUnknownReason = '';
+  /** 총 평가액을 못 낸 이유 */
+  let portfolioUnknownReason = '';
 
   if (connectionId) {
     try {
@@ -86,37 +96,42 @@ export async function GET(req: NextRequest) {
         const base = symbol.replace(/USDT$|BUSD$|USDC$/, '');
 
         const balances = await bn.getBalancesBinance(conn.api_key || '', secret, conn.is_testnet === true);
-        const hit = (Array.isArray(balances) ? balances : [])
-          .find(b => String(b.currency).toUpperCase() === base);
-        heldQty = hit ? (Number(hit.free) || 0) + (Number(hit.locked) || 0) : 0;
-        holdingsReadable = true;
+        // 보유 판정은 `wallets.readSpotHeld` 한 곳에서 한다. 예전에는
+        // 여기서 접었고, 목록이 배열이 아니어도 `holdingsReadable` 이 참이
+        // 돼 아래 `holdingsReadable ? heldQty : null` 관문이 열려 있었다.
+        const held = readSpotHeld(balances, base);
+        heldQty = held.qty ?? 0;
+        heldUnknownReason = held.reason;
+        holdingsReadable = held.listOk && held.qty != null;
 
         // 리밸런싱은 전체 평가액이 필요하다. 거래소는 USD 값을 주지 않으므로
         // 여기서 매긴다. 값을 못 구한 자산이 하나라도 있으면 null이고,
         // 그러면 리밸런싱이 보류된다 — 반쪽 합계로 비중을 내면 그 비중을
         // 근거로 팔아버린다.
-        const priced = await priceAssets(
-          (Array.isArray(balances) ? balances : []).map(b => ({
-            asset: String(b.currency || ''),
-            free: Number(b.free) || 0,
-            locked: Number(b.locked) || 0,
-          })));
-        portfolioValueUsd = totalValueUsd(priced);
+        // 못 읽은 잔고를 0 으로 접어 넣으면 `totalValueUsd` 의 null 보호가
+        // 무력화된다(0 × 가격 = 0 은 유한한 숫자다). 실측: ETH 를 못 읽었는데
+        // 총액이 $50,000 으로 단정됐고, 그러면 BTC 비중이 100% 로 보인다.
+        const amounts = readSpotAmounts(balances);
+        const priced = await priceAssets(amounts.assets);
+        portfolioValueUsd = spotTotalKnown(amounts) ? totalValueUsd(priced) : null;
+        portfolioUnknownReason = spotTotalKnown(amounts) ? ''
+          : amounts.unreadable == null
+            ? '현물 잔고 목록을 읽지 못해 총 평가액을 내지 않았습니다'
+            : `수량을 못 읽은 자산이 ${amounts.unreadable}건 있어 총 평가액을 내지 않았습니다`;
 
         const raw = await bn.getSpotTrades(conn.api_key || '', secret, symbol, 500, conn.is_testnet === true);
         // computeCostBasis는 시간 오름차순을 가정한다. 순서가 뒤집히면
-        // 평균 원가가 틀린다.
-        const basis = computeCostBasis(
-          raw
-            .map((t: any) => ({
-              time: Number(t.time) || 0,
-              isBuyer: !!t.isBuyer, qty: Number(t.qty), price: Number(t.price),
-              commission: Number(t.commission), commissionAsset: String(t.commissionAsset || ''),
-              baseAsset: base,
-            }))
-            .sort((a, b) => a.time - b.time),
-        );
-        avgPrice = basis.avgPrice;
+        // 평균 원가가 틀린다 — 그 정렬을 **여기서 다시 쓰지 않는다.**
+        // `wallets.readSpotTrades` 가 정본이고, 시각·수량·가격·방향을
+        // 하나라도 못 읽으면 체결을 돌려주지 않는다. 예전 이 자리는
+        // 시각을 `Number(…)` 로 읽고 0 으로 접어서 **시각을 못 읽은
+        // 체결이 가장 오래된 것**이 됐고, 방향을 참·거짓으로 접어서
+        // **칸이 없는 줄을 매도로 단정**했다. 그 두 식은 이 파일에
+        // 남아 있지 않다 — `wallets.test.ts` 의 배선 시험이 센다.
+        const read = readSpotTrades(raw, base);
+        tradesUnreadable = read.unreadable;
+        avgPriceUnknownReason = read.reason;
+        avgPrice = spotTradesKnown(read) ? computeCostBasis(read.trades).avgPrice : null;
       }
     } catch { /* 못 읽으면 holdingsReadable=false */ }
   }
@@ -171,7 +186,11 @@ export async function GET(req: NextRequest) {
     symbol,
     price,
     heldQty: holdingsReadable ? heldQty : null,
+    heldUnknownReason,
+    portfolioUnknownReason,
     avgPrice,
+    tradesUnreadable,
+    avgPriceUnknownReason: avgPriceUnknownReason || null,
     holdingsReadable,
     portfolioValueUsd,
     results,

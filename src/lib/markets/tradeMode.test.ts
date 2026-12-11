@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 // src/lib/markets/tradeMode.test.ts
 //
 // 막으려는 사고: **모의라고 믿고 실계좌에 주문이 나가는 것.**
@@ -8,8 +9,7 @@
 import { test, eq, assert } from '../../test/harness';
 import {
   isLiveConnection, connectionsFor, resolveTradeMode, orderEndpointFor,
-  switchWarning, MODE_INFO, marketSupportsExchange, exchangeLabel, type ConnLike,
-} from './tradeMode';
+  switchWarning, MODE_INFO, marketSupportsExchange, exchangeLabel, type ConnLike, isStockBrokerConnection } from './tradeMode';
 
 const testnetConn: ConnLike = { id: 't1', is_testnet: true };
 const liveConn: ConnLike = { id: 'l1', is_testnet: false };
@@ -315,5 +315,46 @@ export function runTradeModeTests() {
     eq(exchangeLabel('BINANCE'), '바이낸스');
     eq(exchangeLabel('kraken'), 'kraken');
     eq(exchangeLabel(''), '알 수 없는 거래소');
+  });
+
+  // ── 증권사 판정이 두 곳에 있었다 ────────────────────────────
+  //
+  // `StockOrderPanel`이 `exchange_id === 'kis'`를 자기 안에 다시 적고
+  // 있었다. 2026-12-04 실측(기준 main `57736350`, 같은 입력 16개 대조):
+  // **갈리는 입력 6건.** `' kis '`·`'kis\n'`은 정본이 "낼 수 있다"고 한
+  // 연결을 화면이 막던 경우다 — 정본은 trim 하고 사본은 안 했다.
+
+  test('★ 적힌 증권사 판정은 정본 하나가 한다', () => {
+    for (const ex of ['kis', 'KIS', ' kis ', 'kis\n', '\tkis']) {
+      eq(isStockBrokerConnection(ex), true, `증권사인데 막혔다: ${JSON.stringify(ex)}`);
+    }
+    for (const ex of ['binance', 'gate', 'gateio', 'gate.io', 'upbit', 'kiss', 0, true]) {
+      eq(isStockBrokerConnection(ex), false, `증권사가 아닌데 통과했다: ${String(ex)}`);
+    }
+  });
+
+  test('★ 못 읽은 연결을 증권사 목록에 올리지 않는다', () => {
+    // 정본 `marketSupportsExchange`는 **빈 값을 막지 않는다**("모르면
+    // 막지 않는다") — 그 규칙은 보내기 전 경고용이다. 드롭다운은 고를 수
+    // 있는 것만 올려야 하므로 그 규칙을 그대로 끌어오지 않는다. 올리면
+    // 고를 수는 있는데 주문은 안 나간다.
+    for (const ex of ['', '   ', null, undefined]) {
+      eq(isStockBrokerConnection(ex), false, `빈 값이 증권사가 됐다: ${String(ex)}`);
+    }
+    // 그 차이가 의도된 것임을 함께 고정한다 — 정본은 빈 값에 ok:true 다.
+    eq(marketSupportsExchange('', 'STOCK').ok, true);
+  });
+
+  test('★ StockOrderPanel 이 판정을 다시 적지 않는다 (배선)', () => {
+    const code = readFileSync('src/components/terminal/StockOrderPanel.tsx', 'utf8');
+    assert(code.includes('isStockBrokerConnection'), '정본을 부르지 않는다');
+    // 주석 줄은 뺀다 — 위 머리말이 `=== 'kis'`를 **인용**하고 있어서
+    // 그대로 세면 제 설명이 결함으로 잡힌다. (`stripComments` 사본이 이미
+    // 저장소에 둘 있어 세 번째를 만들지 않는다 — 지금 고치는 그 고장이다.)
+    const live = code.split('\n')
+      .filter(l => { const t = l.trim(); return !(t.startsWith('*') || t.startsWith('//') || t.startsWith('/*')); })
+      .join('\n');
+    assert(!/===\s*['"]kis['"]/i.test(live),
+      '증권사 판정이 이 파일에 다시 적혀 있다 — 증권사가 하나 더 열리면 화면만 계속 막는다');
   });
 }
