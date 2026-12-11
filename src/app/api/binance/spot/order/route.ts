@@ -16,6 +16,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/server';
 import { placeSpotOrder } from '@/lib/exchanges/spotOrderExecutor';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -117,11 +118,33 @@ export async function POST(req: NextRequest) {
     // **모르면 null이다 — 0으로 적지 않는다.** 0을 넘기면 gateOrder의
     // 1회 상한 검사가 `0 > limit`로 거짓이 되어 그대로 통과했다.
     // 시세를 추측해 채우지 않는다는 기존 판단은 그대로 둔다.
+    //
+    // **수 읽기는 정본 하나로.** `Number` 는 boolean 과 한 칸짜리 배열을
+    // 수로 바꾼다 — 그 값들이 여기서 금액이 되어 상한 판정을 통과했다.
+    //
+    // 이 라우트를 그대로 실행해서 본 MODE 항목 판정
+    // (`NEXT_PUBLIC_APP_MODE=LIVE` → LIVE_SMALL, 1회 상한 $100):
+    //
+    //   quoteOrderQty: 50     → pass   (대조군, 상한 아래)
+    //   quoteOrderQty: 500    → fail   (대조군, "1회 상한 $100.00를 넘습니다")
+    //   quoteOrderQty: 'abc'  → fail   ("주문 금액을 확인하지 못해 …")
+    //   quoteOrderQty: true   → **pass** — $1 로 읽혀 상한을 지났다
+    //   quoteOrderQty: [100]  → **pass** — $100 으로 읽혔다
+    //   quantity: true · price: true → **pass** — $1
+    //
+    // 즉 **못 읽은 것을 올바르게 막는 분기가 이미 있는데**(`'abc'`),
+    // 우연히 수로 바뀌는 쓰레기만 그 분기를 피해 갔다. `gateOrder` 머리말이
+    // "0 · NaN · null 은 0달러짜리 주문이 아니라 **못 읽은 것**"이라고
+    // 적어 둔 그 범주다.
     const notional = (() => {
-      const byQuote = Number(body.quoteOrderQty);
-      if (Number.isFinite(byQuote) && byQuote > 0) return byQuote;
-      const byQtyPrice = Number(body.quantity) * Number(body.price);
-      if (Number.isFinite(byQtyPrice) && byQtyPrice > 0) return byQtyPrice;
+      const byQuote = positionAmountOrNull(body.quoteOrderQty);
+      if (byQuote != null && byQuote > 0) return byQuote;
+      const q = positionAmountOrNull(body.quantity);
+      const p = positionAmountOrNull(body.price);
+      if (q != null && p != null) {
+        const byQtyPrice = q * p;
+        if (Number.isFinite(byQtyPrice) && byQtyPrice > 0) return byQtyPrice;
+      }
       return null;
     })();
 
