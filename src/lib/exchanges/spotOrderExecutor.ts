@@ -23,6 +23,7 @@ import {
   precisionSkipOf, PRECISION_SKIP_TEXT, type PrecisionSkip,
 } from './spotPrecisionState';
 import type { GateSpotPrecision } from './gateSpotPrecision';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export interface SpotOrderArgs {
   userId: string;
@@ -114,9 +115,49 @@ export async function placeSpotOrder(sb: any, args: SpotOrderArgs): Promise<Spot
   if (side !== 'BUY' && side !== 'SELL') return bad('invalid_side', 'BUY 또는 SELL만 가능합니다');
   if (type !== 'MARKET' && type !== 'LIMIT') return bad('invalid_type', '주문 유형이 올바르지 않습니다');
 
-  const quantity = args.quantity != null ? Number(args.quantity) : null;
-  const quoteOrderQty = args.quoteOrderQty != null ? Number(args.quoteOrderQty) : null;
-  const price = args.price != null ? Number(args.price) : null;
+  // ── 수 읽기는 정본 하나로 ──
+  //
+  // 예전에는 `Number(args.quantity)` 였다. `Number`는 **boolean과 한
+  // 칸짜리 배열을 수로 바꾼다** — 아래 세 관문(`invalid_quantity` ·
+  // `invalid_quote_qty` · `invalid_price`)은 NaN·0·음수만 보므로 그
+  // 값들이 그대로 통과해 거래소까지 나갔다.
+  //
+  // 이 실행기를 그대로 돌려서 본 값(2026-12-11, 거래소 호출만 가로채고
+  // 보유 확인·의도 관문·격자 정규화는 진짜를 씀 · 보유 2.0):
+  //
+  //   SELL quantity: 0.5    → 0.5 단위          (대조군)
+  //   SELL quantity: true   → **1 단위**가 나갔다
+  //   SELL quantity: [1]    → **1 단위**가 나갔다
+  //   BUY  quoteOrderQty: 50    → 50            (대조군)
+  //   BUY  quoteOrderQty: true  → **1 금액**이 나갔다
+  //   BUY  quoteOrderQty: [100] → **100 금액**이 나갔다
+  //   LIMIT price: true · quantity 10 → **지정가 1**로 10 단위가 나갔다
+  //
+  // 나머지(`'abc'` · `null` · `''` · `' '` · `[]` · `{}` · `'1,5'` · 0 ·
+  // 음수)는 예전에도 막혔고 그대로 막는다. 읽을 수 있는 수(`'0.5'` ·
+  // `'1e4'`)도 그대로 읽는다.
+  //
+  // **이 한 곳이면 입구 둘과 거래소 둘이 모두 덮인다.** 이 파일 맨 위가
+  // 적어 둔 그대로 — 구현은 하나, 입구는 둘(사용자 라우트·감시 루프)이고,
+  // Gate 갈래도 여기서 읽은 값을 받아 간다.
+  const quantity = args.quantity != null ? positionAmountOrNull(args.quantity) : null;
+  const quoteOrderQty = args.quoteOrderQty != null ? positionAmountOrNull(args.quoteOrderQty) : null;
+  const price = args.price != null ? positionAmountOrNull(args.price) : null;
+
+  // **보냈는데 못 읽은 것**과 **아예 안 보낸 것**은 다른 사실이다.
+  // 사유를 뭉개면 금액을 보낸 사용자가 "수량이 올바르지 않습니다"를 받는다.
+  if (args.quantity != null && quantity == null) {
+    return bad('quantity_unreadable',
+      '주문 수량을 수로 읽지 못했습니다 — 1 단위로 대신 내지 않습니다');
+  }
+  if (args.quoteOrderQty != null && quoteOrderQty == null) {
+    return bad('quote_qty_unreadable',
+      '주문 금액을 수로 읽지 못했습니다 — 1 로 대신 내지 않습니다');
+  }
+  if (args.price != null && price == null) {
+    return bad('price_unreadable',
+      '지정가를 수로 읽지 못했습니다 — 1 로 대신 내지 않습니다');
+  }
 
   // 현물 매도는 **보유분 청산**이다. 이 값이 격자 정책의 방향을 정한다 —
   // 아래 정규화에서 `reduceOnly`로 쓴다.
