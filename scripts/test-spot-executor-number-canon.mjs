@@ -193,3 +193,124 @@ test('안 보낸 것과 보냈는데 못 읽은 것을 사유로 가른다', asy
   const b = await place({ side: 'BUY', type: 'MARKET', quoteOrderQty: true });
   assert.equal(b.r.code, 'quote_qty_unreadable');
 });
+
+const UNUSED_FIELDS = [
+  ['시장가 매도의 가격', { side: 'SELL', type: 'MARKET', quantity: 0.5, price: 'abc' }],
+  ['매도의 금액', { side: 'SELL', type: 'MARKET', quantity: 0.5, quoteOrderQty: true }],
+  ['금액 시장가 매수의 수량', { side: 'BUY', type: 'MARKET', quoteOrderQty: 50, quantity: true }],
+  ['지정가 매수의 금액', { side: 'BUY', type: 'LIMIT', quantity: 0.5, price: 49000, quoteOrderQty: true }],
+];
+for (const [name, args] of UNUSED_FIELDS) {
+  test(`${name} — 쓰지 않는 값 때문에 유효한 주문을 막지 않는다`, async () => {
+    const { r, sent } = await place(args);
+    assert.equal(r.ok, true);
+    assert.equal(sent.length, 1);
+    if (args.quoteOrderQty === 50) {
+      assert.equal(sent[0].quantity, undefined);
+      assert.equal(sent[0].quoteOrderQty, 50);
+    } else {
+      assert.equal(sent[0].quantity, 0.5);
+      assert.equal(sent[0].quoteOrderQty, undefined);
+    }
+    assert.equal(sent[0].price, args.type === 'LIMIT' ? 49000 : undefined);
+  });
+}
+
+// Gate 실행기·계획·잔고/체결 판정은 진짜를 쓴다. 전송 경계만 합성 응답이다.
+// 정상 대조군도 반드시 POST 본문까지 도달해야 하며 open ACK는 체결이 아니다.
+const { toGateText } = require(path.join(ROOT, 'src/lib/exchanges/gateFutures.ts'));
+let gateRequests = [], gateSent = [], gateInserts = 0, gateMode = 'normal';
+STUBS.set('./gateFutures', {
+  toGateText,
+  gateReq: async (method, pathname, opts = {}) => {
+    assert.equal(opts.testnet, true);
+    gateRequests.push({ method, path: pathname });
+    if (method === 'GET' && pathname === '/api/v4/spot/accounts') {
+      return [{ currency: 'BTC', available: '2.0', locked: '0' }];
+    }
+    if (method === 'GET' && pathname.startsWith('/api/v4/spot/orders/')) {
+      if (gateMode === 'unknowndup') throw new Error('fixture duplicate read unavailable');
+      if (gateMode === 'duplicate') return {
+        id: '999', status: 'open', amount: '0.5', left: '0.5', price: '49000', filled_total: '0',
+      };
+      throw new Error('ORDER_NOT_FOUND');
+    }
+    if (method === 'GET' && pathname === '/api/v4/spot/currency_pairs/BTC_USDT') {
+      return { id: 'BTC_USDT', amount_precision: 5, precision: 2,
+        min_base_amount: '0.00001', min_quote_amount: '5', trade_status: 'tradable' };
+    }
+    if (method === 'POST' && pathname === '/api/v4/spot/orders') {
+      gateSent.push(opts.body);
+      return { id: '123', status: 'open', amount: opts.body.amount, left: opts.body.amount,
+        price: opts.body.price ?? '0', filled_total: '0', text: opts.body.text };
+    }
+    throw new Error(`Unstubbed Gate transport ${method} ${pathname}`);
+  },
+});
+async function placeGate(args, mode = 'normal') {
+  gateRequests = []; gateSent = []; gateInserts = 0; gateMode = mode;
+  CONN.exchange_id = 'gate';
+  const gateSb = { from: (table) => {
+    const builder = sb.from(table);
+    return { ...builder, insert: (row) => { gateInserts++; return builder.insert(row); } };
+  } };
+  try {
+    const r = await placeSpotOrder(gateSb,
+      { userId: 'u1', connectionId: 'c1', symbol: 'BTCUSDT', ...args });
+    return { r, sent: gateSent.slice(), requests: gateRequests.slice(), inserts: gateInserts };
+  } finally { CONN.exchange_id = 'binance'; }
+}
+const GATE_CASES = [
+  ['매도 대조군', { side: 'SELL', type: 'MARKET', quantity: 0.5 }, null, 0.5],
+  ['문자열 수량', { side: 'SELL', type: 'MARKET', quantity: '0.5' }, null, 0.5],
+  ['금액 매수', { side: 'BUY', type: 'MARKET', quoteOrderQty: 50 }, null, 50],
+  ['지수 금액', { side: 'BUY', type: 'MARKET', quoteOrderQty: '1e2' }, null, 100],
+  ['지정가', { side: 'BUY', type: 'LIMIT', quantity: 0.5, price: 49000 }, null, 0.5],
+  ['boolean 수량', { side: 'SELL', type: 'MARKET', quantity: true }, 'quantity_unreadable'],
+  ['배열 수량', { side: 'SELL', type: 'MARKET', quantity: [1] }, 'quantity_unreadable'],
+  ['boolean 금액', { side: 'BUY', type: 'MARKET', quoteOrderQty: true }, 'quote_qty_unreadable'],
+  ['배열 금액', { side: 'BUY', type: 'MARKET', quoteOrderQty: [100] }, 'quote_qty_unreadable'],
+  ['boolean 가격', { side: 'BUY', type: 'LIMIT', quantity: 10, price: true }, 'price_unreadable'],
+  ['배열 가격', { side: 'BUY', type: 'LIMIT', quantity: 0.5, price: [49000] }, 'price_unreadable'],
+  ['0 수량', { side: 'SELL', type: 'MARKET', quantity: 0 }, 'invalid_quantity'],
+  ['음수 수량', { side: 'SELL', type: 'MARKET', quantity: -1 }, 'invalid_quantity'],
+];
+for (const [name, args, code, amount] of GATE_CASES) {
+  test(`Gate ${name} — 실제 어댑터의 전송 경계`, async () => {
+    const result = await placeGate(args);
+    if (code) {
+      assert.equal(result.r.ok, false);
+      assert.equal(result.r.code, code);
+      assert.equal(result.sent.length, 0);
+      assert.equal(result.inserts, 0);
+      assert.equal(result.requests.length, 0);
+    } else {
+      assert.equal(result.r.ok, true);
+      assert.equal(result.sent.length, 1);
+      assert.equal(result.sent[0].currency_pair, 'BTC_USDT');
+      assert.equal(Number(result.sent[0].amount), amount);
+      assert.equal(result.sent[0].side, args.side.toLowerCase());
+      assert.equal(result.sent[0].type, args.type.toLowerCase());
+      assert.equal(result.sent[0].price, args.type === 'LIMIT' ? '49000' : undefined);
+      assert.notEqual(result.r.status, 'FILLED', 'open ACK를 체결로 적지 않는다');
+    }
+  });
+}
+for (const [name, args] of UNUSED_FIELDS) {
+  test(`Gate ${name} — 쓰지 않는 값은 전송하지 않는다`, async () => {
+    const result = await placeGate(args);
+    assert.equal(result.r.ok, true);
+    assert.equal(result.sent.length, 1);
+    assert.equal(Number(result.sent[0].amount), args.quoteOrderQty === 50 ? 50 : 0.5);
+    assert.equal(result.sent[0].price, args.type === 'LIMIT' ? '49000' : undefined);
+    assert.notEqual(result.r.status, 'FILLED');
+  });
+}
+for (const mode of ['unknowndup', 'duplicate']) {
+  test(`Gate ${mode} — 중복 조회 불명·기존 주문은 다시 보내지 않는다`, async () => {
+    const result = await placeGate({ side: 'SELL', type: 'MARKET', quantity: 0.5 }, mode);
+    assert.equal(result.r.ok, false);
+    assert.equal(result.r.code, mode === 'unknowndup' ? 'dup_check_failed' : 'duplicate');
+    assert.equal(result.sent.length, 0);
+  });
+}

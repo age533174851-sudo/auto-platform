@@ -143,18 +143,21 @@ export async function placeSpotOrder(sb: any, args: SpotOrderArgs): Promise<Spot
   const quantity = args.quantity != null ? positionAmountOrNull(args.quantity) : null;
   const quoteOrderQty = args.quoteOrderQty != null ? positionAmountOrNull(args.quoteOrderQty) : null;
   const price = args.price != null ? positionAmountOrNull(args.price) : null;
+  const byQuote = type === 'MARKET' && side === 'BUY' && quoteOrderQty != null;
 
   // **보냈는데 못 읽은 것**과 **아예 안 보낸 것**은 다른 사실이다.
   // 사유를 뭉개면 금액을 보낸 사용자가 "수량이 올바르지 않습니다"를 받는다.
-  if (args.quantity != null && quantity == null) {
+  // 이 주문이 실제로 쓰는 값만 본다. 사용하지 않는 값은 전송하지 않으며,
+  // 시장가 매도의 낡은 가격 등으로 유효한 청산을 막지 않는다.
+  if (!byQuote && args.quantity != null && quantity == null) {
     return bad('quantity_unreadable',
       '주문 수량을 수로 읽지 못했습니다 — 1 단위로 대신 내지 않습니다');
   }
-  if (args.quoteOrderQty != null && quoteOrderQty == null) {
+  if (type === 'MARKET' && side === 'BUY' && args.quoteOrderQty != null && quoteOrderQty == null) {
     return bad('quote_qty_unreadable',
       '주문 금액을 수로 읽지 못했습니다 — 1 로 대신 내지 않습니다');
   }
-  if (args.price != null && price == null) {
+  if (type === 'LIMIT' && args.price != null && price == null) {
     return bad('price_unreadable',
       '지정가를 수로 읽지 못했습니다 — 1 로 대신 내지 않습니다');
   }
@@ -163,7 +166,6 @@ export async function placeSpotOrder(sb: any, args: SpotOrderArgs): Promise<Spot
   // 아래 정규화에서 `reduceOnly`로 쓴다.
   const isSellSide = side === 'SELL';
 
-  const byQuote = type === 'MARKET' && side === 'BUY' && quoteOrderQty != null;
   if (!byQuote && (!Number.isFinite(quantity as number) || (quantity as number) <= 0)) {
     return bad('invalid_quantity', '주문 수량이 올바르지 않습니다');
   }
