@@ -465,11 +465,57 @@ test('MARKET 주문은 가격을 안 보내도 그대로 나간다', async () =>
   assert.equal(r.seen.orders[0].price, undefined);
 });
 
-test('MARKET 인데 못 읽을 가격을 보내면 그것도 막는다 — 조용히 버리지 않는다', async () => {
-  const r = await post({ contracts: 3, type: 'MARKET', price: true });
+// ⚠ 이 자리에 처음에는 **반대 단정**이 있었다: "MARKET 인데 못 읽을 가격을
+// 보내면 그것도 막는다." 그것이 틀렸다. 시장가는 `price` 를 거래소로 보내지
+// 않으므로(`type === 'LIMIT' ? price : undefined`), 쓰지도 않는 칸으로 멀쩡한
+// 주문을 막는 것이었다. 같은 모양을 이 저장소에서 두 번 고쳤다 — #1029 현물
+// 실행기(미사용 입력을 거절해 정상 시장가 매도를 막았다) · #1030 현물 라우트
+// 명목가(지정가의 미사용 금액으로 상한을 바꿨다). 그래서 단정을 뒤집는다.
+
+test('★ 시장가는 price 를 쓰지 않는다 — 낡은 가격으로 유효한 주문을 막지 않는다', async () => {
+  for (const v of [true, NaN, 'abc', [49000], 0, -5, {}, 49000]) {
+    const r = await post({ contracts: 3, type: 'MARKET', price: v });
+    const label = `MARKET price ${JSON.stringify(v)}`;
+    assert.equal(r.status, 200, `${label}: ${JSON.stringify(r.json)}`);
+    assert.equal(r.seen.orders.length, 1, label);
+    assert.equal(r.seen.orders[0].type, 'MARKET', label);
+    assert.equal(r.seen.orders[0].contracts, 3, label);
+    // 쓰지 않는 칸이므로 거래소로도 나가지 않는다
+    assert.equal(r.seen.orders[0].price, undefined, label);
+  }
+});
+
+test('★ stopPrice 를 직접 주면 stopLossPct 는 쓰이지 않는다 — 낡은 퍼센트로 막지 않는다', async () => {
+  for (const v of [true, [10], 'abc', 0, -1, {}, 2]) {
+    const r = await post({ contracts: 3, stopPrice: 49000, stopLossPct: v });
+    const label = `stopPrice 49000 + stopLossPct ${JSON.stringify(v)}`;
+    assert.equal(r.status, 200, `${label}: ${JSON.stringify(r.json)}`);
+    assert.equal(r.seen.orders.length, 1, label);
+    // 손절은 **준 가격 그대로**다 — 퍼센트로 다시 계산하지 않는다
+    assert.equal(r.seen.stops[0].stopPrice, 49000, label);
+  }
+});
+
+test('지정가는 price 를 쓰므로 못 읽으면 그대로 막는다', async () => {
+  const r = await post({ contracts: 3, type: 'LIMIT', price: true });
   assert.equal(r.status, 400, JSON.stringify(r.json));
   assert.equal(r.json.error, 'price_unreadable');
-  assertNothingSent(r, 'MARKET price true');
+  assertNothingSent(r, 'LIMIT price true');
+});
+
+test('stopPrice 가 없으면 stopLossPct 를 쓰므로 못 읽으면 그대로 막는다', async () => {
+  const r = await post({ contracts: 3, stopLossPct: true });
+  assert.equal(r.status, 400, JSON.stringify(r.json));
+  assert.equal(r.json.error, 'stop_pct_unreadable');
+  assertNothingSent(r, 'stopLossPct true');
+});
+
+test('관문이 소비하는 갈래에 묶여 있다 — 쓰지 않는 칸으로 막지 않는다', () => {
+  const src = readFileSync(resolve(ROOT, ROUTE), 'utf8');
+  assert.match(src, /const usesPrice = type === 'LIMIT';/);
+  assert.match(src, /const usesPct = body\.stopPrice == null;/);
+  assert.match(src, /if \(usesPrice && body\.price != null && price == null\)/);
+  assert.match(src, /if \(usesPct && body\.stopLossPct != null/);
 });
 
 // ── 정본을 쓰는지 ───────────────────────────────────────

@@ -78,15 +78,26 @@ export async function POST(req: NextRequest) {
       message: '레버리지를 수로 읽지 못했습니다 — 1배로 대신 설정하지 않습니다',
     }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
   }
-  const price = body.price != null ? positionAmountOrNull(body.price) : null;
-  if (body.price != null && price == null) {
+  // **이 주문이 실제로 쓰는 칸만 본다.**
+  //
+  // `price`는 지정가에서만 거래소로 나간다(아래 `placeCoinMOrder`는
+  // `type === 'LIMIT' ? price : undefined`를 넘긴다). 시장가에 낡은 가격이
+  // 같이 실려 와도 **그것 때문에 유효한 주문을 막지 않는다.**
+  //
+  // 처음 이 관문을 넣을 때는 시장가의 `price: true`도 거절했다. 쓰지도 않는
+  // 칸으로 멀쩡한 주문을 막는 것이고, 같은 모양을 이 저장소에서 두 번
+  // 고쳤다(#1029 현물 실행기 · #1030 현물 라우트 명목가). 그리고 그 관문은
+  // 자기 안에서도 갈려 있었다 — 시장가의 `price: 0`은 통과했다.
+  const usesPrice = type === 'LIMIT';
+  const price = usesPrice && body.price != null ? positionAmountOrNull(body.price) : null;
+  if (usesPrice && body.price != null && price == null) {
     return NextResponse.json({
       error: 'price_unreadable',
       message: '지정가를 수로 읽지 못했습니다 — 1로 대신 내지 않습니다',
     }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
   }
   // 지정가인데 가격이 없으면 가격 없는 LIMIT이 거래소로 나간다.
-  if (type === 'LIMIT' && !(price != null && price > 0)) {
+  if (usesPrice && !(price != null && price > 0)) {
     return NextResponse.json({
       error: 'price_required',
       message: '지정가 주문인데 가격이 없습니다',
@@ -201,8 +212,14 @@ export async function POST(req: NextRequest) {
   const markPrice = await dapi.getCoinMMarkPrice(symbol, testnet);
   // 보냈는데 못 읽은 퍼센트로 손절을 만들지 않는다 — `true`가 1%가 되면
   // 사용자가 적지 않은 손절 폭이 걸린다.
-  const slPct = body.stopLossPct != null ? (positionAmountOrNull(body.stopLossPct) ?? NaN) : NaN;
-  if (body.stopLossPct != null && !Number.isFinite(slPct)) {
+  //
+  // 퍼센트도 **쓰는 때만** 본다: 아래 `stopPrice` 계산은 `body.stopPrice`가
+  // 있으면 그것을 쓰고 퍼센트를 읽지 않는다. 가격을 직접 준 주문을 낡은
+  // 퍼센트 때문에 막지 않는다.
+  const usesPct = body.stopPrice == null;
+  const slPct = usesPct && body.stopLossPct != null
+    ? (positionAmountOrNull(body.stopLossPct) ?? NaN) : NaN;
+  if (usesPct && body.stopLossPct != null && !Number.isFinite(slPct)) {
     return NextResponse.json({
       error: 'stop_pct_unreadable',
       message: '손절 퍼센트를 수로 읽지 못했습니다 — 1%로 대신 걸지 않습니다',
