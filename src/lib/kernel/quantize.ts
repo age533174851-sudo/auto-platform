@@ -150,13 +150,16 @@ export function decimalsOf(step: number): number {
   if (!isPos(step)) return 0;
   // 부동소수 오차로 0.001이 0.0009999…가 되는 경우가 있어 문자열로도 본다.
   const s = String(step);
-  if (s.includes('e') || s.includes('E')) {
-    return Math.max(0, Math.round(-Math.log10(step)));
+  if (!s.includes('e') && !s.includes('E')) {
+    const dot = s.indexOf('.');
+    if (dot < 0) return 0;
+    return s.slice(dot + 1).replace(/0+$/, '').length;
   }
-  const dot = s.indexOf('.');
-  if (dot < 0) return 0;
-  // 뒤쪽 0을 세지 않는다 — '0.00100'은 3자리다
-  return s.slice(dot + 1).replace(/0+$/, '').length;
+  // #327의 가수/지수 판정을 현재 정본 위치에 재사용한다.
+  // 2.5e-7은 8자리다. log10으로 7자리를 주면 7.5e-7이 8e-7로 올라간다.
+  const [mantissa, exponent] = s.toLowerCase().split('e');
+  const frac = (mantissa.split('.')[1] ?? '').replace(/0+$/, '').length;
+  return Math.max(0, Math.min(100, frac - Number(exponent)));
 }
 
 /** 단위에 맞춰 **내림**한다. 올리면 가진 것보다 많이 사려다 거부당한다. */
