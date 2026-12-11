@@ -108,6 +108,18 @@ test('개수를 못 세면 만들지 않는다 — 503 account_count_unreadable'
   }
 });
 
+for (const count of [-1, 0.5]) {
+  test(`개수 ${count} — 음수·분수는 개수가 아니므로 만들지 않는다`, async () => {
+    withCount({ count, error: null });
+    const res = await POST(req());
+    assert.equal(res.status, 503);
+    assert.equal(res.__json.ok, false);
+    assert.equal(res.__json.error, 'account_count_unreadable');
+    assert.match(res.__json.message, /0개라는 뜻이 아닙니다/);
+    assert.equal(inserted, 0, '유한한 수여도 유효한 개수가 아니면 insert를 부르지 않는다');
+  });
+}
+
 test('전제: 옛 식 `(count ?? 0) >= 20` 은 그 값들을 전부 통과시킨다', () => {
   for (const c of [null, undefined]) {
     assert.equal((c ?? 0) >= 20, false, `count=${JSON.stringify(c)}`);

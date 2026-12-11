@@ -109,7 +109,9 @@ export async function POST(req: NextRequest) {
     // 이 표의 값은 주문을 실제로 막으므로(체크리스트 SUBACCOUNT_LIMIT)
     // 몇 개인지 모르는 상태에서 하나 더 만들면 그 한도가 무르게 바뀐다.
     // `typeof NaN === 'number'` 이므로 유한성까지 본다.
-    if (typeof count !== 'number' || !Number.isFinite(count)) {
+    // 유한해도 음수·분수는 개수가 아니다. 깨진 개수로 남은 한도를 만들지 않는다.
+    if (typeof count !== 'number' || !Number.isFinite(count)
+      || !Number.isInteger(count) || count < 0) {
       return NextResponse.json({
         ok: false, error: 'account_count_unreadable',
         message: '서브계좌가 몇 개인지 확인하지 못해 만들지 않았습니다 — 0개라는 뜻이 아닙니다',
