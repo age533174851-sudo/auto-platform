@@ -56,7 +56,6 @@ function WatchlistPage({prices,currency,onNav,onOpenAsset,liveIds}:{prices:Asset
     {id:'NFLX',nameKr:'넷플릭스',   sym:'NFLX',    clr:'#E50914', cat:'stock', exchange:'NASDAQ',  tv:'NASDAQ:NFLX'},
     {id:'WMT', nameKr:'월마트',     sym:'WMT',     clr:'#0071CE', cat:'stock', exchange:'NYSE',    tv:'NYSE:WMT'},
     {id:'LLY', nameKr:'일라이릴리', sym:'LLY',     clr:'#D52B1E', cat:'stock', exchange:'NYSE',    tv:'NYSE:LLY'},
-    {id:'MSTR',nameKr:'마이크로스트레티지',sym:'MSTR',clr:'#E87426',cat:'stock',exchange:'NASDAQ',tv:'NASDAQ:MSTR'},
     {id:'005930',nameKr:'삼성전자', sym:'005930',  clr:'#1428A0', cat:'krstock',exchange:'KRX',    tv:'KRX:005930'},
     {id:'000660',nameKr:'SK하이닉스',sym:'000660', clr:'#EA1917', cat:'krstock',exchange:'KRX',    tv:'KRX:000660'},
     {id:'035420',nameKr:'NAVER',    sym:'035420',  clr:'#03C75A', cat:'krstock',exchange:'KRX',    tv:'KRX:035420'},
