@@ -17,6 +17,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { loadFuturesCreds } from '@/lib/exchanges/loadCreds';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -99,26 +100,77 @@ export async function POST(req: NextRequest) {
     NextResponse.json({ ok: false, queued: false, error, message, refPrice: ref, liquidationPrice: liq },
       { status: 400, headers: { 'Cache-Control': 'no-store' } });
 
-  if (tpPrice != null && Number(tpPrice) > 0) {
-    const v = checkTakeProfit(Number(tpPrice), ref, positionSide);
+  // ── 본문 수는 **정본 하나**로 읽는다 (`positionAmountOrNull`) ──
+  //
+  // `Number()`는 boolean과 한 칸 배열을 수로 바꾼다. 이 라우트를 그대로
+  // 실행해서 본 것(보유 2.0 · 기준가 50000 · 청산가 40000):
+  //
+  //   portionPct: true  → 보호 수량 **0.02** (포지션의 1%)  ·  [50] → 1 (50%)
+  //   portionPct: [[25]]→ 0.5 (25%)
+  //   trailing.callbackRate: true → **콜백 1%**  ·  [3] → 3%
+  //
+  // 그리고 더 나쁜 것이 있었다. 못 읽은 값은 `Number(x) > 0`이 false라
+  // **주문을 아예 보내지 않고 조용히 건너뛰었고**, 아래 `slFailed`는
+  // `out.sl != null`일 때만 실패로 세므로 null은 통과였다:
+  //
+  //   slPrice: 'abc' · 0 · -5 · [] · false · ''  → 손절 **0건**, `ok: true`
+  //   tpPrice 52000 + slPrice 'abc'              → 익절만 걸리고 `ok: true`
+  //
+  // 이 파일 아래쪽 주석이 바로 그것을 금지한다 — *"익절만 걸리고 손절이
+  // 실패했는데 ok:true를 주면, 사용자는 보호가 걸렸다고 믿는다."* 실패는
+  // 막았는데 **아예 보내지 않은 것**은 막지 않았다.
+  //
+  // 읽을 수 있는 값은 그대로 쓴다: `'1e2'` 비율은 전량이고, 방향이 거꾸로인
+  // 값·청산가 너머는 기존 `checkTakeProfit` · `checkStopLoss` ·
+  // `checkTrailing`이 그대로 막는다.
+  const tpAsked = tpPrice != null;
+  const slAsked = slPrice != null;
+  const tpNum = tpAsked ? positionAmountOrNull(tpPrice) : null;
+  const slNum = slAsked ? positionAmountOrNull(slPrice) : null;
+  if (tpAsked && !(tpNum != null && tpNum > 0)) {
+    return reject('익절가를 수로 읽지 못했습니다 — 익절을 걸지 않은 것을 '
+      + '「설정 완료」로 적지 않습니다', 'tp_price_unreadable');
+  }
+  if (slAsked && !(slNum != null && slNum > 0)) {
+    return reject('손절가를 수로 읽지 못했습니다 — 손절을 걸지 않은 것을 '
+      + '「설정 완료」로 적지 않습니다', 'sl_price_unreadable');
+  }
+
+  const pctAsked = body?.portionPct != null && body.portionPct !== '';
+  const pctNum = pctAsked ? positionAmountOrNull(body.portionPct) : null;
+  if (pctAsked && pctNum == null) {
+    return reject('부분 비율을 수로 읽지 못했습니다 — 1%로 대신 걸지 않습니다',
+      'portion_unreadable');
+  }
+
+  const cbNum = trailing ? positionAmountOrNull(trailing.callbackRate) : null;
+  if (trailing && cbNum == null) {
+    return reject('콜백 비율을 수로 읽지 못했습니다 — 1%로 대신 걸지 않습니다',
+      'callback_unreadable');
+  }
+  const actAsked = !!trailing && trailing.activationPrice != null
+    && trailing.activationPrice !== '';
+  const actNum = actAsked ? positionAmountOrNull(trailing.activationPrice) : null;
+  if (actAsked && actNum == null) {
+    return reject('트레일링 발동가를 수로 읽지 못했습니다 — 지어낸 가격으로 '
+      + '추적을 시작하지 않습니다', 'activation_unreadable');
+  }
+
+  if (tpNum != null) {
+    const v = checkTakeProfit(tpNum, ref, positionSide);
     if (!v.ok) return reject(v.reason);
   }
-  if (slPrice != null && Number(slPrice) > 0) {
-    const v = checkStopLoss(Number(slPrice), ref, positionSide, liq);
+  if (slNum != null) {
+    const v = checkStopLoss(slNum, ref, positionSide, liq);
     if (!v.ok) return reject(v.reason);
   }
   if (trailing) {
-    const v = checkTrailing(
-      Number(trailing.callbackRate),
-      trailing.activationPrice == null || trailing.activationPrice === '' ? null : Number(trailing.activationPrice),
-      ref, positionSide);
+    const v = checkTrailing(cbNum as number, actNum, ref, positionSide);
     if (!v.ok) return reject(v.reason);
   }
 
   // 부분 수량. **전량은 null이다** — 0과 섞으면 거래소가 거부한다.
-  const portion = portionQty(
-    Math.abs(Number(pos.amount)),
-    body?.portionPct == null || body.portionPct === '' ? null : Number(body.portionPct));
+  const portion = portionQty(Math.abs(Number(pos.amount)), pctNum);
   if (portion.reason) return reject(portion.reason, 'invalid_portion');
 
   const exitSide: 'BUY' | 'SELL' = pos.side === 'LONG' ? 'SELL' : 'BUY';
@@ -217,8 +269,8 @@ export async function POST(req: NextRequest) {
       }, creds.testnet!);
     };
 
-    if (tpPrice != null && Number(tpPrice) > 0) out.tp = await place(Number(tpPrice), 'TP');
-    if (slPrice != null && Number(slPrice) > 0) out.sl = await place(Number(slPrice), 'SL');
+    if (tpNum != null) out.tp = await place(tpNum, 'TP');
+    if (slNum != null) out.sl = await place(slNum, 'SL');
   } else {
     const bf = await import('@/lib/exchanges/binanceFutures');
     cancelled = await bf.cancelOpenTPSL(creds.key!, creds.secret!, want, creds.testnet!);
@@ -258,25 +310,24 @@ export async function POST(req: NextRequest) {
       }, { status: 502, headers: { 'Cache-Control': 'no-store' } });
     }
 
-    if (tpPrice != null && Number(tpPrice) > 0) {
+    if (tpNum != null) {
       out.tp = await bf.placeFuturesTPSL(creds.key!, creds.secret!, {
-        symbol: want, side: exitSide, stopPrice: Number(tpPrice), type: 'TAKE_PROFIT_MARKET',
+        symbol: want, side: exitSide, stopPrice: tpNum, type: 'TAKE_PROFIT_MARKET',
         quantity: portion.qty ?? undefined, workingType,
       }, creds.testnet!);
     }
-    if (slPrice != null && Number(slPrice) > 0) {
+    if (slNum != null) {
       out.sl = await bf.placeFuturesTPSL(creds.key!, creds.secret!, {
-        symbol: want, side: exitSide, stopPrice: Number(slPrice), type: 'STOP_MARKET',
+        symbol: want, side: exitSide, stopPrice: slNum, type: 'STOP_MARKET',
         quantity: portion.qty ?? undefined, workingType,
       }, creds.testnet!);
     }
     if (trailing) {
       out.trail = await bf.placeFuturesTrailingStop(creds.key!, creds.secret!, {
         symbol: want, side: exitSide,
-        callbackRate: Number(trailing.callbackRate),
+        callbackRate: cbNum as number,
         quantity: portion.qty,
-        activationPrice: trailing.activationPrice == null || trailing.activationPrice === ''
-          ? null : Number(trailing.activationPrice),
+        activationPrice: actNum,
         workingType,
       }, creds.testnet!);
     }
@@ -287,7 +338,15 @@ export async function POST(req: NextRequest) {
   const slFailed = out.sl != null && !out.sl.success;
   const tpFailed = out.tp != null && !out.tp.success;
   const trailFailed = out.trail != null && !out.trail.success;
-  const ok = !slFailed && !tpFailed && !trailFailed;
+  // **요청했는데 보내지 않은 것**도 성공이 아니다. 위 관문이 못 읽은 값을
+  // 이미 거절하므로 여기까지 오지 않아야 하지만, 이 판정은 **갈래가 둘**이고
+  // (Gate · 바이낸스) 한쪽만 고치면 언젠가 갈린다. 그래서 보낸 결과로
+  // 직접 센다 — null은 '걸렸다'가 아니다.
+  const slMissing = slNum != null && out.sl == null;
+  const tpMissing = tpNum != null && out.tp == null;
+  const trailMissing = trailing != null && out.trail == null;
+  const ok = !slFailed && !tpFailed && !trailFailed
+    && !slMissing && !tpMissing && !trailMissing;
 
   return NextResponse.json({
     ok, queued: false, executed: ok,
@@ -302,6 +361,10 @@ export async function POST(req: NextRequest) {
     portionQty: portion.qty,
     message: ok
       ? `설정 완료 (${portion.qty == null ? '전량' : `${portion.qty}`} · ${workingType === 'MARK_PRICE' ? 'Mark' : 'Last'} 기준)`
-      : `${slFailed ? '손절' : tpFailed ? '익절' : '트레일링'} 설정 실패 — 거래소에서 직접 확인하세요`,
+      : (slMissing || tpMissing || trailMissing)
+        ? `${slMissing ? '손절' : tpMissing ? '익절' : '트레일링'}을 요청했는데 `
+          + '주문이 나가지 않았습니다 — 보호가 걸리지 않았습니다. '
+          + '거래소에서 직접 확인하세요'
+        : `${slFailed ? '손절' : tpFailed ? '익절' : '트레일링'} 설정 실패 — 거래소에서 직접 확인하세요`,
   }, { status: ok ? 200 : 502, headers: { 'Cache-Control': 'no-store' } });
 }
