@@ -17,6 +17,7 @@
 // 반쪽 사다리가 남는다.
 import React, { memo, useState } from 'react';
 import { errorTextOf } from '@/lib/http/errorText';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import { C, FS, NUM, chip, ghostBtn, primaryBtn, input, fmtPrice } from './theme';
 import { useTerminal } from './TerminalContext';
 import { useBinanceStream } from '@/lib/hooks/useBinanceStream';
@@ -67,25 +68,70 @@ export const SpotOrderTools = memo(function SpotOrderTools() {
 
   const base = symbol.id.replace(/USDT$/, '');
 
+  // ── 적은 글자를 수로 읽는 일은 **이 한 곳에서만** 한다 ──
+  //
+  // `Number('0x3e8')` 은 1000이다. 이 칸들은 사용자가 적은 글자를 그대로
+  // 들고 있고, 아래에서 `/api/strategies/spot/plan` 본문에 실어 보낸다.
+  // 서버는 `bodyNumber`(#1020)로 `'0x3e8'` 을 거부하지만, **화면이 먼저
+  // 1000으로 바꿔 버리므로 그 거부가 이 입력에 닿지 않는다** — 실행으로
+  // 확인했다: 총액 `0x3e8` · 조각 `0x5` → 1000 USDT 를 5건으로 계획했고
+  // 서버의 `unreadable` 은 0건이었다.
+  //
+  // 규칙은 `closeEvidence.positionAmountOrNull` 한 곳에 있다.
+  const num = (raw: string): number | null => positionAmountOrNull(raw);
+
+  /**
+   * **적었는데 수로 읽지 못한 칸.**
+   *
+   * 이름을 모아 두는 이유: 아래 본문은 `|| mid` · `|| 100` 으로 **대신
+   * 쓸 값**을 들고 있다. 못 읽은 칸을 그대로 두면 사용자가 적은 값이
+   * 조용히 현재가나 100% 로 바뀐다 — 그건 거부가 아니라 다른 주문이다.
+   * 그래서 보내기 전에 막고, 어느 칸인지 적는다.
+   *
+   * 빈 칸은 읽기 실패가 아니다 — 지우는 중에 경고가 뜨면 고칠 수 없다.
+   */
+  const unreadableFields: string[] = (() => {
+    const out: string[] = [];
+    const chk = (label: string, raw: string) => {
+      if (raw.trim() !== '' && num(raw) == null) out.push(label);
+    };
+    if (kind === 'split') {
+      chk('총액', total); chk('조각 수', tranches);
+      chk('시작가', fromPrice); chk('끝가', toPrice);
+    } else if (kind === 'bracket') {
+      chk('익절가', tp); chk('손절가', sl); chk('보호 비율', coverPct);
+    } else {
+      chk('트레일링 비율', trailPct);
+    }
+    return out;
+  })();
+
   const makePlan = async () => {
     setErr(''); setPlan(null); setSent([]);
     if (!auth) { setErr('로그인이 필요합니다'); return; }
+    // 적었는데 수로 읽지 못한 칸은 **보내지 않는다.** 0이나 현재가,
+    // 100% 로 대신 보내면 사용자가 요청하지 않은 주문이 계획된다.
+    if (unreadableFields.length > 0) {
+      setErr(`${unreadableFields.join(' · ')} 를 수로 읽지 못했습니다 — `
+        + '0이나 현재가로 대신 계획하지 않습니다. 100 처럼 십진수로 적어 주세요');
+      return;
+    }
     setBusy(true);
     try {
       const body: any = { symbol: symbol.id, kind, connectionId: connId || undefined };
       if (kind === 'split') {
         Object.assign(body, {
-          side, total: Number(total), tranches: Number(tranches),
-          fromPrice: Number(fromPrice) || mid, toPrice: Number(toPrice) || mid,
+          side, total: num(total), tranches: num(tranches),
+          fromPrice: num(fromPrice) || mid, toPrice: num(toPrice) || mid,
         });
       } else if (kind === 'bracket') {
         Object.assign(body, {
-          takeProfit: tp ? Number(tp) : null,
-          stopLoss: sl ? Number(sl) : null,
-          coverPct: Number(coverPct) || 100,
+          takeProfit: tp ? num(tp) : null,
+          stopLoss: sl ? num(sl) : null,
+          coverPct: num(coverPct) || 100,
         });
       } else {
-        Object.assign(body, { entryPrice: mid, trailPct: Number(trailPct) });
+        Object.assign(body, { entryPrice: mid, trailPct: num(trailPct) });
       }
 
       const r = await fetch('/api/strategies/spot/plan', {
@@ -215,7 +261,26 @@ export const SpotOrderTools = memo(function SpotOrderTools() {
         </div>
       )}
 
-      <button onClick={makePlan} disabled={busy} style={{ ...ghostBtn(), width: '100%', minHeight: 36 }}>
+      {/* ── 못 읽은 칸은 **누르기 전에** 적는다 ──
+          누를 수 없는 것을 눌러 보고 알게 하지 않는다. 버튼도 함께
+          막는다 — 막는 자리가 클릭 뒤에만 있으면 사용자는 멀쩡히
+          눌리는 버튼을 본다. */}
+      {unreadableFields.length > 0 && (
+        <div style={{
+          marginBottom: 8, padding: '9px 11px', borderRadius: 8,
+          background: C.warnBg, color: C.warn, fontSize: FS.micro, lineHeight: 1.55,
+        }}>
+          {unreadableFields.join(' · ')} 를 수로 읽지 못했습니다 — 0이나 현재가로 대신
+          계획하지 않습니다. 100 처럼 십진수로 적어 주세요
+        </div>
+      )}
+
+      <button onClick={makePlan} disabled={busy || unreadableFields.length > 0}
+        style={{
+          ...ghostBtn(), width: '100%', minHeight: 36,
+          opacity: unreadableFields.length > 0 ? 0.5 : 1,
+          cursor: unreadableFields.length > 0 ? 'not-allowed' : 'pointer',
+        }}>
         {busy ? '계획 만드는 중…' : '계획 만들기 (주문 안 나감)'}
       </button>
 
