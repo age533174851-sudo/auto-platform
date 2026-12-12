@@ -21,6 +21,7 @@
 // 화면이 id를 새로 만들면 그건 새 매도다 — 그게 맞다.
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -127,7 +128,7 @@ export async function POST(req: NextRequest) {
     }, { status: 500, headers: { 'Cache-Control': 'no-store' } });
   }
 
-  const status = String(row.out_status || '');
+  const status = typeof row.out_status === 'string' ? row.out_status : '';
 
   // 거부는 **거부라고 말한다.** 200에 빈 값을 실어 보내면 화면이 성공으로 읽는다.
   const REJECT: Record<string, { http: number; error: string; message: string }> = {
@@ -154,6 +155,19 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       ok: false, error: 'sell_failed', message: `알 수 없는 매도 결과 (${status || '없음'})`,
     }, { status: 500, headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  // 처리 상태만으로 수량 영수증을 확인한 것은 아니다. 이미 처리됐을 수도
+  // 있으므로 미체결/잔여0으로 단정하지 않고 같은 요청 식별자로 재확인한다.
+  const soldQuantity = positionAmountOrNull(row.out_sold_qty);
+  const remainingQuantity = positionAmountOrNull(row.out_remaining);
+  if (soldQuantity == null || soldQuantity <= 0
+      || remainingQuantity == null || remainingQuantity < 0) {
+    return NextResponse.json({
+      ok: false, paper: true, error: 'sell_receipt_unreadable', status,
+      clientSellId, soldQuantity, remainingQuantity,
+      message: '모의 매도 수량 영수증을 확인하지 못했습니다 — 같은 매도 식별자로 다시 확인하세요',
+    }, { status: 502, headers: { 'Cache-Control': 'no-store' } });
   }
 
   // ── 이 응답의 체결가 ──
@@ -185,12 +199,12 @@ export async function POST(req: NextRequest) {
     challengeId: scope.challengeId,
     symbol, market: 'SPOT',
     exitPrice: fill.exitPrice, priceSource: fill.priceSource, priceBasis: fill.priceBasis,
-    soldQuantity: row.out_sold_qty == null ? null : Number(row.out_sold_qty),
-    grossPnl: row.out_gross == null ? null : Number(row.out_gross),
-    exitFee: row.out_exit_fee == null ? null : Number(row.out_exit_fee),
-    realizedPnl: row.out_realized == null ? null : Number(row.out_realized),
-    remainingQuantity: row.out_remaining == null ? null : Number(row.out_remaining),
-    lotsTouched: row.out_lots == null ? null : Number(row.out_lots),
+    soldQuantity,
+    grossPnl: positionAmountOrNull(row.out_gross),
+    exitFee: positionAmountOrNull(row.out_exit_fee),
+    realizedPnl: positionAmountOrNull(row.out_realized),
+    remainingQuantity,
+    lotsTouched: positionAmountOrNull(row.out_lots),
     message: status === 'REPLAYED'
       ? '같은 매도가 이미 처리돼 있습니다 (다시 팔지 않았습니다)'
       : `모의 매도 체결 — ${symbol} (거래소로 나가지 않았습니다)`,
