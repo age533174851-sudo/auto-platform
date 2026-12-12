@@ -143,6 +143,53 @@ export const barTime = (v: unknown): number | null =>
   typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
 
 /**
+ * **방향을 읽는다** (`LONG` · `SHORT`).
+ *
+ * 이 파일은 가격을 `barPrice`로, 시각을 `barTime`으로 엄격하게 읽으면서
+ * **방향만 날것으로 뺐다.** 판정이 `'SHORT'` 와의 부등 비교 한 줄이어서,
+ * **그 글자와 다른 모든 값이 롱**이었다.
+ *
+ * 그런데 `paper_positions.side` 는 `TEXT NOT NULL` 이고 CHECK 제약이 없다
+ * (`010_paper_trading.sql:14` — 주석만 `-- LONG | SHORT` 다.
+ * `052_smoke_tests.sql:27` 에는 CHECK 가 있다). 그리고 포지션을 읽는 두 곳이
+ * 그 값을 **정규화하지 않고** 넘긴다:
+ *
+ *   · `engine/paperAutomation.ts` `openPosition()`  — `side: r.side`
+ *   · `app/api/paper/exit-monitor/route.ts`         — `side: r.side`
+ *
+ * 숏의 손절·청산가는 진입가보다 **위**에 있다. 그래서 롱 부등호
+ * (`저가 <= 청산가`)는 숏이 **이익 구간에 있을 때조차 참**이다. 기준 SHA
+ * `b1032e91` 코드에 직접 돌려 본 값 — 숏 진입 100 · 손절 105 · 익절 90 ·
+ * 청산 112 · 현재가 97(숏에게 이익):
+ *
+ *     side: 'SHORT'    -> null (안 닫음)                       ← 옳다
+ *     side: 'short'    -> LIQUIDATION @ 97 「청산가 112 도달」
+ *     side: 'Short'    -> 같다
+ *     side: 'SELL'     -> 같다
+ *     side: ''         -> 같다
+ *     side: null       -> 같다
+ *     side: undefined  -> 같다
+ *     side: 0          -> 같다
+ *
+ * **이익 중인 숏이 「청산」으로 닫히고 그 체결이 모의 장부에 남는다.**
+ *
+ * 그래서 두 가지를 나눈다 — 같은 값을 **다르게 적은 것**은 읽고, **모르는
+ * 값**은 읽지 않는다:
+ *
+ *   · `'long'` · `' SHORT '` 처럼 대소문자·공백만 다른 것은 그 방향으로
+ *     읽는다. 지금 `'long'` 은 우연히 롱으로 맞게 돌고 있다 — 그것까지
+ *     막으면 **보호받던 포지션이 보호를 잃는다.** 고치려는 것보다 나쁘다.
+ *   · `'SELL'` · `''` · `null` · 숫자처럼 **방향을 모르는 것**은 `null` 이다.
+ *     `BUY|SELL` 은 주문 표기(`012_live_orders.sql:16`)이고 포지션 표기가
+ *     아니다. 둘을 옮기는 규칙을 여기서 **지어내지 않는다**(`CLAUDE.md`).
+ */
+export const exitSide = (v: unknown): 'LONG' | 'SHORT' | null => {
+  if (typeof v !== 'string') return null;
+  const t = v.trim().toUpperCase();
+  return t === 'LONG' || t === 'SHORT' ? t : null;
+};
+
+/**
  * 이 봉에서 나가는가.
  *
  * 나가지 않으면 null.
@@ -168,7 +215,15 @@ export function exitOnBar(
   const high = barPrice(bar.h);
   const low = barPrice(bar.l);
   if (high == null || low == null) return null;
-  const long = p.side !== 'SHORT';
+  // **방향을 모르면 닫지 않는다** — 가격·시각을 못 읽을 때와 같다.
+  //
+  // 예전 판정은 `'SHORT'` 가 아닌 **모든 것을 롱**으로 읽어, 이익 중인 숏을
+  // 「청산」으로 닫았다. `exitSide` 머리말에 실행값이 있다. 안 닫은 포지션은
+  // 다음 회차가 다시 보지만, 지어낸 청산은 장부에 남고 그 뒤의 모든 수치가
+  // 그 위에 쌓인다.
+  const dir = exitSide(p.side);
+  if (dir == null) return null;
+  const long = dir === 'LONG';
   // 시가는 **없을 수 있다.** `Number(bar.o)`로 받으면 `null`이 `0`이 되어
   // (실측) `시가 0로 갭` · 체결가 0이 나왔다. 모르면 `null`로 둔다.
   const open = barPrice(bar.o);
