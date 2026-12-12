@@ -64,9 +64,13 @@ export async function moveStopSafely(i: {
    * 0건 취소와 구분해야 한다 — 0건은 "지울 것이 없었다"이고, 건너뜀은
    * "지울 것이 있는데 손대지 않았다"다. 뒤를 성공으로 적으면 옛 손절이
    * 남은 사실이 사라진다.
+   *
+   * `incomplete: true`는 **불렀지만 정리를 끝냈다고 확인하지 못했다**는
+   * 뜻이다 — 주문 목록을 못 읽었거나 일부 취소가 실패했다. `cancelled`는
+   * 실제로 치운 수이고, 남은 것이 있을 수 있다.
    */
   cancelOthers: (keepOrderId: string | null)
-    => Promise<{ cancelled: number; note?: string; skipped?: boolean }>;
+    => Promise<{ cancelled: number; note?: string; skipped?: boolean; incomplete?: boolean }>;
 }): Promise<StopMoveResult> {
   // ── ① 새 손절 ──
   let placed: { ok: boolean; orderId: string | null; message?: string };
@@ -127,6 +131,17 @@ export async function moveStopSafely(i: {
           + `${c?.note ? ` (${c.note})` : ''} — 다음 회차에 정리합니다` };
     }
     const n = Number(c?.cancelled ?? 0);
+    // ★ **정리를 끝냈다고 확인하지 못한 것을 "옮겼다"로 적지 않는다.**
+    //
+    //   주문 목록을 못 읽었으면 0건, 일부 취소가 실패했으면 성공한 수만
+    //   돌아온다. 그 숫자만 보고 MOVED · oldStopKept:false로 적으면 옛
+    //   손절이 거래소에 남아 있는데 결과는 "치웠다"가 된다.
+    if (c?.incomplete === true) {
+      return { code: 'OLD_STOP_REMAINS', ok: true, newOrderId: placed.orderId ?? null,
+        cancelledOld: Number.isFinite(n) ? n : 0, oldStopKept: true,
+        reason: `새 손절은 걸고 적었지만 옛 손절 정리를 끝냈다고 확인하지 못했습니다`
+          + `${c?.note ? ` (${c.note})` : ''} — 다음 회차에 정리합니다` };
+    }
     return { code: 'MOVED', ok: true, newOrderId: placed.orderId ?? null,
       cancelledOld: Number.isFinite(n) ? n : 0, oldStopKept: false,
       reason: `손절을 옮겼습니다${c?.note ? ` (${c.note})` : ''}` };
