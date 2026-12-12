@@ -32,6 +32,8 @@
 // 금액은 손실 한도(dailyLoss·weeklyLoss)가 따로 본다.
 
 /** 바구니 하나 */
+import { positionAmountOrNull } from '../engine/closeEvidence';
+
 export interface SubAccount {
   id: string;
   name: string;
@@ -144,8 +146,11 @@ export function normalizeSubAccountInput(
   let allocatedUsd: number | null = null;
   const rawAlloc = r.allocatedUsd;
   if (rawAlloc != null && !(typeof rawAlloc === 'string' && rawAlloc.trim() === '')) {
-    const n = Number(rawAlloc);
-    if (!Number.isFinite(n)) return { error: '배정 금액이 숫자가 아닙니다' };
+    // 수로 읽는 일은 정본 하나로 한다. `Number()` 는 `'0x64'` 를 100,
+    // `'0b1100100'` 을 100, `[100]` 을 100, `true` 를 1 로 만든다 —
+    // 사용자가 적은 적 없는 배정 금액이 저장됐다.
+    const n = positionAmountOrNull(rawAlloc);
+    if (n == null) return { error: '배정 금액을 수로 읽지 못했습니다' };
     if (n < 0) return { error: '배정 금액은 0 이상이어야 합니다' };
     allocatedUsd = Math.round(n * 100) / 100;
   }
@@ -173,13 +178,14 @@ export function normalizeSubAccountInput(
   const note = String(r.note ?? '').trim();
   if (note.length > 200) return { error: '메모는 200자까지입니다' };
 
-  const so = Number(r.sortOrder);
   // 순서는 우선순위다(pickAccount의 동점 처리). 못 읽은 값을 0으로 두면
   // 맨 앞으로 올라와 우선순위가 조용히 바뀐다 — 그래서 거절한다.
-  if (r.sortOrder != null && String(r.sortOrder).trim() !== '' && !Number.isFinite(so)) {
-    return { error: '순서가 숫자가 아닙니다' };
-  }
-  const sortOrder = Number.isFinite(so) ? Math.trunc(so) : 0;
+  // `Number()` 로 읽으면 `true` 가 1, `'0x5'` 가 5, `[3]` 이 3 이 되어
+  // **거절해야 할 값이 우선순위로 저장된다.**
+  const soGiven = r.sortOrder != null && String(r.sortOrder).trim() !== '';
+  const so = soGiven ? positionAmountOrNull(r.sortOrder) : null;
+  if (soGiven && so == null) return { error: '순서를 수로 읽지 못했습니다' };
+  const sortOrder = so == null ? 0 : Math.trunc(so);
 
   return {
     value: { name, allocatedUsd, markets, symbolPrefixes, note: note || null, sortOrder },

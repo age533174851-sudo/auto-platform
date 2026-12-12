@@ -19,6 +19,7 @@ import { errorTextOf } from '@/lib/http/errorText';
 import { C, FS, NUM, ghostBtn, input as inputStyle, chip } from './theme';
 import { useTerminal } from './TerminalContext';
 import { pickAccount, type SubAccount } from '@/lib/portfolio/subAccount';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 const MARKETS: Array<{ id: string; label: string }> = [
   { id: 'SPOT', label: '현물' },
@@ -146,7 +147,9 @@ export function SubAccountPanel() {
     if (draft) {
       const d: SubAccount = {
         id: draft.id ?? '__new__', name: draft.name || '(새 계정)',
-        allocatedUsd: draft.allocatedUsd === '' ? null : Number(draft.allocatedUsd),
+        // 미리보기도 서버와 **같은 정본**으로 읽는다. `Number()` 로 읽으면
+        // 서버가 거절할 값(`'0x64'` → 100)을 미리보기가 금액으로 적는다.
+        allocatedUsd: draft.allocatedUsd === '' ? null : positionAmountOrNull(draft.allocatedUsd),
         markets: draft.markets,
         symbolPrefixes: draft.symbolPrefixes.split(',').map(s => s.trim().toUpperCase()).filter(Boolean),
       };
