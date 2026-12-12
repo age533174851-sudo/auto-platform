@@ -22,6 +22,9 @@ import React, { memo, useEffect, useState } from 'react';
 import { errorTextOf } from '@/lib/http/errorText';
 import { C, FS, NUM, input } from './theme';
 import { isStockBrokerConnection } from '@/lib/markets/tradeMode';
+import {
+  stockOrderQty, stockOrderPrice, stockQtyMessage, stockPriceMessage,
+} from '@/lib/markets/stockOrderInput';
 import { useTerminal } from './TerminalContext';
 import { notifyError, notifySuccess } from '@/lib/notify/center';
 
@@ -74,14 +77,19 @@ export const StockOrderPanel = memo(function StockOrderPanel({ dense }: { dense?
     if (!connId) { setMsg({ ok: false, text: '증권사 연결이 필요합니다' }); return; }
     const code = symbol.trim();
     if (!code) { setMsg({ ok: false, text: '종목 코드를 입력하세요 (예: 005930 · AAPL)' }); return; }
-    const q = Number(qty);
-    if (!Number.isFinite(q) || q <= 0) { setMsg({ ok: false, text: '수량을 입력하세요' }); return; }
-    // 주식 수량은 주(株)다. 0.5주는 없다 — 소수를 보내면 증권사가 거부하는데
-    // 그 메시지는 화면에서 원인을 알기 어렵다.
-    if (!Number.isInteger(q)) { setMsg({ ok: false, text: '수량은 정수여야 합니다 (1주 단위)' }); return; }
-    if (orderType === 'LIMIT' && !(Number(price) > 0)) {
-      setMsg({ ok: false, text: '지정가인데 가격이 없습니다' }); return;
+    // **수를 읽는 일은 서버와 같은 정본이 한다.** 전에는 `Number(qty)`
+    // 였고, 그래서 `'0x10'` 이 16주가 되어 본문에 들어갔다 — 서버의
+    // `positionAmountOrNull` 관문은 그 글자를 막지만, 본문에 이미 평범한
+    // 숫자가 있으면 막을 것이 없다 (실행으로 확인).
+    const qtyRead = stockOrderQty(qty);
+    if (qtyRead.kind !== 'OK') { setMsg({ ok: false, text: stockQtyMessage(qtyRead) }); return; }
+    const q = qtyRead.shares;
+    // 지정가도 같다. 못 읽은 지정가를 시장가로 대신 내지 않는다.
+    const priceRead = orderType === 'LIMIT' ? stockOrderPrice(price) : null;
+    if (priceRead && priceRead.kind !== 'OK') {
+      setMsg({ ok: false, text: stockPriceMessage(priceRead) }); return;
     }
+    const limitPrice = priceRead && priceRead.kind === 'OK' ? priceRead.price : undefined;
 
     if (isLive) {
       const { confirmDialog } = await import('@/lib/confirm/dialog');
@@ -102,7 +110,7 @@ export const StockOrderPanel = memo(function StockOrderPanel({ dense }: { dense?
         body: JSON.stringify({
           connectionId: connId, symbol: code, side: want, orderType,
           quantity: q,
-          price: orderType === 'LIMIT' ? Number(price) : undefined,
+          price: limitPrice,
           // 매도는 나가는 주문이라 손절을 요구하지 않는다.
           stopLossPct: want === 'BUY' ? slPct : undefined,
           overrideChecks,
