@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { PAPER_ADAPTIVE_RESEARCH_SLOT, runAdaptivePaperResearchSlot,
   PAPER_HALF_ONE_R_RESEARCH_SLOT, runHalfOneRPaperResearchSlot } from '../../lib/engine/adaptivePaperResearch';
 import type { AdaptiveResearchResult } from '../../lib/engine/adaptivePaperResearch';
+import PaperHalfSpotLedger from './PaperHalfSpotLedger';
 
 const labels={ALL_OUT:'2R 전량 청산',FIXED_SPLIT:'고정 분할 청산',ADAPTIVE:'상황별 청산'};
 const actions:Record<string,string>={ENTER:'첫 진입',ADD:'분할 추가',TAKE_HALF:'반익절',TAKE_HALF_PARTIAL:'일부 체결',HALF_CANCELLED:'미체결 취소',MOVE_STOP:'잔여 보호',CANCEL_STOP:'이전 보호 정리',EXIT:'잔여 청산',WAIT:'대기'};
@@ -13,7 +14,7 @@ export default function PaperAdaptiveResearchSlot() {
   const [scenario,setScenario]=useState<'TREND_REVERSAL'|'WEAK_BOUNCE'>('TREND_REVERSAL');
   function run(){setResults((['ALL_OUT','FIXED_SPLIT','ADAPTIVE'] as const).map(mode=>runAdaptivePaperResearchSlot(mode,scenario)));}
   const adaptive=results?.find(x=>x.mode==='ADAPTIVE');
-  return <section aria-label="합성 PAPER 정책 실행" style={{marginTop:16,paddingTop:12,borderTop:'1px solid #475569',overflowWrap:'anywhere'}}>
+  return <><PaperHalfSpotLedger /><section aria-label="합성 PAPER 정책 실행" style={{marginTop:16,paddingTop:12,borderTop:'1px solid #475569',overflowWrap:'anywhere'}}>
     <section aria-label="+1R 반익반본 독립 연구" data-testid="paper-half-one-r-research">
       <strong>{PAPER_HALF_ONE_R_RESEARCH_SLOT.label}</strong>
       <p>{PAPER_HALF_ONE_R_RESEARCH_SLOT.reason}</p>
@@ -52,5 +53,5 @@ export default function PaperAdaptiveResearchSlot() {
         </li>)}</ol>
       </details>}
     </div>}
-  </section>;
+  </section></>;
 }
