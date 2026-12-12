@@ -362,6 +362,65 @@ export function runAutoMergeGateTests() {
     }
   });
 
+  // ★ **못 읽은 것을 "없다"로 읽지 않는다.**
+  //
+  //   사실을 만드는 쪽(`scripts/lib/pr-facts.mjs`)이 조회 실패를 **빈
+  //   배열**로 적고 있었다. 검사 쪽은 아래 `REQUIRED_CHECKS` 가 우연히
+  //   막아 줬지만 **상태 쪽은 막는 것이 없었다.** 실제 `buildFacts` +
+  //   이 판정기로 돌려서 얻은 값 (검사는 `verify` 초록, GitHub 에는
+  //   `vercel/deploy(failure)` 가 그대로 있는 상황):
+  //
+  //     ① 상태 조회 성공            merge=false  CHECKS_FAILED
+  //     ② 상태 조회 실패 (HTTP 502) **merge=true  OK**
+  //                                 "모든 조건을 만족합니다 — squash로 합칩니다"
+  //
+  //   502 하나가 실패한 상태를 지웠다. 그래서 null 은 여기서 막고,
+  //   빈 배열("읽었고 없다")은 그대로 `CHECKS_MISSING` 이다.
+  test('★ 검사·상태를 못 읽으면(null) 막는다 — 빈 배열과 다른 뜻이다', () => {
+    const a = autoMergeTechnicalGate(good({ statuses: null }));
+    eq(a.merge, false); eq(a.code, 'CHECKS_UNREADABLE');
+    assert(/커밋 상태/.test(a.reason), `이유에 무엇을 못 읽었는지 적어야 한다: ${a.reason}`);
+
+    const b = autoMergeTechnicalGate(good({ checks: null }));
+    eq(b.merge, false); eq(b.code, 'CHECKS_UNREADABLE');
+    assert(/검사/.test(b.reason), b.reason);
+
+    const c = autoMergeTechnicalGate(good({ checks: null, statuses: null }));
+    eq(c.code, 'CHECKS_UNREADABLE');
+    assert(/검사 · 커밋 상태/.test(c.reason), `둘 다면 둘 다 적는다: ${c.reason}`);
+  });
+
+  // 이어지는 자리(`buildFacts` → 이 판정기)는 **한 시험으로 덮지 못했다.**
+  // `scripts/run-tests.mjs` 가 TS 를 임시 디렉터리로 옮겨 컴파일하므로
+  // 그 안에서 `scripts/lib/pr-facts.mjs` 를 상대 경로로 못 찾는다(시도해
+  // 보고 확인했다). 그래서 이 파일은 "판정기가 null 을 막는가"만,
+  // `scripts/test-pr-facts.mjs` 는 "조회 실패가 null 이 되는가"만 잰다.
+  // 둘이 만나는 자리는 실제 두 모듈로 **손으로 돌려** 확인했고 그 값이
+  // 위 주석의 ①② 다.
+  test('대조 — 읽었고 비어 있으면 CHECKS_MISSING 이다 (뜻을 섞지 않는다)', () => {
+    const v = autoMergeTechnicalGate(good({ checks: [], statuses: [] }));
+    eq(v.code, 'CHECKS_MISSING');
+  });
+
+  // 거짓 RED 방향 — **읽혔고 정상적으로 비어 있는 상태 목록**은 막지 않는다.
+  // 커밋 상태를 하나도 붙이지 않는 PR 은 흔하다(Vercel 이 꺼져 있거나
+  // 외부 앱이 없을 때). null 판정을 넣으면서 그쪽까지 막으면 멀쩡한 PR 이
+  // 영원히 안 합쳐진다. Codex 의 독립 대조가 이 칸을 짚어 줘서 박아 둔다.
+  test('대조 — 검사는 초록이고 상태가 정상적으로 비어 있으면 통과한다', () => {
+    const v = autoMergeTechnicalGate(good({ statuses: [] }));
+    eq(v.merge, true); eq(v.code, 'OK');
+  });
+
+  test('대조 — 대기 중인 상태는 그대로 잡힌다', () => {
+    const v = autoMergeTechnicalGate(good({ statuses: [{ context: 'vercel/deploy', state: 'pending' }] }));
+    eq(v.merge, false); eq(v.code, 'CHECKS_PENDING');
+  });
+
+  test('대조 — 실패한 상태는 그대로 잡힌다 (null 판정이 가리지 않는다)', () => {
+    const v = autoMergeTechnicalGate(good({ statuses: [{ context: 'vercel/deploy', state: 'failure' }] }));
+    eq(v.merge, false); eq(v.code, 'CHECKS_FAILED');
+  });
+
   test('기술 결함은 스위치가 꺼져 있어도 그대로 잡힌다', () => {
     const off = { labels: [], draft: true };
     eq(autoMergeTechnicalGate(good({ ...off, baseRef: 'other' })).code, 'STACKED');
@@ -369,6 +428,8 @@ export function runAutoMergeGateTests() {
     eq(autoMergeTechnicalGate(good({ ...off, mergeable: null })).code, 'MERGEABILITY_UNKNOWN');
     eq(autoMergeTechnicalGate(good({ ...off, headContainsBase: false })).code, 'BEHIND_BASE');
     eq(autoMergeTechnicalGate(good({ ...off, checks: [], statuses: [] })).code, 'CHECKS_MISSING');
+    eq(autoMergeTechnicalGate(good({ ...off, checks: null })).code, 'CHECKS_UNREADABLE');
+    eq(autoMergeTechnicalGate(good({ ...off, statuses: null })).code, 'CHECKS_UNREADABLE');
     eq(autoMergeTechnicalGate(good({ ...off, changesRequested: null })).code, 'REVIEW_UNKNOWN');
     eq(autoMergeTechnicalGate(good({ ...off, unresolvedThreads: null })).code, 'REVIEW_UNKNOWN');
     eq(autoMergeTechnicalGate(good({ ...off, changesRequested: 1 })).code, 'CHANGES_REQUESTED');
