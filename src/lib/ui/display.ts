@@ -19,6 +19,8 @@
 // 여기서 정하는 것은 "예쁘게"가 아니라 **무엇을 말하고 무엇을 말하지
 // 않는가**다.
 
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
+
 /** 값의 성격에 따른 색조. `strategyCard`·`autoOverview`가 각자 정의하던 것을 여기로 모았다 */
 export type Tone = 'good' | 'warn' | 'bad' | 'muted' | 'live';
 
@@ -60,12 +62,27 @@ export function unknownShown(text: string = UNKNOWN_TEXT): Shown {
   return { text, known: false, tone: 'muted' };
 }
 
-/** 숫자로 읽을 수 있는가. `''`·null·NaN·Infinity는 값이 아니다 */
+/**
+ * 숫자로 읽을 수 있는가. **판정은 정본 하나**(`positionAmountOrNull`).
+ *
+ * 예전 이 자리는 `Number(v)` 였다. `Number` 는 공백·빈 배열을 **0** 으로,
+ * 진법 표기와 한 칸 배열을 **수로** 돌려준다. 그래서 못 읽은 것이 화면에
+ * 0 으로 적혔다 — main 9568d19a 에서 세 함수를 나란히 돌려 잰 값:
+ *
+ *   `' '`(공백만) → **0**      `'\t'` → **0**      `[]` → **0**
+ *   `[99]` → **99**            `[[99]]` → **99**
+ *   `'0x32'` → **50**          `'0b101'` → **5**
+ *
+ * 10진 정본은 이 일곱을 전부 `null` 로 돌려준다. `/api/strategies/spot` 의
+ * 주석이 이 느슨함을 이미 적어 두고 있었다 — 그 자리가 정본을 따로 부른
+ * 이유였다. 이제 이 함수가 그 정본을 부르므로 둘이 같은 답을 낸다.
+ *
+ * 정상 입력은 그대로다: `118400` · `'118400'` · `'0.5'` · `'-5'` · `'1e3'`
+ * · 앞뒤 공백이 붙은 수. `''` · `null` · `NaN` · `Infinity` · 참/거짓도
+ * 전과 같이 `null` 이다.
+ */
 export function numOrNull(v: unknown): number | null {
-  if (v == null || v === '') return null;
-  if (typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+  return positionAmountOrNull(v);
 }
 
 /** 청산가·청산거리를 화면에 어떻게 적을 것인가 */
