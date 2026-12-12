@@ -24,6 +24,65 @@
 // 계약 크기를 모르는 심볼은 null을 돌려준다. 흔한 값(10)으로 추측하면
 // BTC에서 10배 틀린 주문이 나간다.
 
+import { positionAmountOrNull } from '../engine/closeEvidence';
+
+// ── 화면이 적은 수를 읽는 일 ─────────────────────────────────
+//
+// **화면이 POST 전에 수로 바꾸면 서버 관문이 볼 원문이 남지 않는다.**
+//
+// `/api/binance/coinm/order` 는 계약 수를 `positionAmountOrNull` 정본으로
+// 읽는다. 그런데 `CoinMOrderPanel` 은 `Number(amount) || 0` 으로 먼저
+// 바꿔서 `contracts` 를 만들었다. main ee08802a 에서 화면의 관문 순서를
+// 그대로 돌려 확인한 것 (단위 = 계약):
+//
+//   입력 '0x10'   → 화면 통과 → 본문 contracts=16   (16계약 주문)
+//   입력 '0b1010' → 화면 통과 → 본문 contracts=10
+//   입력 '0o12'   → 화면 통과 → 본문 contracts=10
+//   입력 'abc'·'' → 화면이 막음 (NaN → 0)          (대조군)
+//
+// 서버 정본은 그 글자들을 `null` 로 막는다. 막지 못한 이유는 **본문에
+// 이미 평범한 숫자가 들어 있었기 때문**이다 — 관문이 둘인데 앞의 것이
+// 뒤의 것이 볼 증거를 지웠다.
+//
+// 그래서 화면도 **같은 정본**으로 읽는다. 읽는 규칙을 여기서 다시 쓰지
+// 않고 `positionAmountOrNull` 을 부른다. 상대 경로다 — 이 파일이 worker
+// 빌드에 들어가도 깨지지 않아야 하고, worker 의 tsconfig 는 `@/` 별칭을
+// 모른다.
+
+/** 금액 칸을 읽은 결과. **안 적은 것과 못 읽은 것과 0 을 가른다** */
+export type CoinMAmountRead =
+  | { kind: 'OK'; value: number }
+  /** 아직 안 적었다 — 경고가 아니다 */
+  | { kind: 'BLANK' }
+  /** 적었는데 수가 아니다. 0계약으로 대신 내지 않는다 */
+  | { kind: 'UNREADABLE' }
+  | { kind: 'NOT_POSITIVE'; value: number };
+
+export function coinMAmountInput(raw: unknown): CoinMAmountRead {
+  if (raw == null) return { kind: 'BLANK' };
+  if (typeof raw === 'string' && raw.trim() === '') return { kind: 'BLANK' };
+  const n = positionAmountOrNull(raw);
+  if (n == null) return { kind: 'UNREADABLE' };
+  if (!(n > 0)) return { kind: 'NOT_POSITIVE', value: n };
+  return { kind: 'OK', value: n };
+}
+
+/** 화면에 적을 한 줄. **무엇을 못 읽었는지 말한다** */
+export function coinMAmountMessage(
+  r: CoinMAmountRead, unit: 'CONTRACTS' | 'USD',
+): string {
+  const what = unit === 'CONTRACTS' ? '계약 수' : '명목가';
+  switch (r.kind) {
+    case 'OK': return '';
+    case 'BLANK': return '';
+    case 'UNREADABLE':
+      return `${what}를 수로 읽지 못했습니다 — 0으로 대신 주문하지 않습니다.`
+        + ' 10 처럼 십진수로 적어 주세요';
+    case 'NOT_POSITIVE':
+      return `${what}는 0보다 커야 합니다 (받은 값: ${r.value})`;
+  }
+}
+
 export type CoinMSymbol = string;   // 'BTCUSD_PERP' | 'ETHUSD_240628'
 
 /** COIN-M 심볼 형식인가. 'BTCUSDT'(USDT-M)와 확실히 구분한다 */
