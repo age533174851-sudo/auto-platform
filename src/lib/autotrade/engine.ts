@@ -43,6 +43,7 @@ import type { StrategyCondition } from '@/lib/strategies/types';
 // `Cannot find module '@/lib/strategies/types'` 로 죽는다(실측).
 // 이 그래프(paperAutomation → … → engine)는 값 import 를 전부 상대경로로 한다.
 import { chosenOperator } from '../strategies/types';
+import { conditionThreshold } from '../strategies/conditionValue';
 import type { IndicatorSnapshot, ConditionEvalResult } from './types';
 // 일목균형표 선 계산은 `src/lib/market/index.ts`에 이미 있었다. 한 벌 더
 // 쓰지 않고 그것을 부른다 — `CLAUDE.md`: "로직을 복제하지 말고 같은
@@ -473,13 +474,47 @@ export function evaluateCondition(
   // 다음에 분기를 더해도 한쪽만 고쳐질 수 없다. 두 이름이 이 고장을
   // 만들었다.
   const picked = chosenOperator(cond);
-  const num = (fallback: number) => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
+  // 기준값은 **정본 하나로 읽는다** (`conditionThreshold`).
+  //
+  // 예전 이 자리는 `typeof value === 'number'` 만 보고 그 밖을 **지표별
+  // 기본 임계값으로 갈아치웠다.** 그래서 모델이나 화면이 글자로 돌려준
+  // `'70'` 이 경고 한 줄 없이 사라지고, 사용자가 적은 조건이 다른 조건으로
+  // 돌았다. 이 HEAD 에서 평가기를 직접 돌려 잰 값(RSI 52.6 · 거래량 4.17배):
+  //
+  //   `{ RSI,    '>=', 70   }` → `expected ">= 70"`   · FAIL   ← 사용자가 적은 조건
+  //   `{ RSI,    '>=', '70' }` → `expected ">= 30"`   · **PASS**  ← 진입이 열린다
+  //   `{ Volume, '>=', 9    }` → `평균 대비 >= 9`      · FAIL
+  //   `{ Volume, '>=', '9'  }` → `평균 대비 >= 2`      · **PASS**
+  //   `{ ATR,    '>=', '99' }` → `expected ">= 0"`    · **PASS** (항상 통과한다)
+  //
+  // 정본은 `src/lib/strategies/conditionValue.ts` 다 — 같은 커밋이 만든
+  // 그 파일을 `promptParse` 만 쓰고 **평가기는 쓰지 않고 있었다.** 판단을
+  // 베끼지 않고, 만들어 놓고 안 한 배선을 잇는다.
+  //
+  // **안 적은 것과 못 읽은 것을 가른다.** 비우면 지표 기본값으로 도는
+  // 것이 정상이다(기존 동작 그대로). 적었는데 수가 아니면 `null` 이고,
+  // 부르는 분기가 `unreadable()` 로 멈춘다 — 봉이 쌓여도 안 맞으므로
+  // `DATA_MISSING` 이 아니라 `UNSUPPORTED` 다. 사용자가 값을 고쳐야 한다.
+  //
+  // **값을 안 쓰는 분기는 막지 않는다.** 교차·일목처럼 기준값이 필요 없는
+  // 조건은 `num()` 을 부르지 않으므로 그대로 판정된다 — 쓰지 않는 칸으로
+  // 멀쩡한 전략을 세우지 않는다.
+  const given = value != null && value !== '';
+  const num = (fallback: number): number | null =>
+    given ? conditionThreshold(value) : fallback;
+  /** 적은 기준값을 수로 못 읽었다. **지표 기본값으로 갈아치우지 않는다** */
+  const unreadable = (ind: string): ConditionEvalResult =>
+    unsupported(ind,
+      `기준값 ${JSON.stringify(value)} 을 수로 읽지 못했습니다`
+      + ' — 지표 기본값으로 바꾸지 않았습니다. 조건의 값을 숫자로 고쳐 주세요');
 
   // RSI
   if (indicator === 'RSI') {
     const v = snap.rsi;
     if (v == null) return missing('RSI', 'RSI 14 를 만들 봉이 모자랍니다');
-    return compared('RSI', v, picked, num(30), v.toFixed(1));
+    const rsiAt = num(30);
+    if (rsiAt == null) return unreadable('RSI');
+    return compared('RSI', v, picked, rsiAt, v.toFixed(1));
   }
 
   // EMA / SMA — 가격이 EMA 위/아래
@@ -539,7 +574,9 @@ export function evaluateCondition(
     // 숫자 비교는 **히스토그램**에 건다 — MACD 선 자체는 가격 단위라
     // 종목마다 자릿수가 달라 사용자가 값을 정하기 어렵다.
     if (picked && (COMPARISON_OPS as readonly string[]).includes(picked)) {
-      return compared('MACD', snap.macdHist, picked, num(0),
+      const macdAt = num(0);
+      if (macdAt == null) return unreadable('MACD');
+      return compared('MACD', snap.macdHist, picked, macdAt,
         `히스토그램 ${snap.macdHist.toFixed(4)}`, `히스토그램 ${picked}`);
     }
     if (noOp(picked)) {
@@ -587,7 +624,9 @@ export function evaluateCondition(
       return ok('Stochastic', snap.stochK < snap.stochD, current, '%K 가 %D 아래 (데드크로스)');
     }
     if (picked && (COMPARISON_OPS as readonly string[]).includes(picked)) {
-      return compared('Stochastic', snap.stochK, picked, num(20), current, `%K ${picked}`);
+      const stochAt = num(20);
+      if (stochAt == null) return unreadable('Stochastic');
+      return compared('Stochastic', snap.stochK, picked, stochAt, current, `%K ${picked}`);
     }
     if (noOp(picked)) {
       return ok('Stochastic', snap.stochK <= 20, current, '%K ≤ 20 (과매도)');
@@ -665,6 +704,7 @@ export function evaluateCondition(
           '변동성 배수는 고가·저가가 있어야 합니다 — 종가 근사 ATR 을 분모로 쓰면 갭을 못 본 분모가 되어 배수가 부풀어 오릅니다');
       }
       const mult = num(2);
+      if (mult == null) return unreadable('ATR');
       return ok('ATR', snap.trRatio >= mult,
         `지금 봉 폭이 ATR 의 ${snap.trRatio.toFixed(2)}배 (${basisText})`,
         `ATR 대비 ≥ ${mult}배`);
@@ -681,7 +721,9 @@ export function evaluateCondition(
         `연산자 '${picked}' 는 ATR 에 쓸 수 없습니다`
         + ` — 쓸 수 있는 것: ${COMPARISON_OPS.join(' ')} volatility_spike`);
     }
-    return compared('ATR', snap.atr, picked, num(0), current);
+    const atrAt = num(0);
+    if (atrAt == null) return unreadable('ATR');
+    return compared('ATR', snap.atr, picked, atrAt, current);
   }
 
   // Volume — 거래량 급증
@@ -696,7 +738,9 @@ export function evaluateCondition(
     const current = `${ratio.toFixed(2)}배`;
     if (picked === 'volume_surge') return ok('Volume', ratio >= 2, current, '평균 대비 ≥ 2배');
     if (noOp(picked)) return ok('Volume', ratio >= 1.5, current, '평균 대비 ≥ 1.5배');
-    return compared('Volume', ratio, picked, num(2), current, `평균 대비 ${picked}`);
+    const volAt = num(2);
+    if (volAt == null) return unreadable('Volume');
+    return compared('Volume', ratio, picked, volAt, current, `평균 대비 ${picked}`);
   }
 
   // PriceChange — 가격 변동률 % · 연속 상승/하락
@@ -712,7 +756,8 @@ export function evaluateCondition(
           '연속 상승·하락을 세려면 종가가 두 개 이상 읽혀야 합니다');
       }
       // 기본 3봉. 1 미만·정수 아님은 사용자가 고른 값이 아니라고 본다.
-      const raw = typeof value === 'number' && Number.isFinite(value) ? value : 3;
+      const raw = num(3);
+      if (raw == null) return unreadable('PriceChange');
       const need = Math.max(1, Math.floor(raw));
       const label = wantUp ? '연속 상승' : '연속 하락';
       const current = `${streak}봉 ${label}`;
@@ -732,7 +777,9 @@ export function evaluateCondition(
         `연산자 '${picked}' 는 PriceChange 에 쓸 수 없습니다`
         + ` — 쓸 수 있는 것: ${COMPARISON_OPS.join(' ')} streak_up streak_down`);
     }
-    return compared('PriceChange', snap.priceChange, picked, num(5),
+    const pcAt = num(5);
+    if (pcAt == null) return unreadable('PriceChange');
+    return compared('PriceChange', snap.priceChange, picked, pcAt,
       `${snap.priceChange.toFixed(2)}%`, picked ?? '≥');
   }
 
