@@ -534,22 +534,66 @@ export function runPaperRunnerTests() {
     assert(v.note.includes('확인하지 못'), v.note);
   });
 
-  test('★ 배선 — 어긋나면 진입 사유에 그 문장이 들어간다', () => {
+  test('★ 배선 — 어긋나면 진입 사유에 묶었다고 적는다', () => {
     const a = userEntry(baseSpec({ maxLeverage: 2 }), 5);
     eq(a.kind, 'OPEN');
     assert(a.reason.includes('전략에 적은 최대 2배'), a.reason);
     assert(a.reason.includes('봇 배율 5배'), a.reason);
+    // 적기만 하던 때와 달라진 곳 — 실제로 묶었다고 말한다.
+    assert(a.reason.includes('묶었습니다'), a.reason);
+    assert(!a.reason.includes('봇 배율로 돕니다'), a.reason);
   });
 
-  test('★ 동작은 바뀌지 않는다 — 상한을 적어도 수량·손절·익절이 같다', () => {
+  // ── 여기부터가 이 변경의 본문이다: 적는 데서 **지키는 데로** ──
+
+  test('★ 사용자가 적은 상한으로 실제로 묶는다 (5배 → 2배)', () => {
     const withCap = userEntry(baseSpec({ maxLeverage: 2 }), 5);
     const without = userEntry(baseSpec(), 5);
-    eq(withCap.quantity, without.quantity);
+    eq(withCap.kind, 'OPEN');
+    eq(without.kind, 'OPEN');
+    // 잔고 1000 · 가격 100 이므로 증거금 상한 수량 = 1000 × 배율 ÷ 100
+    eq(without.quantity, 50);   // 봇 배율 5배
+    eq(withCap.quantity, 20);   // 전략 상한 2배 — 실제로 조였다
+    eq((withCap.quantity! * 100) / 1000, 2);
+    // 상한은 **수량만** 건드린다. 방향·손절·익절은 그대로다.
+    eq(withCap.side, without.side);
     eq(withCap.stopPrice, without.stopPrice);
     eq(withCap.takeProfit, without.takeProfit);
-    eq(withCap.side, without.side);
-    // 실질 배율도 그대로다 — 이 변경은 적기만 한다.
-    eq((withCap.quantity! * 100) / 1000, 5);
+  });
+
+  test('★ 상한이 봇 배율보다 높아도 올리지 않는다 (10배 적어도 5배)', () => {
+    const hi = userEntry(baseSpec({ maxLeverage: 10 }), 5);
+    eq(hi.quantity, userEntry(baseSpec(), 5).quantity);
+    eq(hi.quantity, 50);
+    eq(ownLeverageCap(baseSpec({ maxLeverage: 10 }), 5).effective, 5);
+  });
+
+  test('★ 못 읽은 상한으로 묶지 않는다 — 전과 같은 수량에 「못 읽었다」만 붙는다', () => {
+    const bad = userEntry(baseSpec({ maxLeverage: 'abc' }), 5);
+    eq(bad.quantity, 50);                       // 0 으로도 무한으로도 가지 않는다
+    assert(bad.reason.includes('읽지 못'), bad.reason);
+  });
+
+  test('★ 위험 기준 수량이 상한보다 작으면 상한이 깎지 않는다', () => {
+    // riskPctPerTrade 1% → 위험 10USD ÷ 손절폭 0.5 = 20주. 상한(2배=20주)과 같다.
+    const small = planEntry({
+      symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '', trend: null, view: null,
+      bars: BARS60, nowMs: 1700000000000 + 60 * 60000,
+      signal: 'user-strategy', userStrategy: baseSpec({ maxLeverage: 2 }),
+      markPrice: 100, availableUsd: 1000, openCount: 0,
+      cfg: { leverage: 5, riskPctPerTrade: 0.5 },
+    } as any);
+    eq(small.kind, 'OPEN');
+    eq(small.quantity, 10);   // 위험 기준이 더 작다 — 상한은 놀고 있다
+  });
+
+  test('★ effective 는 둘 중 엄격한 쪽이다 (경계 포함)', () => {
+    eq(ownLeverageCap(baseSpec({ maxLeverage: 2 }), 5).effective, 2);
+    eq(ownLeverageCap(baseSpec({ maxLeverage: 5 }), 5).effective, 5);
+    eq(ownLeverageCap(baseSpec({ maxLeverage: 10 }), 5).effective, 5);
+    eq(ownLeverageCap(baseSpec(), 5).effective, 5);              // 안 적었으면 봇 배율
+    eq(ownLeverageCap(baseSpec({ maxLeverage: 'abc' }), 5).effective, 5);  // 못 읽어도 봇 배율
+    eq(ownLeverageCap(baseSpec({ maxLeverage: 2 }), NaN).effective, null); // 봇 배율을 모른다
   });
 
   test('어긋나지 않으면 사유가 예전과 같다', () => {
