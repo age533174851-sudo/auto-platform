@@ -17,6 +17,7 @@ import { MarketCompare } from './MarketSwitch';
 import { WalletTreePanel } from './WalletTree';
 import { LedgerPanel } from './LedgerPanel';
 import { derivePosition, closeSideFor } from '@/lib/markets/positionView';
+import { futuresNetQtyOf } from '@/lib/markets/futuresNetQty';
 import { splitOrders, fmtNum } from '@/lib/markets/orderView';
 import { cycleState } from '@/lib/engine/orderCycle';
 import { findAnyStop } from '@/lib/engine/stopVerify';
@@ -456,12 +457,10 @@ function CombinedTab({ acct }: { acct: any }) {
     return () => { alive = false; };
   }, [auth, connId, base]);
 
-  // 선물 순수량 — 조회를 못 했으면 0이 아니라 null이다
-  const positions: any[] = Array.isArray(acct?.positions) ? acct.positions : [];
-  const futuresQty = acct == null ? null
-    : positions
-        .filter((p: any) => String(p.symbol) === symbol.id)
-        .reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0);
+  // 선물 순수량 — 조회를 못 했으면 0이 아니라 null이다.
+  // 판단은 `futuresNetQtyOf` 한 곳이다: Binance 는 수량을 절댓값으로 보내므로
+  // 방향은 side 에서 읽고, 못 읽은 줄·조회 실패는 「없음」이 아니라 null 이다.
+  const futuresQty = futuresNetQtyOf(acct, symbol.id);
 
   return (
     <div style={{ padding: 14, maxWidth: 420 }}>
