@@ -15,7 +15,7 @@
 // 모르는 것은 모른다고 돌려준다 — 보호 확인(found)으로도, 없음으로도 적지 않는다.
 
 import { test, eq, assert } from '../../test/harness';
-import { readbackProtective } from './protectiveReadback';
+import { readbackProtective, triggerMatches } from './protectiveReadback';
 
 /** Gate LONG 손절 모양. rule을 빼면 손절인지 익절인지 읽을 수 없다 */
 const gateRow = (id: string, rule: 1 | 2 | undefined, price: string, autoSize = 'close_long') => ({
@@ -224,5 +224,44 @@ export function runProtectiveReadbackTests() {
       venue: 'gate', positionSide: 'LONG', orders: [gateRow('1', 2, '')],
     });
     eq(r.stop.found, true); eq(r.stop.readOk, true);
+  });
+
+  // 합성 거래소 응답이다. 배열/16진 표기는 가격을 읽었다는 증거가 아니다.
+  for (const venue of ['gate', 'binance'] as const) {
+    for (const kind of ['STOP', 'TAKE_PROFIT'] as const) {
+      const rowOf = (price: any) => venue === 'gate'
+        ? gateRow('1', kind === 'STOP' ? 2 : 1, price)
+        : { orderId: '1', type: kind === 'STOP' ? 'STOP_MARKET' : 'TAKE_PROFIT_MARKET',
+          side: 'SELL', closePosition: true, stopPrice: price };
+      for (const [label, price] of [
+        ['일치하는 배열', [3000]], ['중첩 배열', [['3000']]],
+        ['다른 가격 배열', ['2500']], ['16진 표기', '0xbb8'],
+      ] as const) {
+        test(`${venue}/${kind}: ${label} 트리거는 확인도 확인된 없음도 아니다`, () => {
+          const r = readbackProtective({ venue, positionSide: 'LONG',
+            orders: [rowOf(price)],
+            ...(kind === 'STOP' ? { expectedStop: 3000 } : { expectedTakeProfit: 3000 }),
+          });
+          const e = kind === 'STOP' ? r.stop : r.takeProfit;
+          eq(e.found, false); eq(e.readOk, false); eq(e.triggerPrice, null);
+          eq(r.readOk, false);
+        });
+      }
+      test(`${venue}/${kind}: 십진 숫자·문자열·지수 표기는 같은 가격이다`, () => {
+        for (const price of [3000, '3000', ' 3000 ', '3e3']) {
+          const r = readbackProtective({ venue, positionSide: 'LONG', orders: [rowOf(price)],
+            ...(kind === 'STOP' ? { expectedStop: 3000 } : { expectedTakeProfit: 3000 }),
+          });
+          const e = kind === 'STOP' ? r.stop : r.takeProfit;
+          eq(e.found, true); eq(e.readOk, true); eq(e.triggerPrice, 3000);
+        }
+      });
+    }
+  }
+  test('가격 비교도 배열을 기대 가격이나 실제 가격으로 바꾸지 않는다', () => {
+    eq(triggerMatches([3000], 3000), false);
+    eq(triggerMatches(3000, [3000]), false);
+    eq(triggerMatches('0xbb8', 3000), false);
+    eq(triggerMatches('3e3', 3000), true);
   });
 }

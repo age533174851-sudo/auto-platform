@@ -29,6 +29,7 @@
 
 import { gateProtectiveKind, type ProtectiveClass } from '../exchanges/gatePlan';
 import { venueIdOf } from '../exchanges/losslessJson';
+import { positionAmountOrNull } from './closeEvidence';
 
 /**
  * 바이낸스 미체결 주문 한 줄이 손절인가 익절인가.
@@ -83,11 +84,8 @@ export interface ProtectiveEvidence {
 const EMPTY = (reason: string): ProtectiveEvidence =>
   ({ readOk: false, found: false, orderId: null, triggerPrice: null, closes: null, reason });
 
-const num = (v: any): number | null => {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-};
+// 배열을 가격으로 접으면 보호 확인/확인된 없음이 모두 거짓이 될 수 있다.
+const num = positionAmountOrNull;
 
 /**
  * 트리거 가격이 기대한 값인가.
