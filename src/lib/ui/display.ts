@@ -19,7 +19,11 @@
 // 여기서 정하는 것은 "예쁘게"가 아니라 **무엇을 말하고 무엇을 말하지
 // 않는가**다.
 
-import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
+// 상대 경로다 — 이 파일은 **worker 빌드에도 들어간다**. worker 의
+// tsconfig 는 `@/` 별칭을 모르므로 별칭으로 적으면 `npm run worker:build` 가
+// TS2307 로 멈춘다 (실제로 멈췄다). 같은 `src/lib` 의 `derivatives/index.ts`
+// 도 이 정본을 상대 경로로 부른다.
+import { positionAmountOrNull } from '../engine/closeEvidence';
 
 /** 값의 성격에 따른 색조. `strategyCard`·`autoOverview`가 각자 정의하던 것을 여기로 모았다 */
 export type Tone = 'good' | 'warn' | 'bad' | 'muted' | 'live';
