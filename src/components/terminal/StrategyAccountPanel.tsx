@@ -25,6 +25,7 @@
 // 맞는지 알 방법이 없다.
 import React, { useCallback, useEffect, useState } from 'react';
 import { errorTextOf } from '@/lib/http/errorText';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import { C, FS, NUM, ghostBtn, fmtPrice } from './theme';
 import { useTerminal } from './TerminalContext';
 
@@ -53,11 +54,30 @@ export function StrategyAccountPanel() {
   const [totalUsd, setTotalUsd] = useState('');
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // ── 적은 글자를 수로 읽는 일은 **이 한 곳에서만** 한다 ──
+  //
+  // `Number('0x2710')` 은 10000이고, `Number('  ')` 은 **0** 이다. 두 칸은
+  // 사용자가 적은 글자를 그대로 들고 있고 아래에서 본문에 실어 보낸다.
+  // 공백 한 칸이 0 으로 읽히면 기존 배정액을 0 으로 덮어쓴다 — 실행으로
+  // 확인한 값이다. 규칙은 `closeEvidence.positionAmountOrNull` 한 곳에 있다.
+  const num = (raw: string): number | null => positionAmountOrNull(raw);
+
+  /** 적었는데 수로 읽지 못한 칸. 빈 칸은 읽기 실패가 아니다 */
+  const unreadableFields: string[] = (() => {
+    const out: string[] = [];
+    const chk = (label: string, raw: string) => {
+      if (raw.trim() !== '' && num(raw) == null) out.push(label);
+    };
+    chk('배정액', allocated);
+    chk('총 자금', totalUsd);
+    return out;
+  })();
+
   const load = useCallback(async () => {
     if (!auth) { setErr('로그인이 필요합니다'); return; }
     setBusy(true);
     try {
-      const q = Number(totalUsd) > 0 ? `?totalUsd=${encodeURIComponent(totalUsd)}` : '';
+      const q = (num(totalUsd) ?? 0) > 0 ? `?totalUsd=${encodeURIComponent(totalUsd)}` : '';
       const r = await fetch(`/api/strategy-accounts${q}`, { headers: { Authorization: auth } });
       const j = await r.json();
       if (!r.ok || !j?.ok) {
@@ -81,6 +101,13 @@ export function StrategyAccountPanel() {
     if (!auth) { setMsg({ ok: false, text: '로그인이 필요합니다' }); return; }
     const id = sleeveId.trim().toUpperCase();
     if (!id) { setMsg({ ok: false, text: '전략 식별자를 적으세요 — 주문에 이 값이 새겨집니다' }); return; }
+    // 적었는데 못 읽은 칸은 보내지 않는다 — 0 이나 옛 값으로 대신 저장하면
+    // 사용자가 바꾸려던 배정액이 조용히 되돌아간다.
+    if (unreadableFields.length > 0) {
+      setMsg({ ok: false, text: `${unreadableFields.join(' · ')} 를 수로 읽지 못했습니다 — `
+        + '0 이나 기존 값으로 대신 저장하지 않습니다. 10000 처럼 십진수로 적어 주세요' });
+      return;
+    }
     setBusy(true); setMsg(null);
     try {
       const r = await fetch('/api/strategy-accounts', {
@@ -89,10 +116,10 @@ export function StrategyAccountPanel() {
         body: JSON.stringify({
           sleeveId: id,
           label: label.trim() || id,
-          allocated: Number(allocated) || 0,
+          allocated: num(allocated) ?? 0,
           stage,
           // 적어 뒀으면 같이 보낸다 — 서버가 배분 합계를 검사한다.
-          ...(Number(totalUsd) > 0 ? { totalUsd: Number(totalUsd) } : {}),
+          ...((num(totalUsd) ?? 0) > 0 ? { totalUsd: num(totalUsd) } : {}),
         }),
       });
       const j = await r.json();
@@ -177,7 +204,7 @@ export function StrategyAccountPanel() {
         </div>
         {/* **안 적으면 검사하지 않는다.** 0으로 치면 모든 배정이 초과로
             보이고, 큰 수를 지어내면 초과를 못 잡는다. */}
-        {!(Number(totalUsd) > 0) ? (
+        {!((num(totalUsd) ?? 0) > 0) ? (
           <div style={{ color: C.faint, fontSize: FS.micro, lineHeight: 1.55 }}>
             총 자금을 적으면 <b>배정 합계가 실제 자금을 넘는지</b> 검사합니다.
             안 적으면 검사하지 않습니다 — 지어낸 값으로 판정하지 않습니다.
@@ -281,9 +308,22 @@ export function StrategyAccountPanel() {
             </select>
           </Field>
 
-          <button onClick={save} disabled={busy} style={{
-            minHeight: 42, borderRadius: 8, border: 'none', cursor: busy ? 'default' : 'pointer',
-            background: busy ? C.hair : C.accent, color: '#fff', fontWeight: 700, fontSize: FS.small,
+          {/* 못 읽은 칸은 **누르기 전에** 적고, 버튼도 함께 막는다 */}
+          {unreadableFields.length > 0 && (
+            <div style={{
+              padding: '7px 9px', borderRadius: 7, fontSize: FS.micro, lineHeight: 1.55,
+              background: C.warnBg, color: C.warn,
+            }}>
+              {unreadableFields.join(' · ')} 를 수로 읽지 못했습니다 — 0 이나 기존 값으로
+              대신 저장하지 않습니다. 10000 처럼 십진수로 적어 주세요
+            </div>
+          )}
+
+          <button onClick={save} disabled={busy || unreadableFields.length > 0} style={{
+            minHeight: 42, borderRadius: 8, border: 'none',
+            cursor: (busy || unreadableFields.length > 0) ? 'default' : 'pointer',
+            background: (busy || unreadableFields.length > 0) ? C.hair : C.accent,
+            color: '#fff', fontWeight: 700, fontSize: FS.small,
           }}>{busy ? '저장 중…' : '저장'}</button>
 
           {msg && (

@@ -19,15 +19,29 @@ import { loadSleeves, saveSleeve, stageOf, type SleeveRecord } from '@/lib/strat
 import {
   checkAllocation, equityOf, availableOf, freshSleeve, STAGE_ORDER,
 } from '@/lib/strategies/sleeveLedger';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
 
-const num = (v: any): number | null => {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-};
+/**
+ * 본문·질의의 수를 읽는다 — **정본 하나를 쓴다.**
+ *
+ * 예전 한 줄은 `Number(v)` 였다. 세 가지가 새어 들어왔다 (실행으로 확인):
+ *
+ *   `'0x2710'` → 10000 · `'0b1010'` → 10 · `'0o144'` → 100
+ *       진법 글자가 배정액·총자금·최대배율이 됐다.
+ *   `[10000]`  → 10000
+ *       배열이 총자금이 되어 배분 상한 검사가 **통과**했다.
+ *   `'  '`     → **0**
+ *       `v === ''` 는 공백만 적은 칸을 안 잡는다. 그래서 공백 한 칸이
+ *       기존 배정 30,000 을 **0 으로 덮어썼다** — 이 파일이 아래에
+ *       "못 읽었으면 쓰지 않는다. 장부를 0으로 덮어쓴다"고 적어 둔
+ *       바로 그 실패를, 다른 문으로 낸 것이다.
+ *
+ * 그래서 못 읽은 것은 `null` 이고, 부르는 쪽이 막는다.
+ */
+const num = (v: any): number | null => positionAmountOrNull(v);
 
 /** GET — 내 전략 계좌 목록 */
 export async function GET(req: NextRequest) {
@@ -40,7 +54,11 @@ export async function GET(req: NextRequest) {
 
   // 총 자금은 질의로 받는다. 안 주면 배분 검사를 **하지 않는다** —
   // 0으로 치면 모든 배정이 초과로 보이고, 큰 수를 지어내면 초과를 못 잡는다.
-  const total = num(req.nextUrl.searchParams.get('totalUsd'));
+  const totalRaw = req.nextUrl.searchParams.get('totalUsd');
+  const total = num(totalRaw);
+  // **적었는데 못 읽은 것과 안 적은 것은 다르다.** 둘 다 검사를 건너뛰지만,
+  // 화면이 "검사하지 않았다"의 이유를 알아야 고칠 수 있다.
+  const totalUnreadable = totalRaw != null && totalRaw.trim() !== '' && total == null;
   const alloc = total != null
     ? checkAllocation(total, load.records.map(r => r.spec))
     : null;
@@ -52,6 +70,11 @@ export async function GET(req: NextRequest) {
     reason: load.reason,
     stages: STAGE_ORDER,
     allocation: alloc,
+    // 배분 검사를 건너뛴 이유. 적지 않으면 화면은 "검사 통과"와
+    // "검사 안 함"을 구분할 수 없다.
+    allocationSkipped: alloc == null
+      ? (totalUnreadable ? 'total_unreadable' : 'total_not_given')
+      : null,
     accounts: load.records.map(r => ({
       id: r.rowId,
       sleeveId: r.spec.id,
@@ -112,6 +135,30 @@ export async function POST(req: NextRequest) {
   }
 
   const existing = load.records.find(r => r.spec.id === sleeveId) ?? null;
+
+  // ── 적었는데 수로 못 읽은 칸은 **기존값이나 0 으로 대신 쓰지 않는다** ──
+  //
+  // 아래의 `?? existing ?? 0` 는 "안 보낸 칸은 그대로 둔다"는 뜻이다.
+  // 못 읽은 칸까지 그 길로 보내면 사용자가 **바꾸려고 적은 값**이 조용히
+  // 옛 값으로 되돌아가고, 새 계좌에서는 0 이 된다. 어느 쪽도 사용자가
+  // 요청한 것이 아니다 — 어느 칸이었는지 적고 막는다.
+  const NUMERIC_FIELDS = [
+    'allocated', 'totalUsd', 'riskPerTradePct', 'maxDrawdownPct', 'maxLeverage',
+  ] as const;
+  const unreadable = NUMERIC_FIELDS.filter(k => {
+    const raw = (body as any)?.[k];
+    if (raw == null) return false;              // 안 보낸 칸은 막지 않는다
+    if (typeof raw === 'string' && raw.trim() === '') return false;  // 비운 칸도 아니다
+    return num(raw) == null;
+  });
+  if (unreadable.length > 0) {
+    return NextResponse.json({
+      ok: false, error: 'unreadable_number', fields: unreadable,
+      message: `${unreadable.join(', ')} 에 수가 아닌 값이 왔습니다 — `
+             + '수로 읽지 못한 값으로 배정액·한도를 적지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+
   const allocated = num(body?.allocated) ?? existing?.spec.allocated ?? 0;
   if (allocated < 0) {
     return NextResponse.json({ ok: false, error: 'bad_allocation' }, { status: 400 });
