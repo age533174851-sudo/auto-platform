@@ -20,10 +20,29 @@ import {
   type StrategyCondition,
   INDICATOR_LABEL, OPERATOR_LABEL, TIMEFRAME_LABEL, MARKET_LABEL,
 } from '@/lib/strategies/types';
+import { SliderField } from '@/components/ui/SettingField';
 import {
   listStrategies, saveStrategy, deleteStrategy, toggleEnabled,
   duplicateStrategy, newStrategyId,
 } from '@/lib/strategies/store';
+
+/**
+ * 새 전략의 기본 주문 설정 = **기본값**.
+ *
+ * 왜 상수로 빼는가
+ * ───────────────
+ * 화면이 "이 값이 기본과 다릅니다"를 말하려면 기본이 무엇인지 알아야 한다.
+ * blankStrategy() 안에만 있으면 화면에서 볼 수 없고, 화면이 자기 사본을
+ * 들면 언젠가 둘이 어긋나 **틀린 기본값을 알려준다** (DCA_DEFAULTS와 같은
+ * 패턴).
+ *
+ * 여기 둔 이유 — `src/lib/strategies/`는 거래 엔진 경로로 묶여 있어
+ * 무인 dev 회차가 손대지 못한다. UI가 쓰는 기본값은 UI 쪽에 둔다.
+ */
+const STRATEGY_ORDER_DEFAULTS = {
+  amount:   100000,
+  currency: 'KRW' as const,
+} as const;
 
 const QUICK_EXAMPLES = [
   'BTC RSI 30 이하일 때 10만원 매수, 익절 5%, 손절 2%',
@@ -57,7 +76,7 @@ function blankStrategy(): UserStrategy {
     mode:       'paper',
     action:     'buy',
     conditions: [{ indicator: 'RSI', operator: '<=', value: 30 }],
-    order:      { type: 'market', amount: 100000, currency: 'KRW' },
+    order:      { type: 'market', amount: STRATEGY_ORDER_DEFAULTS.amount, currency: STRATEGY_ORDER_DEFAULTS.currency },
     risk:       { takeProfitPct: 5, stopLossPct: 2, maxDailyLossPct: 10 },
     enabled:    false,
     createdAt:  now,
@@ -968,12 +987,28 @@ function ManualBuilder({
               );
             })}
           </div>
-          <div style={{ ...F.caption, marginBottom: 6 }}>주문 금액 ({s.order.currency})</div>
-          <input type="number" value={s.order.amount}
-            onChange={e => update({ order: { ...s.order, amount: parseFloat(e.target.value) || 0 } })}
-            style={{ width: '100%', boxSizing: 'border-box', background: T.bg, color: T.txt,
-              border: `1px solid ${T.border}`, borderRadius: R.sm, padding: '10px 12px',
-              fontSize: 14, fontFamily: 'monospace', outline: 'none', marginBottom: SP.sm }}/>
+          {/* 주문 금액 — 돈이 얼마나 나가는지는 전략 화면에서 가장 중요한
+              숫자다. 슬라이더는 10만과 100만이 얼마나 다른지 눈으로 보여주고,
+              숫자칸은 정확한 값을 넣게 한다. 범위를 벗어난 입력은 SliderField가
+              clamp한다 — 0을 하나 더 쳤을 때 100억이 저장되지 않는다. */}
+          {s.order.currency === 'USD' ? (
+            <SliderField
+              label={`주문 금액 (${s.order.currency})`}
+              value={s.order.amount}
+              min={10} max={10000} step={10}
+              onChange={v => update({ order: { ...s.order, amount: v } })}
+              hint="$10 ~ $10,000. 더 큰 금액이 필요하면 전략을 여러 개 만든다."
+            />
+          ) : (
+            <SliderField
+              label={`주문 금액 (${s.order.currency})`}
+              value={s.order.amount}
+              base={STRATEGY_ORDER_DEFAULTS.amount}
+              min={10000} max={10000000} step={10000}
+              onChange={v => update({ order: { ...s.order, amount: v } })}
+              hint="1만원 ~ 1,000만원. 더 큰 금액이 필요하면 전략을 여러 개 만든다."
+            />
+          )}
           <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
             {[50000, 100000, 200000, 500000, 1000000].map(v => (
               <button key={v}
