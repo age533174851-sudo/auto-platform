@@ -116,7 +116,8 @@ export function StrategyAccountPanel() {
         body: JSON.stringify({
           sleeveId: id,
           label: label.trim() || id,
-          allocated: num(allocated) ?? 0,
+          // 빈 칸은 기존 배정 유지(null), 명시적으로 적은 0만 0 배정이다.
+          allocated: num(allocated),
           stage,
           // 적어 뒀으면 같이 보낸다 — 서버가 배분 합계를 검사한다.
           ...((num(totalUsd) ?? 0) > 0 ? { totalUsd: num(totalUsd) } : {}),

@@ -120,7 +120,6 @@ test('화면이 정본 하나로 읽는다', () => {
   const c = codeOf(PANEL);
   assert.match(c, /import \{ positionAmountOrNull \} from '@\/lib\/engine\/closeEvidence'/);
   assert.match(c, /const num = \(raw: string\): number \| null => positionAmountOrNull\(raw\)/);
-  assert.match(c, /allocated: num\(allocated\) \?\? 0/);
 });
 test('화면이 보내기 전에 멈추고, 누르기 전에 적고, 버튼도 막는다', () => {
   const c = codeOf(PANEL);
@@ -160,4 +159,131 @@ test('[대조군] 읽을 수 있는 총자금은 전과 같이 판정한다', ()
   ];
   assert.equal(checkAllocation(positionAmountOrNull('50000'), specs).ok, true);
   assert.equal(checkAllocation(positionAmountOrNull('40000'), specs).ok, false);
+});
+
+// 실제 화면의 save 콜백 → JSON → 실제 POST까지 실행한다.
+// 인증·조회·저장은 모형이며 외부 fetch/운영 DB/거래소를 쓰지 않는다.
+async function panelSave(raw, { isNew = false, total = '50000', known = true } = {}) {
+  const ledger = load(resolve(ROOT, 'src/lib/strategies/sleeveLedger.ts'));
+  const before = {
+    rowId: 'fixture-row',
+    spec: { id: 'A', label: 'A', allocated: 30000, riskPerTradePct: 1,
+      maxDrawdownPct: 15, maxLeverage: 3, stage: 'SPECIFICATION' },
+    state: { id: 'A', allocated: 30000, reservedMargin: 6000, realizedPnl: 120,
+      unrealizedPnl: -30, fees: 7, peakEquity: 31000, maxDrawdownPct: 15,
+      positions: { BTCUSDT: 0.01 }, avgPrices: { BTCUSDT: 65000 } },
+    connectionId: 'fixture-owned', halted: false, haltReason: '',
+  };
+  const saved = [], bodies = [], responses = [];
+  const compile = (rel, dependencies) => {
+    const js = ts.transpileModule(readFileSync(resolve(ROOT, rel), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020,
+        jsx: ts.JsxEmit.React, esModuleInterop: true },
+    }).outputText;
+    const mod = { exports: {} };
+    const req = name => {
+      assert.ok(Object.hasOwn(dependencies, name), `모형에 없는 의존성: ${name}`);
+      return dependencies[name];
+    };
+    new Function('require', 'module', 'exports', 'fetch', js)(req, mod, mod.exports,
+      async (_url, init) => {
+        if (init?.method !== 'POST') return { ok: true, json: async () => ({ ok: true, accounts: [] }) };
+        const body = JSON.parse(init.body); bodies.push(body);
+        const result = await route.POST({ json: async () => body, headers: { get: () => null } });
+        responses.push(result);
+        return { ok: result.status < 400, status: result.status, json: async () => result.body };
+      });
+    return mod.exports;
+  };
+  const route = compile(ROUTE, {
+    'next/server': { NextResponse: { json: (body, opts) => ({ body, status: opts?.status ?? 200 }) } },
+    '@/lib/supabase/admin': { getSupabaseAdmin: () => ({}), resolveUserId: async () => 'fixture-user' },
+    '@/lib/strategies/sleeveStore': {
+      loadSleeves: async () => ({ installed: true, known, reason: 'fixture', records: isNew ? [] : [before] }),
+      saveSleeve: async (_sb, _uid, record) => {
+        saved.push(JSON.parse(JSON.stringify(record))); return { ok: true, rowId: 'fixture-row' };
+      },
+      stageOf: value => ledger.STAGE_ORDER.includes(value) ? value : 'SPECIFICATION',
+    },
+    '@/lib/strategies/sleeveLedger': ledger,
+    '@/lib/engine/closeEvidence': { positionAmountOrNull },
+  });
+  const state = [null, '', false, true, 'A', 'A', raw, 'SPECIFICATION', total, null];
+  let index = 0;
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    useState: () => { const i = index++; return [state[i], value => { state[i] = value; }]; },
+    useEffect: () => {}, useCallback: fn => fn,
+  };
+  const { StrategyAccountPanel } = compile(PANEL, {
+    react,
+    '@/lib/http/errorText': { errorTextOf: (_body, fallback) => fallback },
+    '@/lib/engine/closeEvidence': { positionAmountOrNull },
+    './theme': { C: {}, FS: {}, NUM: {}, ghostBtn: () => ({}), fmtPrice: String },
+    './TerminalContext': { useTerminal: () => ({ auth: 'fixture-auth' }) },
+  });
+  const visit = value => {
+    if (Array.isArray(value)) return value.flatMap(visit);
+    if (!value || typeof value !== 'object') return [];
+    return [value, ...visit(value.props?.children)];
+  };
+  const save = visit(StrategyAccountPanel()).find(node => node.type === 'button'
+    && node.props.children.includes('저장'));
+  assert.ok(save, '실제 저장 버튼이 없다');
+  // 비활성 버튼의 콜백까지 직접 불러도 잘못된 입력을 보내지 않아야 한다.
+  await save.props.onClick();
+  return { before, saved, bodies, responses, disabled: save.props.disabled };
+}
+
+for (const raw of ['', ' ', '\t', '\n']) {
+  test(`실제 화면→POST: 빈 배정 ${JSON.stringify(raw)}는 기존 30000과 장부를 보존`, async () => {
+    const r = await panelSave(raw);
+    assert.equal(r.saved.length, 1);
+    assert.equal(r.saved[0].spec.allocated, 30000);
+    assert.deepEqual(r.saved[0].state, r.before.state);
+    assert.equal(r.saved[0].spec.maxLeverage, 3);
+    assert.equal(r.saved[0].spec.riskPerTradePct, 1);
+    assert.equal(r.saved[0].spec.maxDrawdownPct, 15);
+    assert.equal(r.saved[0].connectionId, r.before.connectionId);
+  });
+}
+for (const raw of ['0', '0.0', '0e3']) {
+  test(`실제 화면→POST: 명시적 ${raw}은 0 배정이며 장부 수량은 보존`, async () => {
+    const r = await panelSave(raw);
+    assert.equal(r.bodies[0].allocated, 0);
+    assert.equal(r.saved[0].spec.allocated, 0);
+    assert.deepEqual(r.saved[0].state.positions, r.before.state.positions);
+    assert.equal(r.saved[0].state.realizedPnl, 120);
+  });
+}
+for (const raw of ['15000', '1.5e4', ' 15000 ']) {
+  test(`실제 화면→POST: 정상 배정 ${JSON.stringify(raw)}은 15000`, async () => {
+    const r = await panelSave(raw);
+    assert.equal(r.bodies[0].allocated, 15000);
+    assert.equal(r.saved[0].spec.allocated, 15000);
+  });
+}
+for (const raw of ['0x2710', '0b11', '0o7', '12000원']) {
+  test(`실제 화면: ${raw}은 비활성이고 콜백을 직접 불러도 POST 0`, async () => {
+    const r = await panelSave(raw);
+    assert.equal(r.disabled, true);
+    assert.equal(r.bodies.length, 0);
+    assert.equal(r.saved.length, 0);
+  });
+}
+test('실제 화면→POST: 새 계좌의 빈 배정은 기존 서버 기본값 0', async () => {
+  const r = await panelSave('', { isNew: true });
+  assert.equal(r.saved[0].spec.allocated, 0);
+  assert.deepEqual(r.saved[0].state.positions, {});
+});
+test('실제 화면→POST: 읽을 수 있는 총자금 초과는 기존 409·저장 0', async () => {
+  const r = await panelSave('30000', { total: '20000' });
+  assert.equal(r.responses[0].status, 409);
+  assert.equal(r.responses[0].body.error, 'allocation_exceeded');
+  assert.equal(r.saved.length, 0);
+});
+test('실제 화면→POST: 기존 계좌 조회 불명은 502·저장 0', async () => {
+  const r = await panelSave('15000', { known: false });
+  assert.equal(r.responses[0].status, 502);
+  assert.equal(r.saved.length, 0);
 });
