@@ -3,6 +3,7 @@
 import { simulateFill, computeClose, type PaperFill, type ExitReason } from './paperExecution';
 import { paperEventTimeNow } from './paperEventTime';
 import { readPaperCloseSnapshot } from './paperCloseSnapshot';
+import { exitSide } from './exitRules';
 import type { PositionPlan } from './riskManager';
 
 const DEFAULT_BALANCE = 10000;
@@ -205,8 +206,16 @@ export async function closePaperPosition(
     expectedSnapshot = current.snapshot;
   }
 
+  // The persisted row (including a refreshed SPOT snapshot) must identify a side
+  // before calculating money. Unknown is neither LONG nor SHORT.
+  const side = exitSide(pos.side);
+  if (side == null) {
+    return { ok: false,
+      error: '방향(LONG/SHORT)을 읽지 못해 청산하지 않았습니다 — 손익을 추측하지 않습니다' };
+  }
+
   const fill: PaperFill = {
-    side: pos.side, entryPrice: Number(pos.entry_price), fillPrice: Number(pos.fill_price),
+    side, entryPrice: Number(pos.entry_price), fillPrice: Number(pos.fill_price),
     quantity: Number(pos.quantity), notional: Number(pos.notional), leverage: Number(pos.leverage),
     margin: Number(pos.margin),
     // ★ **남은 귀속분이다. 실제로 낸 진입 수수료(`entry_fee`)가 아니다.**

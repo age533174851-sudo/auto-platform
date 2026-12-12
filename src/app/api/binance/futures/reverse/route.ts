@@ -25,6 +25,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { loadFuturesCreds } from '@/lib/exchanges/loadCreds';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import { POST as placeOrder } from '../order/route';
 
 export const dynamic = 'force-dynamic';
@@ -61,7 +62,12 @@ export async function POST(req: NextRequest) {
 
   // 진입에는 손절이 필요하다. 없으면 `../order`의 수동 계획 검사가 거부하는데,
   // 그때는 **이미 청산이 끝난 뒤**다. 보내기 전에 여기서 막는다.
-  const slPct = Number(body.stopLossPct);
+  //
+  // 수 읽기는 정본 하나를 쓴다(`positionAmountOrNull`). `Number()`는
+  // `stopLossPct: true`를 **1(%)로 만들어** 이 관문을 통과했다(실측) —
+  // 사용자가 적지 않은 손절 폭이 실제 진입에 붙는다. `'abc'`·`null`·
+  // `''`·`0`·`-1`은 예전에도 막혔고 그대로 막는다.
+  const slPct = positionAmountOrNull(body.stopLossPct) ?? NaN;
   if (!Number.isFinite(slPct) || slPct <= 0) {
     return NextResponse.json({
       error: 'stop_required',
@@ -119,9 +125,43 @@ export async function POST(req: NextRequest) {
       message: `방향이 바뀌었습니다 — 화면 ${expectedSide}, 실제 ${side}. 새로고침 후 다시 하세요.`,
     }, { status: 409, headers: { 'Cache-Control': 'no-store' } });
   }
+  // ── 화면이 본 수량을 읽지 못했으면 **확인을 건너뛰지 않는다** ──
+  //
+  // 예전 조건은 `if (Number.isFinite(expQty) && expQty > 0 && 5%초과)`
+  // 였다. 앞의 두 항이 거짓이면 **세 번째를 평가하지 않고 통과한다** —
+  // 즉 수량을 못 읽으면 "수량이 안 바뀌었다"가 된다.
+  //
+  // 이 라우트를 그대로 실행해서 본 값(화면 1.0 · 거래소 실제 10.0,
+  // 2026-12-11):
+  //
+  //   expectedQty: 1.0      → 409 qty_changed, 주문 0건   (관문이 작동)
+  //   expectedQty: 'abc'    → 200, 10.0 청산 → 10.0 반대 진입
+  //   expectedQty: null·누락 → 200, 10.0 청산 → 10.0 반대 진입
+  //   expectedQty: ''·[]·{} → 200, 10.0 청산 → 10.0 반대 진입
+  //   expectedQty: '1,0'    → 200, 10.0 청산 → 10.0 반대 진입
+  //   expectedQty: 0·-1     → 200, 10.0 청산 → 10.0 반대 진입
+  //
+  // 사용자가 화면에서 본 것은 1.0인데 10배 포지션이 뒤집힌다. 반대로
+  // **우연히 수로 읽히는 쓰레기(`true` → 1)만 막혔다** — 관문의 방향이
+  // 거꾸로였다.
+  //
+  // 바로 위의 방향 확인은 이미 엄격하다(`expectedSide`가 LONG·SHORT가
+  // 아니면 400 `invalid_side`). 같은 파일에서 **방향은 못 읽으면 막고
+  // 수량은 통과**시키고 있었다. 이 파일 맨 위가 적어 둔 규칙이 그것을
+  // 금지한다: 확인하지 못하면 진입하지 않는다.
+  //
+  // 이 값은 선택 항목이 아니다 — 맨 위 서명의 `leverage?`와 달리
+  // `expectedQty`에는 `?`가 없다.
+  const expQty = positionAmountOrNull(body.expectedQty);
+  if (expQty == null || !(expQty > 0)) {
+    return NextResponse.json({
+      ok: false, stage: 'precheck', error: 'expected_qty_unreadable',
+      message: '화면이 본 수량(expectedQty)을 읽지 못해 아무것도 하지 않았습니다 — '
+             + '수량이 그대로라는 뜻이 아닙니다. 새로고침 후 다시 하세요.',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
   // 수량은 조금 달라질 수 있다(수수료·부분 체결). 5% 넘게 다르면 다른 거래다.
-  const expQty = Number(body.expectedQty);
-  if (Number.isFinite(expQty) && expQty > 0 && Math.abs(qty - expQty) / expQty > 0.05) {
+  if (Math.abs(qty - expQty) / expQty > 0.05) {
     return NextResponse.json({
       ok: false, stage: 'precheck', error: 'qty_changed',
       message: `수량이 바뀌었습니다 — 화면 ${expQty}, 실제 ${qty}. 새로고침 후 다시 하세요.`,

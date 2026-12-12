@@ -24,6 +24,13 @@ import { priceAssets, totalValueUsd } from '@/lib/markets/pricing';
 import {
   readSpotHeld, readSpotAmounts, spotTotalKnown, readSpotTrades, spotTradesKnown,
 } from '@/lib/markets/wallets';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
+
+/**
+ * 예산을 적지 않았을 때 쓰는 값. 화면(`SpotStrategyPanel`)의 기본값과 같다.
+ * **못 읽은 예산의 대체값이 아니다** — 아래 관문을 보라.
+ */
+const DEFAULT_BUDGET_USD = 1000;
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -65,7 +72,42 @@ export async function GET(req: NextRequest) {
     .toUpperCase().replace('/', '');
   const connectionId = req.nextUrl.searchParams.get('connectionId');
   const only = req.nextUrl.searchParams.get('strategy') as SpotStrategyId | null;
-  const budgetUsd = Number(req.nextUrl.searchParams.get('budget') || '1000');
+  // ── 예산 ──
+  // 쿼리로 오는 것은 **글자**다. `Number()`로 바로 접으면 사람이 흔히 적는
+  // `'5,0'`·`'50원'`과 오타 `'abc'`가 전부 `NaN`이 되고, `NaN`은
+  // `clampIntent`의 예산 상한을 **통과한다** — `100 > NaN`은 false다.
+  //
+  // 실측(main b1032e91 에서 이 라우트를 직접 호출):
+  //   budget=50   → dca BUY 50 USD  clamped=true  "예산에 맞춰 100.00 → 50.00 USD로 줄였습니다"
+  //   budget=5,0  → dca BUY 100 USD clamped=false note=null   ← 상한이 사라진다 (BUY 6전략 전부)
+  //   budget=50원 → 같다 · budget=abc → 같다 · budget=Infinity → 같다
+  //   budget=' '  → `Number(' ')`는 0이라 "예산 소진" HOLD — 쓴 적 없는 거짓 사유
+  //
+  // 그래서 **읽지 못한 예산으로는 평가하지 않는다.** 기본값으로 바꿔서
+  // 평가하지도 않는다: 사용자가 적은 50 을 1000 으로 읽으면 상한이 20배 열린다.
+  //
+  // 판정은 형제 라우트와 **같은 정본·같은 코드·같은 문장**을 쓴다.
+  // `/api/strategies/combined` 이 쿼리로 온 `exposure`·`leverage`·`holdDays`
+  // 를 이미 `positionAmountOrNull` 로 읽고 `invalid_query_number` 로 400 을
+  // 낸다. 그 함수의 주석이 적어 둔 이유가 그것이다 — "같은 판정을 두 벌로
+  // 만들지 않도록 이 한 곳을 쓰게 한다." (`ui/display`의 `numOrNull` 은
+  // `'0x32'`를 50, `' '`를 0 으로 읽어 이 경계에는 더 느슨하다.)
+  const budgetParam = req.nextUrl.searchParams.get('budget');
+  const budgetUsd = (budgetParam == null || budgetParam === '')
+    ? DEFAULT_BUDGET_USD
+    : positionAmountOrNull(budgetParam);
+  if (budgetUsd == null) {
+    return NextResponse.json({
+      error: 'invalid_query_number', fields: ['budget'],
+      message: '명시한 숫자 입력을 읽지 못했습니다 — 기본값으로 대신 평가하지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (!(budgetUsd > 0)) {
+    return NextResponse.json({
+      error: 'invalid_budget',
+      message: '예산은 0보다 커야 합니다 — 예산 칸의 숫자를 다시 적어 주세요',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
 
   const [price, closes] = await Promise.all([fetchSpotPrice(symbol), fetchCloses(symbol)]);
 

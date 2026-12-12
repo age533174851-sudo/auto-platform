@@ -515,10 +515,38 @@ export function evaluateCondition(
     }
     const isGolden = snap.ema20 > snap.ema60;
     const current = `EMA20 ${snap.ema20.toFixed(2)} vs EMA60 ${snap.ema60.toFixed(2)}`;
-    if (picked === 'golden_cross') return ok('MA Cross', isGolden, current, '골든크로스');
-    if (picked === 'dead_cross')   return ok('MA Cross', !isGolden, current, '데드크로스');
+    // **교차에는 이 저장소가 쓰는 어휘가 둘이다.** 빌더 드롭다운이 연산자
+    // 15개를 지표 12개에 전부 열어 주므로 둘 다 실제로 저장된다:
+    //
+    //   `golden_cross` / `dead_cross`    교차 전용 어휘
+    //   `cross_above`  / `cross_below`   일반 교차 어휘
+    //
+    // 아래 MACD·Stochastic·Ichimoku 분기는 **이미 둘을 같은 뜻으로** 읽는다.
+    // 그런데 이름 자체가 교차인 이 분기만 일반 어휘를 미지원으로 돌려줬다 —
+    // 기준 SHA `ccd1ea37` 에서 180쌍을 전수 돌려 확인한 값이다:
+    //
+    //   MA_Cross × cross_above  -> UNSUPPORTED   (MACD·Stochastic·Ichimoku 는 PASS)
+    //   MA_Cross × cross_below  -> UNSUPPORTED
+    //
+    // 미지원은 "안 맞았다"가 아니라 **영원히 안 걸린다**는 뜻이다. 즉
+    // 사용자가 빌더에서 「이동평균 교차 + 상향 교차」를 고르면 그 전략은
+    // 아무리 기다려도 진입하지 않았다.
+    //
+    // 어휘를 새로 만드는 것이 아니라, 같은 파일의 다른 분기가 이미 쓰는
+    // 동의어를 빠진 한 곳에 같게 적용한다 — `CLAUDE.md` 의 "경로가 둘인데
+    // 한쪽만 고침"이 여기서는 넷 중 하나였다.
+    if (picked === 'golden_cross' || picked === 'cross_above') {
+      return ok('MA Cross', isGolden, current, '골든크로스');
+    }
+    if (picked === 'dead_cross' || picked === 'cross_below') {
+      return ok('MA Cross', !isGolden, current, '데드크로스');
+    }
     // 예전에는 여기서 조용히 false 였다 — "안 맞았다"로 보였지만 사실은
     // **무엇을 보라고 했는지 안 고른 것**이다.
+    //
+    // **이 관문은 그대로 둔다.** 동의어를 더했어도 "아무것도 안 고름"은
+    // 여전히 미지원이다 — 여기에 기본값을 지어 넣으면 사용자가 고르지
+    // 않은 방향으로 진입이 열린다.
     return unsupported('MA Cross',
       '골든크로스 / 데드크로스 중 하나를 골라야 합니다'
       + (picked ? ` (받은 값: '${picked}')` : ''));
