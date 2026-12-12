@@ -31,9 +31,10 @@ type ClientField =
 function clientFieldOf(raw: string | null | undefined): ClientField {
   const s = String(raw ?? '').trim();
   if (s === '') return { kind: 'KEEP' };
-  const n = Number(s);
-  // `Number('1e999')`는 Infinity다. JSON에서 그것도 null이 된다.
-  if (Number.isFinite(n) && n > 0) return { kind: 'SET', price: n };
+  // Validate before JSON erases the original spelling. The server cannot
+  // reject '0x10' once the client has converted it to the ordinary number 16.
+  const n = tpslPriceOrNull(s);
+  if (n !== null) return { kind: 'SET', price: n };
   return { kind: 'INVALID', raw: s };
 }
 

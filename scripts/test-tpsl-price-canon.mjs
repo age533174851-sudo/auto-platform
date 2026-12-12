@@ -46,6 +46,40 @@ const candles = load(resolve(ROOT, 'src/lib/trading/candleSeries.ts'));
 const { tpslPriceOrNull, readTpslEditValue } = tpsl;
 const { barPrice } = candles;
 
+// BottomDock serializes this result before POST /api/paper/modify. A client
+// conversion can erase the rejected spelling before the server sees it.
+for (const field of ['stopLoss', 'takeProfit']) {
+  for (const raw of ['0x10', '0X10', '0b10000', '0o20']) {
+    test(`client ${field}: ${raw} cannot become a numeric request`, () => {
+      const built = tpsl.tpslEditBody('P1',
+        field === 'stopLoss' ? raw : '16',
+        field === 'takeProfit' ? raw : '200');
+      assert.equal(built.ok, false);
+      assert.equal(built.body, null, 'do not send the other valid field either');
+      assert.ok(built.message.includes(field === 'stopLoss' ? '손절' : '익절'));
+    });
+  }
+  for (const raw of ['16', '1.6e1', ' 16 ', '+16']) {
+    test(`client ${field}: decimal ${JSON.stringify(raw)} survives JSON`, () => {
+      const built = tpsl.tpslEditBody('P1',
+        field === 'stopLoss' ? raw : '',
+        field === 'takeProfit' ? raw : '');
+      assert.equal(built.ok, true);
+      const body = JSON.parse(JSON.stringify(built.body));
+      assert.deepEqual(body, { positionId: 'P1', [field]: 16 });
+      assert.deepEqual(readTpslEditValue(body[field]), { kind: 'SET', price: 16 });
+    });
+  }
+}
+test('client blank field stays absent through JSON, while server CLEAR stays explicit', () => {
+  const built = tpsl.tpslEditBody('P1', ' \t', '200');
+  assert.equal(built.ok, true);
+  const body = JSON.parse(JSON.stringify(built.body));
+  assert.deepEqual(body, { positionId: 'P1', takeProfit: 200 });
+  assert.equal(readTpslEditValue(body.stopLoss).kind, 'KEEP');
+  assert.equal(readTpslEditValue(null).kind, 'CLEAR');
+});
+
 /** `readTpslEditValue` 가 수로 읽은 값. KEEP·CLEAR·INVALID 는 null */
 const readPrice = (v) => {
   const r = readTpslEditValue(v);
