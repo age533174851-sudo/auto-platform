@@ -7,13 +7,9 @@ import { getSupabaseClient } from '@/lib/supabase/client';
 import { getEmailRedirectUrl } from '@/lib/supabase';
 import { confirmDialog } from '@/lib/confirm/dialog';
 import { Copy, Mail, UserRound, KeyRound, ShieldCheck, RefreshCw } from 'lucide-react';
+import { accountLoadVerdict, type AccountView } from '@/lib/auth/accountLoad';
 
-type UserView = {
-  id: string;
-  email: string;
-  emailConfirmed: boolean;
-  displayName: string;
-};
+type UserView = AccountView;
 
 const field: React.CSSProperties = {
   width:'100%', boxSizing:'border-box', minHeight:44, borderRadius:10,
@@ -29,20 +25,34 @@ export default function AccountManagementCard() {
   const [pw2,setPw2]=useState('');
   const [busy,setBusy]=useState('');
   const [msg,setMsg]=useState('');
+  // 계정 정보를 읽다 생긴 일. `msg`와 따로 둔다 — 저장 성공 직후 다시 읽기가
+  // 실패해도 「변경했습니다」를 덮어쓰지 않게.
+  const [loadNote,setLoadNote]=useState('');
 
   const load=async()=>{
     const sb=getSupabaseClient();
     if(!sb){setMe(null);setMsg('인증 서비스를 사용할 수 없습니다.');return;}
-    const {data:{user}}=await sb.auth.getUser();
-    if(!user){setMe(null);return;}
-    const {data:profile}=await sb.from('profiles').select('display_name').eq('id',user.id).maybeSingle();
-    const v={
-      id:user.id,
-      email:user.email||'',
-      emailConfirmed:!!user.email_confirmed_at,
-      displayName:String((profile as any)?.display_name||user.user_metadata?.display_name||''),
-    };
-    setMe(v); setName(v.displayName); setEmail(v.email);
+    // **못 읽은 것을 「로그아웃」으로 그리지 않는다.** `getUser()`는 실패를
+    // 던지지 않고 `error`로 돌려준다 — 그것을 버리면 망이 잠깐 끊긴 순간
+    // 로그인한 사람에게 「로그인 / 회원가입」이 뜬다. 판정은 accountLoad 한 곳이다.
+    let verdict;
+    try{
+      const {data:userData,error:userError}=await sb.auth.getUser();
+      const user=userData?.user??null;
+      let profile:any=null, profileError:any=null;
+      if(user){
+        const r=await sb.from('profiles').select('display_name').eq('id',user.id).maybeSingle();
+        profile=r.data; profileError=r.error;
+      }
+      verdict=accountLoadVerdict({user,userError,profile,profileError});
+    }catch(e){
+      verdict=accountLoadVerdict({user:null,userError:e??new Error('unknown'),profile:null,profileError:null});
+    }
+    if(verdict.kind==='SIGNED_OUT'){setMe(null);setLoadNote('');return;}
+    // 확인하지 못했으면 **보던 계정을 그대로 둔다.**
+    if(verdict.kind==='UNREADABLE'){setLoadNote(verdict.message);return;}
+    const v=verdict.view;
+    setMe(v); setName(v.displayName); setEmail(v.email); setLoadNote(verdict.profileNote);
   };
 
   useEffect(()=>{void load();},[]);
@@ -54,6 +64,14 @@ export default function AccountManagementCard() {
     catch(e:any){setMsg(e?.message||'처리하지 못했습니다.');}
     finally{setBusy('');}
   };
+
+  if(!me&&loadNote){
+    return <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:14,padding:16}}>
+      <div style={{color:T.txt,fontWeight:800,fontSize:14,marginBottom:5}}>계정 관리</div>
+      <div style={{color:T.muted,fontSize:11,lineHeight:1.55,marginBottom:12}}>{loadNote}</div>
+      <button onClick={()=>void load()} style={{display:'flex',alignItems:'center',justifyContent:'center',gap:6,width:'100%',minHeight:44,border:0,borderRadius:10,background:T.acl,color:'#fff',fontWeight:800,fontSize:12,cursor:'pointer'}}><RefreshCw size={13}/>다시 읽기</button>
+    </div>;
+  }
 
   if(!me){
     return <div style={{background:T.card,border:`1px solid ${T.border}`,borderRadius:14,padding:16}}>
@@ -172,6 +190,7 @@ export default function AccountManagementCard() {
     </div>
 
     {msg&&<div style={{background:T.alt,borderRadius:9,padding:'9px 11px',color:T.sub,fontSize:10.5,lineHeight:1.5}}>{msg}</div>}
+    {loadNote&&<div style={{background:A(T.ylw,'10'),borderRadius:9,padding:'9px 11px',color:T.sub,fontSize:10.5,lineHeight:1.5}}>{loadNote}</div>}
     <button onClick={()=>void load()} disabled={!!busy} style={{alignSelf:'flex-start',border:0,background:'transparent',color:T.muted,fontSize:10,cursor:'pointer',display:'flex',alignItems:'center',gap:5}}><RefreshCw size={12}/>계정 정보 다시 읽기</button>
   </div>;
 }
