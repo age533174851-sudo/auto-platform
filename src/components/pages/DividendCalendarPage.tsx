@@ -7,6 +7,7 @@ import {
   BadgeDollarSign, Briefcase, CalendarDays, ListChecks, Pencil,
 } from 'lucide-react';
 import { T } from '@/lib/constants';
+import { SliderField } from '@/components/ui/SettingField';
 import { ErrorBoundary } from '@/components/pages/ErrorBoundary';
 import { formatKRW } from '@/lib/format';
 import {
@@ -24,6 +25,22 @@ const inp: React.CSSProperties = {
   color: T.txt, fontSize: 14, boxSizing: 'border-box',
 };
 
+// ── 수량 입력 기본값 ──
+// 배당은 보유 수량으로 수령액이 결정된다. 10주를 100주로 적으면 연 예상
+// 배당·DRIP 복리 그래프가 10배로 바뀌는데, 지금은 입력 칸이 그냥 숫자칸
+// 하나라 자릿수 하나 어긋나도 그대로 통과한다. SliderField는 범위 바깥
+// 값을 clamp 하므로, 흔한 보유 범위를 크게 넘어선 입력(예: 1,000,000주)은
+// 100,000주로 잘라서 들여놓고, 사용자가 숫자가 깎인 것을 바로 본다.
+//
+// base는 "흔한 시작값" 정도의 참고선이다 — 실제 보유 수량은 사용자가
+// 직접 적는다. min=0 은 **수정 폼에서 0을 적어 삭제하는 기존 경로**를
+// 유지하기 위해서다 (수정 모달에는 삭제 버튼이 따로 없다). max=100,000은
+// 소매 투자자 기준 보유량을 넉넉히 덮으면서(미국 ETF는 수만 주 보유도
+// 가능), 100만 단위 자릿수 오류는 걸러내는 선.
+const DIVIDEND_FORM_DEFAULTS = {
+  shares: { base: 10, min: 0, max: 100000, step: 1 },
+} as const;
+
 const USD_TO_KRW = 1375;
 const toKRW = (amount: number, currency: 'USD'|'KRW') => currency === 'USD' ? amount * USD_TO_KRW : amount;
 const daysUntil = (d: Date) => Math.ceil((d.getTime() - Date.now()) / 86400000);
@@ -33,9 +50,12 @@ function DividendInner({ currency = 'KRW' }: { currency?: string }) {
   const [holdings, setHoldings] = useState<DividendHolding[]>([]);
   const [filterMyOnly, setFilterMyOnly] = useState(true);
   const [editingSymbol, setEditingSymbol] = useState<string | null>(null);
-  const [draftShares, setDraftShares] = useState<string>('');
+  // NaN = "아직 안 적음". 0 으로 두면 숫자칸에 "0"이 보이고 추가 버튼이
+  // 깨어 있는 것처럼 읽힌다. NaN + Number.isFinite 로 걸러서 숫자칸이
+  // 비워진 채로 보이고, 저장 버튼도 꺼져 있게 한다.
+  const [draftShares, setDraftShares] = useState<number>(NaN);
   const [addSymbol, setAddSymbol] = useState('');
-  const [addShares, setAddShares] = useState('');
+  const [addShares, setAddShares] = useState<number>(NaN);
 
   useEffect(() => {
     try { setHoldings(loadDividendHoldings()); } catch (e) { console.error('[div] load', e); setHoldings([]); }
@@ -69,24 +89,22 @@ function DividendInner({ currency = 'KRW' }: { currency?: string }) {
   }, [holdings]);
 
   const addHolding = () => {
-    if (!addSymbol.trim() || !addShares.trim()) return;
+    if (!addSymbol.trim()) return;
+    if (!Number.isFinite(addShares) || addShares <= 0) { notifyError('수량을 정확히 입력하세요.'); return; }
     const s = addSymbol.toUpperCase().trim();
-    const n = Number(addShares);
     if (!DIVIDEND_UNIVERSE.find(d => d.symbol === s)) {
       notifyError(`${s}는 배당 데이터베이스에 없는 종목입니다.`);
       return;
     }
-    if (!isFinite(n) || n <= 0) { notifyError('수량을 정확히 입력하세요.'); return; }
-    persist([...holdings.filter(h => h.symbol !== s), { symbol: s, shares: n }]);
-    setAddSymbol(''); setAddShares('');
+    persist([...holdings.filter(h => h.symbol !== s), { symbol: s, shares: addShares }]);
+    setAddSymbol(''); setAddShares(NaN);
   };
 
   const updateHolding = (symbol: string) => {
-    const n = Number(draftShares);
-    if (!isFinite(n) || n < 0) return;
-    if (n === 0) persist(holdings.filter(h => h.symbol !== symbol));
-    else persist(holdings.map(h => h.symbol === symbol ? { ...h, shares: n } : h));
-    setEditingSymbol(null); setDraftShares('');
+    if (!Number.isFinite(draftShares) || draftShares < 0) return;
+    if (draftShares === 0) persist(holdings.filter(h => h.symbol !== symbol));
+    else persist(holdings.map(h => h.symbol === symbol ? { ...h, shares: draftShares } : h));
+    setEditingSymbol(null); setDraftShares(NaN);
   };
 
   return (
@@ -193,11 +211,26 @@ function DividendInner({ currency = 'KRW' }: { currency?: string }) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: SP.sm + 2 }}>
           <div style={cardStyle()}>
             <div style={F.section}>＋ 보유 종목 추가/수정</div>
-            <div style={{ display: 'flex', gap: 6, marginTop: SP.sm }}>
-              <input value={addSymbol} onChange={e => setAddSymbol(e.target.value)} placeholder="심볼 (예: SCHD)" style={{ ...inp, flex: 2 }} />
-              <input type="number" value={addShares} onChange={e => setAddShares(e.target.value)} placeholder="수량" style={{ ...inp, flex: 1 }} />
-              <button onClick={addHolding} style={buttonStyle('primary')}>저장</button>
+            {/* 심볼 — 종목 이름은 자유 입력 */}
+            <div style={{ marginTop: SP.sm }}>
+              <input value={addSymbol} onChange={e => setAddSymbol(e.target.value)} placeholder="심볼 (예: SCHD)" style={inp} />
             </div>
+            {/* 수량 — 자릿수 하나 어긋나면 배당·DRIP 그래프가 10배로 바뀐다.
+                SliderField가 범위 바깥 입력을 clamp 하므로, 100,000주를 넘기면 눈에 띄게 잘린다. */}
+            <div style={{ marginTop: SP.sm }}>
+              <SliderField
+                label="수량"
+                unit="주"
+                value={addShares}
+                base={DIVIDEND_FORM_DEFAULTS.shares.base}
+                min={DIVIDEND_FORM_DEFAULTS.shares.min}
+                max={DIVIDEND_FORM_DEFAULTS.shares.max}
+                step={DIVIDEND_FORM_DEFAULTS.shares.step}
+                onChange={setAddShares}
+                hint="자릿수 하나 어긋나면 연 배당·DRIP 복리 그래프가 10배로 바뀐다. 10만 주를 넘는 입력은 clamp 된다."
+              />
+            </div>
+            <button onClick={addHolding} style={{ ...buttonStyle('primary'), width: '100%', marginTop: SP.sm }}>저장</button>
             <div style={{ ...F.muted, marginTop: 6 }}>지원 종목 탭에서 사용 가능한 심볼 확인</div>
           </div>
 
@@ -218,7 +251,7 @@ function DividendInner({ currency = 'KRW' }: { currency?: string }) {
                       {est.shares}주 보유 · {FREQ_LABEL[est.frequency]} · {est.yieldPct.toFixed(1)}%
                     </div>
                   </div>
-                  <button onClick={() => { setEditingSymbol(est.symbol); setDraftShares(String(est.shares)); }}
+                  <button onClick={() => { setEditingSymbol(est.symbol); setDraftShares(est.shares); }}
                     style={{ ...buttonStyle('ghost', 'sm'), gap: 4 }}>
                     <Pencil size={13} strokeWidth={IC_STROKE} /> 수정
                   </button>
@@ -228,10 +261,24 @@ function DividendInner({ currency = 'KRW' }: { currency?: string }) {
                   <span style={{ ...F.numM, color: T.grn }}>{formatKRW(toKRW(est.annualDividend, est.currency))}</span>
                 </div>
                 {editingSymbol === est.symbol && (
-                  <div style={{ marginTop: 8, padding: SP.sm, background: T.alt, borderRadius: R.md, display: 'flex', gap: 6 }}>
-                    <input type="number" value={draftShares} onChange={e => setDraftShares(e.target.value)} style={{ ...inp, flex: 1 }} autoFocus />
-                    <button onClick={() => updateHolding(est.symbol)} style={buttonStyle('primary')}>확인</button>
-                    <button onClick={() => { setEditingSymbol(null); setDraftShares(''); }} style={buttonStyle('ghost')}>취소</button>
+                  <div style={{ marginTop: 8, padding: SP.sm, background: T.alt, borderRadius: R.md }}>
+                    {/* 수정도 추가와 같은 clamp 범위. 0을 적으면 종목 삭제(이 폼에
+                        삭제 버튼이 따로 없기 때문에 min=0 을 둔다). */}
+                    <SliderField
+                      label="수량"
+                      unit="주"
+                      value={draftShares}
+                      base={est.shares}
+                      min={DIVIDEND_FORM_DEFAULTS.shares.min}
+                      max={DIVIDEND_FORM_DEFAULTS.shares.max}
+                      step={DIVIDEND_FORM_DEFAULTS.shares.step}
+                      onChange={setDraftShares}
+                      hint="0을 적고 확인하면 이 종목을 삭제합니다."
+                    />
+                    <div style={{ display: 'flex', gap: 6, marginTop: SP.sm }}>
+                      <button onClick={() => updateHolding(est.symbol)} style={{ ...buttonStyle('primary'), flex: 1 }}>확인</button>
+                      <button onClick={() => { setEditingSymbol(null); setDraftShares(NaN); }} style={{ ...buttonStyle('ghost'), flex: 1 }}>취소</button>
+                    </div>
                   </div>
                 )}
               </div>
