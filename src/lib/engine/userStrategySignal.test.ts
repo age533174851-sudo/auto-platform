@@ -22,6 +22,7 @@ import { entrySignal, ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL } from './entrySignal
 import { planEntry, DEFAULT_RUNNER } from './paperRunner';
 import { readBotUserStrategy, parsePaperAutomationControl } from './paperAutomation';
 import type { Bar } from '../risk/bars';
+import { conditionShape, conditionReadable } from '../strategies/conditionShape';
 
 // ── 고정구 ───────────────────────────────────────────────────
 // 난수를 안 쓴다. 돌 때마다 다른 수가 나오면 빨간 줄을 재현할 수 없다.
@@ -609,5 +610,152 @@ export function runUserStrategySignalTests() {
       if (ok.takeProfit !== 105) bad.push(`대조군 익절이 105 가 아니다: ${ok.takeProfit}`);
     }
     assert(bad.length === 0, bad.join('\n  '));
+  });
+
+  // ── 조건 줄의 **모양** — 평가기가 예외를 던지던 자리 ────────────
+  //
+  // `evaluateCondition` 의 첫 줄은 `const { indicator, value } = cond;` 다.
+  // `conditions` 에 `null` 이 한 줄 있으면 거기서 TypeError 가 난다.
+  // 이 함수에는 try/catch 가 없으므로 그 예외는 그대로 올라가 **그 회차가
+  // 통째로 죽는다** — 같은 tick 의 다른 봇 진입·청산도 같이 멈춘다.
+  //
+  // 기준 SHA `b1032e91` 코드에 직접 돌려 본 값:
+  //   userStrategySignal({ conditions: [null], ... })
+  //     -> TypeError: Cannot destructure property 'indicator' of 'cond' as it is null
+  test('★ 조건 줄이 조건의 모양이 아니면 — 예외가 아니라 쉰다', () => {
+    const bad: string[] = [];
+    for (const [label, conditions] of [
+      ['null 한 줄',     [null]],
+      ['undefined 한 줄', [undefined]],
+      ['문자열 한 줄',     ['RSI > 30']],
+      ['숫자 한 줄',      [42]],
+      ['참/거짓 한 줄',    [true]],
+      ['중첩 배열 한 줄',   [[]]],
+    ] as Array<[string, unknown[]]>) {
+      let v: any;
+      try {
+        v = userStrategySignal({ spec: buyRsi({ conditions }), bars: BARS, markPrice: PRICE });
+      } catch (e: any) {
+        bad.push(`${label}: 예외가 올라왔다 — ${e?.message}`);
+        continue;
+      }
+      if (v.side !== null) bad.push(`${label}: side 가 ${v.side} 다 — 들어가면 안 된다`);
+      if (!/조건의 모양이 아닙니다/.test(v.reason)) bad.push(`${label}: 사유가 모양을 말하지 않는다 — ${v.reason}`);
+      if (v.stopPrice !== undefined) bad.push(`${label}: 들어가지 않는데 손절가를 냈다 — ${v.stopPrice}`);
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
+  // **못 읽은 줄을 빼고 남은 줄로 판정하면 안 된다.** 그러면 조건 2개짜리
+  // 전략이 1개만 맞아도 들어간다 — 사용자가 적은 진입조건을 시스템이
+  // 지우는 것이다(`CLAUDE.md`).
+  test('★ 못 읽은 줄을 빼고 남은 줄로 통과시키지 않는다', () => {
+    const v = userStrategySignal({
+      spec: buyRsi({ conditions: [{ indicator: 'RSI', operator: '>=', value: 50 }, null] }),
+      bars: BARS, markPrice: PRICE,
+    });
+    assert(v.side === null, `조건 2줄 중 1줄을 못 읽었는데 ${v.side} 로 들어갔다 — ${v.reason}`);
+    assert(/2번째/.test(v.reason), `몇 번째 줄인지 말하지 않는다 — ${v.reason}`);
+    // 같은 전략에서 그 줄만 제대로 들어 있으면 **들어간다** — 관문이
+    // 전부를 막은 것이 아니다.
+    const ok = userStrategySignal({
+      spec: buyRsi({ conditions: [{ indicator: 'RSI', operator: '>=', value: 50 }] }),
+      bars: BARS, markPrice: PRICE,
+    });
+    assert(ok.side === 'LONG', `대조군이 막혔다 — ${ok.reason}`);
+  });
+
+  // 모양 판정은 **모양만** 본다. 지표·연산자를 아는지는 평가기의 일이다 —
+  // 그 판정을 모양 쪽에 또 적으면 둘이 갈린다. 빈 객체는 모양이 맞으므로
+  // 그대로 평가기로 가고, 거기서 "모르는 조건"이 된다.
+  test('★ 빈 객체는 모양 관문이 막지 않는다 — 평가기의 UNSUPPORTED 로 간다', () => {
+    const v = userStrategySignal({ spec: buyRsi({ conditions: [{}] }), bars: BARS, markPrice: PRICE });
+    assert(v.side === null, `빈 조건으로 들어갔다 — ${v.reason}`);
+    assert(!/조건의 모양이 아닙니다/.test(v.reason),
+      `모양 관문이 평가기의 일까지 했다 — ${v.reason}`);
+    assert(/걸리지 않습니다/.test(v.reason), `평가기 경로로 가지 않았다 — ${v.reason}`);
+  });
+
+  test('★ conditionShape — 자리는 1 부터 세고, 목록이 아니면 읽지 못한 것이다', () => {
+    const bad: string[] = [];
+    const a = conditionShape([{ indicator: 'RSI' }, null, 'x']);
+    if (a.readOk) bad.push('못 읽은 줄이 둘인데 readOk 가 true 다');
+    if (a.unreadableAt.join(',') !== '2,3') bad.push(`자리가 2,3 이 아니다: ${a.unreadableAt.join(',')}`);
+    if (a.total !== 3) bad.push(`total 이 3 이 아니다: ${a.total}`);
+
+    const b = conditionShape([{ indicator: 'RSI' }]);
+    if (!b.readOk) bad.push(`전부 객체인데 readOk 가 false 다 — ${b.why}`);
+    if (b.why !== '') bad.push(`읽혔는데 사유가 있다 — ${b.why}`);
+
+    // 빈 목록은 **모양 문제가 아니다** — 호출부가 각자의 문장으로 막는다.
+    if (!conditionShape([]).readOk) bad.push('빈 목록을 모양 문제로 막았다');
+
+    for (const notList of [null, undefined, 'x', 42, {}] as unknown[]) {
+      if (conditionShape(notList as any).readOk) bad.push(`목록이 아닌데 통과했다: ${String(notList)}`);
+    }
+    if (!conditionReadable({})) bad.push('빈 객체를 모양 불량으로 읽었다');
+    if (conditionReadable([])) bad.push('배열을 조건 한 줄로 읽었다');
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
+  // ── 경로가 둘이다 — 화면 평가기도 **같은 함수**로 막는다 ──────────
+  //
+  // `/api/autotrade/tick` 의 `conditions` 는 요청 본문이다. 같은 `null`
+  // 한 줄이면 `evaluateAll` 이 예외를 던지고 라우트는 **500** 이 된다
+  // (기준 SHA `b1032e91` 에서 실제 핸들러를 불러 확인: TypeError 가
+  // 핸들러 밖으로 나갔다). 화면에는 "평가 실패 (status 500)" 만 남는다.
+  //
+  // 판정을 여기 또 적지 않는다 — 봇과 화면이 **같은 `conditionShape`** 를
+  // 쓰는지 이 시험이 본다.
+  test('★ 화면 평가기도 같은 관문으로 막는다 — 500 이 아니라 400', async () => {
+    const candlesPath = require.resolve('../marketCandles');
+    const routePath   = require.resolve('../../app/api/autotrade/tick/route');
+    const prevCandles = require.cache[candlesPath];
+    const prevRoute   = require.cache[routePath];
+    try {
+      const real = require(candlesPath);
+      const closes: number[] = [], volumes: number[] = [], highs: number[] = [], lows: number[] = [];
+      let p = 100;
+      for (let i = 0; i < 150; i++) { p *= 1.002; closes.push(p); volumes.push(1000 + i); highs.push(p * 1.001); lows.push(p * 0.998); }
+      require.cache[candlesPath] = {
+        ...(prevCandles as any),
+        exports: { ...real, fetchCandles: async () => ({ closes, volumes, highs, lows }) },
+      } as any;
+      delete require.cache[routePath];
+      const { POST } = require(routePath);
+
+      const hit = async (conditions: unknown) => {
+        const res = await POST(new Request('http://t/api/autotrade/tick', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ asset: 'BTC', market: 'crypto', timeframe: '1h', conditions }),
+        }) as any);
+        return { status: res.status, body: await res.json() };
+      };
+
+      const bad: string[] = [];
+      for (const [label, conditions] of [
+        ['null 한 줄',   [null]],
+        ['문자열 한 줄',   ['RSI > 30']],
+        ['정상 + null',  [{ indicator: 'RSI', operator: '>', value: 30 }, null]],
+      ] as Array<[string, unknown[]]>) {
+        let r: { status: number; body: any };
+        try { r = await hit(conditions); }
+        catch (e: any) { bad.push(`${label}: 예외가 핸들러 밖으로 나갔다 (500) — ${e?.message}`); continue; }
+        if (r.status !== 400) bad.push(`${label}: status 가 ${r.status} 다`);
+        if (r.body?.error !== 'unreadable_condition') bad.push(`${label}: error 가 ${r.body?.error} 다`);
+        if (!r.body?.message) bad.push(`${label}: 화면에 보여 줄 message 가 없다`);
+      }
+
+      // 대조군 — 읽히는 조건은 그대로 평가된다. 관문이 전부를 막은 것이 아니다.
+      const ok = await hit([{ indicator: 'RSI', operator: '>', value: 30 }]);
+      if (ok.status !== 200) bad.push(`대조군이 막혔다 — status ${ok.status} ${JSON.stringify(ok.body).slice(0, 120)}`);
+      if (ok.status === 200 && typeof ok.body?.evaluation?.allPass !== 'boolean') {
+        bad.push('대조군 응답에 evaluation 이 없다');
+      }
+      assert(bad.length === 0, bad.join('\n  '));
+    } finally {
+      if (prevCandles) require.cache[candlesPath] = prevCandles; else delete require.cache[candlesPath];
+      if (prevRoute)   require.cache[routePath]   = prevRoute;   else delete require.cache[routePath];
+    }
   });
 }
