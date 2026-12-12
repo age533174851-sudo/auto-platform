@@ -10,50 +10,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import type { UserStrategy } from '@/lib/strategies/types';
+// ★ **줄 ↔ 전략 판정을 이 파일에 복제하지 않는다.** 아래 두 함수가
+//   예전에 이 파일에 사본으로 있었고, 그 사본만 시각을 지어냈다
+//   (`syncPlan.ts` 의 두 주석에 실측값이 있다).
+import { rowToStrategy, toRow } from '@/lib/strategies/syncPlan';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
-
-function rowToStrategy(row: any): UserStrategy {
-  return {
-    id:         row.id,
-    name:       row.name || '',
-    asset:      row.asset || '',
-    market:     row.market || 'crypto',
-    timeframe:  row.timeframe || '1h',
-    mode:       row.mode || 'paper',
-    action:     row.action || 'buy',
-    conditions: Array.isArray(row.conditions) ? row.conditions : [],
-    order:      row.order_spec || { type: 'market', amount: 0, currency: 'KRW' },
-    risk:       row.risk || { takeProfitPct: 0, stopLossPct: 0 },
-    enabled:    !!row.enabled,
-    source:     row.source || 'manual',
-    prompt:     row.prompt || undefined,
-    createdAt:  row.created_at ? new Date(row.created_at).getTime() : Date.now(),
-    updatedAt:  row.updated_at ? new Date(row.updated_at).getTime() : Date.now(),
-  };
-}
-
-function strategyToRow(s: UserStrategy, uid: string) {
-  return {
-    id:         s.id,
-    user_id:    uid,
-    name:       s.name,
-    asset:      s.asset,
-    market:     s.market,
-    timeframe:  s.timeframe,
-    mode:       s.mode,
-    action:     s.action,
-    conditions: s.conditions,
-    order_spec: s.order,
-    risk:       s.risk,
-    enabled:    !!s.enabled,
-    source:     s.source || 'manual',
-    prompt:     s.prompt || null,
-    created_at: new Date(s.createdAt).toISOString(),
-    updated_at: new Date(s.updatedAt).toISOString(),
-  };
-}
 
 // ── GET (pull) ────────────────────────────────────────────
 export async function GET(req: NextRequest) {
@@ -72,10 +35,25 @@ export async function GET(req: NextRequest) {
 
   if (error) return NextResponse.json({ strategies: [], synced: false, error: error.message }, { status: 500 });
 
+  const rows = data || [];
+  const mapped = rows.map(rowToStrategy);
+  // ★ **못 읽은 줄을 조용히 빼지 않는다.** 빼고 count 만 줄이면 화면은
+  //   "이게 전부"라고 그리고, 사용자는 없다고 새로 만든다 — 그러면 같은
+  //   전략이 둘이 되고 둘 다 켜지면 같은 신호에 주문이 두 번 나간다.
+  const strategies = mapped.filter((s): s is NonNullable<typeof s> => s !== null);
+  const unidentified = mapped.length - strategies.length;
+
   return NextResponse.json({
-    strategies: (data || []).map(rowToStrategy),
+    strategies,
     synced: true,
-    count: (data || []).length,
+    count: strategies.length,
+    // 서버가 돌려준 줄 수. `count` 와 다르면 식별하지 못한 줄이 있다
+    rowCount: rows.length,
+    unidentified,
+    ...(unidentified > 0 ? {
+      warning: `id 를 읽지 못한 전략 ${unidentified}개를 목록에서 뺐습니다 —`
+        + ' 지워진 것이 아닙니다. 없다고 새로 만들면 나중에 같은 전략이 둘이 됩니다',
+    } : {}),
   }, { headers: { 'Cache-Control': 'no-store' } });
 }
 
@@ -105,7 +83,28 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'too_many_strategies (max 50)' }, { status: 400 });
     }
 
-    const rows = strategies.map(s => strategyToRow(s, uid));
+    // ★ **못 읽은 시각으로는 줄을 만들지 않는다.** 예전 사본은 여기서
+    //   `new Date(s.updatedAt).toISOString()` 을 불러, 전략 하나가
+    //   `undefined`·`NaN`·`'not-a-date'`·`{}` 중 하나면 **RangeError 로
+    //   batch 전체가 설명 없는 500** 이 됐고, `null` 이면 **1970 이 DB 에
+    //   적혀 그 전략이 이후 모든 충돌에서 졌다** (실측: `syncPlan.ts` 주석).
+    //
+    //   조용히 건너뛰지 않고 **어느 전략인지 말하고 거절한다** — 아래
+    //   주인 확인과 같은 방식이다. 조용히 빼면 사용자는 저장된 줄 안다.
+    const built = strategies.map(s => toRow(s, uid));
+    const unwritable = built
+      .map((b, idx) => ('bad' in b ? { id: String(strategies[idx]?.id ?? ''), reason: b.bad } : null))
+      .filter((x): x is { id: string; reason: string } => x !== null);
+    if (unwritable.length > 0) {
+      return NextResponse.json({
+        error: 'unreadable_strategy_time', synced: false,
+        ids: unwritable.map(u => u.id),
+        reasons: unwritable.map(u => u.reason),
+        reason: `시각이나 모양을 읽지 못한 전략 ${unwritable.length}개가 있어 저장하지 않았습니다`
+          + ' — 모르는 값을 1970 으로 적으면 그 전략은 이후 모든 동기화에서 집니다',
+      }, { status: 409 });
+    }
+    const rows = built.map(b => (b as { row: Record<string, unknown> }).row);
 
     // ── 남의 줄을 덮어쓰지 못하게 막는다 ──
     //
