@@ -29,6 +29,12 @@ import { readUserWallets } from '@/lib/portfolio/walletRead';
 import { bucketsOf, totalAcrossEnvs, accountWalletsOf } from '@/lib/portfolio/walletOverview';
 import { snapshotFreshness } from '@/lib/portfolio/snapshotBucket';
 import { equityPerformanceOf, elapsedText, newestFirstToAsc, latestTakenMs, type EquitySnapshot } from '@/lib/portfolio/performance';
+// **「오늘」의 시작은 UTC 0시 한 곳에서 정한다.** `/api/paper/account`의
+// 모의 오늘 손익과 일일 손실 한도가 같은 경계를 쓴다. 예전 이 파일은
+// `setHours(0,0,0,0)` — **서버 시간대** 0시였다. 서버가 UTC가 아닌 곳에서
+// 돌면 같은 스냅샷으로 지갑 화면과 모의투자 화면의 「오늘 손익」이 달랐고,
+// 장부(UTC로 쌓이는 거래소 income)와 다른 하루를 대조했다.
+import { utcDayStart } from '@/lib/risk/dailyLoss';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -162,8 +168,8 @@ export async function GET(req: NextRequest) {
   // 질의를 한 번 더 하지 않는다.
   const paperToday = (() => {
     const series = Array.isArray(rawSnapshots?.MOCK) ? rawSnapshots.MOCK : [];
-    const d = new Date(); d.setHours(0, 0, 0, 0);
-    const first = series.find((r: any) => Number(r?.takenAt) >= d.getTime() && r?.totalEquity != null);
+    const dayStartMs = utcDayStart(nowMs);
+    const first = series.find((r: any) => Number(r?.takenAt) >= dayStartMs && r?.totalEquity != null);
     const base = first == null ? null : Number((first as any).totalEquity);
     return paperTodayPnl({
       totalEquity: paper?.equity?.totalEquity ?? null,
@@ -191,8 +197,7 @@ export async function GET(req: NextRequest) {
   try {
     const { ledgerTotals, tradingPnlOf } = await import('@/lib/ledger/ledgerEvent');
     const { ledgerWindowOf } = await import('@/lib/ledger/coverageWindow');
-    const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
-    const fromMs = dayStart.getTime();
+    const fromMs = utcDayStart(nowMs);
 
     for (const e of ['LIVE', 'TESTNET'] as const) {
       // **못 읽은 것을 빈 배열로 두지 않는다.** null이면 판정이
