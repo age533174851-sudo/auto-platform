@@ -22,6 +22,8 @@
 //   총자산 → 오늘 손익 → 그래프 → 빠른 액션 → 자산 배분 → 보유자산
 //
 // 매일 보는 것이 위다. 진단에 가까운 것일수록 아래로 내린다.
+import { numOrNull } from '@/lib/ui/display';
+
 import React, { useEffect, useState } from 'react';
 import { T } from '@/lib/constants';
 import { A } from '@/lib/theme/colors';
@@ -73,11 +75,10 @@ type Currency = typeof CURRENCIES[number];
  * 0은 "없다"이고 못 읽은 것은 "모른다"다 — 지갑에서 그 둘을 섞으면
  * 사용자는 자산이 사라졌다고 읽는다.
  */
-const numOrNull = (v: any): number | null => {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-};
+// 수 읽기는 **정본 하나**를 쓴다 (`@/lib/ui/display` 의 `numOrNull`).
+// 예전 이 자리에는 같은 로직을 베낀 사본이 있었다. 동작은 같았지만, 정본이
+// 고쳐질 때 이 화면만 옛 규칙으로 남는다 — 지갑 화면은 `' '` 를 **0** 으로
+// 읽어 못 읽은 잔고를 "사용 가능 0 · OK" 로 적고 있었다.
 
 export default function WalletPage() {
   const [env, setEnv] = useState<WalletEnv>('LIVE');
