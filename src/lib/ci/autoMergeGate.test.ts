@@ -276,6 +276,45 @@ export function runAutoMergeGateTests() {
     }
   });
 
+  test('필수 verify의 skipped·neutral은 성공이 아니다', () => {
+    for (const conclusion of ['skipped', 'neutral']) {
+      const pr = good({ checks: [{ name: 'verify', status: 'completed', conclusion, headSha: 'abc1234def5678' }] });
+      const v = autoMergeGate(pr); eq(v.merge, false); eq(v.code, 'CHECKS_FAILED');
+      eq(autoMergeTechnicalGate(pr).merge, false);
+    }
+  });
+  const mutationChecks = () => [
+    ...good().checks,
+    ...Array.from({ length: 8 }, (_, i) => ({ name: `100X 전수 변이 shard ${i}/8`, status: 'completed', conclusion: 'success', headSha: 'abc1234def5678' })),
+  ];
+  test('샤드가 모두 성공해도 전수 합산 검사가 아직 없으면 기다린다', () => {
+    const v = autoMergeGate(good({ checks: mutationChecks() }));
+    eq(v.merge, false); eq(v.code, 'REQUIRED_CHECK_MISSING');
+    assert(v.reason.includes('100X 전수 합산'), v.reason);
+  });
+  test('이전 SHA의 합산 성공은 현재 샤드의 완료 증거가 아니다', () => {
+    const v = autoMergeGate(good({ checks: [...mutationChecks(),
+      { name: '100X 전수 합산 · 누락 0 증명', status: 'completed', conclusion: 'success', headSha: 'old-sha' }] }));
+    eq(v.merge, false); eq(v.code, 'REQUIRED_CHECK_MISSING');
+  });
+  test('전수 합산은 완료 success만 인정하고 pending·skip·neutral·failure를 합치지 않는다', () => {
+    for (const conclusion of ['skipped', 'neutral', 'failure']) {
+      const v = autoMergeGate(good({ checks: [...mutationChecks(),
+        { name: '100X 전수 합산 · 누락 0 증명', status: 'completed', conclusion, headSha: 'abc1234def5678' }] }));
+      eq(v.merge, false); eq(v.code, 'CHECKS_FAILED');
+    }
+    const v = autoMergeGate(good({ checks: [...mutationChecks(),
+      { name: '100X 전수 합산 · 누락 0 증명', status: 'in_progress', conclusion: null, headSha: 'abc1234def5678' }] }));
+    eq(v.merge, false); eq(v.code, 'CHECKS_PENDING');
+  });
+  test('샤드가 발생한 현재 HEAD의 합산 success와 선택 검사 skip은 통과한다', () => {
+    const v = autoMergeGate(good({ checks: [...mutationChecks(),
+      { name: '100X 전수 합산 · 누락 0 증명', status: 'completed', conclusion: 'success', headSha: 'abc1234def5678' },
+      { name: 'Supabase Preview', status: 'completed', conclusion: 'skipped', headSha: 'abc1234def5678' }] }));
+    eq(v.merge, true, v.reason);
+    eq(autoMergeGate(good()).merge, true, '100X 경로 필터 밖 변경에 합산을 요구하지 않는다');
+  });
+
   console.log('[자동 머지 — 리뷰]');
 
   test('변경 요청이 있으면 안 합친다', () => {

@@ -141,7 +141,7 @@ export interface GateVerdict {
 const BAD_CONCLUSIONS = new Set([
   'failure', 'cancelled', 'timed_out', 'action_required', 'stale', 'startup_failure',
 ]);
-/** 통과로 볼 수 있는 결론. neutral·skipped는 '안 돌았지만 막지 않는다'는 뜻이다 */
+/** 선택 검사에서 막지 않는 결론. 필수 검사는 success만 인정한다. */
 const OK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 
 /**
@@ -287,13 +287,26 @@ export function autoMergeTechnicalGate(pr: PrFacts): GateVerdict {
   // (PR #119에서 실제로 났다), 그때는 '있는 것이 다 초록'이 되어 통과한다.
   //
   // 이름으로 확인한다. 없으면 못 돈 것이고, **확인하지 못한 것은 통과가 아니다.**
-  const absent = REQUIRED_CHECKS.filter(
+  // 샤드 완료 이벤트와 합산 check-run 생성 사이에도 병합하지 않는다.
+  // 100X 경로 필터 밖 변경에는 존재하지 않는 검사를 요구하지 않는다.
+  const required = mine.some(c => c.name.startsWith('100X 전수 변이 shard '))
+    ? [...REQUIRED_CHECKS, '100X 전수 합산 · 누락 0 증명'] : REQUIRED_CHECKS;
+  const absent = required.filter(
     name => !mine.some(c => c.name === name));
   if (absent.length > 0) {
     return {
       merge: false, code: 'REQUIRED_CHECK_MISSING', details: d,
       reason: `이 커밋(${pr.headSha.slice(0, 7)})에서 필수 검사가 돌지 않았습니다: ${absent.join(' · ')} — `
             + '다른 검사가 초록이어도 합치지 않습니다. 워크플로를 다시 돌린 뒤에 판단합니다',
+    };
+  }
+
+  const requiredNotSuccessful = mine.filter(c => required.includes(c.name)
+    && c.status === 'completed' && c.conclusion !== 'success');
+  if (requiredNotSuccessful.length > 0) {
+    return {
+      merge: false, code: 'CHECKS_FAILED', details: d,
+      reason: `필수 검사가 성공으로 끝나지 않았습니다: ${requiredNotSuccessful.map(c => `${c.name}(${c.conclusion})`).join(' · ')}`,
     };
   }
 
