@@ -85,10 +85,33 @@ export async function GET(req: NextRequest) {
     }
 
     const rows = Array.isArray(usage) ? usage : [];
-    const platformCredits = rows.filter(r => !r.used_own_key).reduce((a, r) => a + (Number(r.credits) || 0), 0);
+
+    // **줄은 읽혔는데 칸을 못 읽은 경우도 "안 썼다"가 아니다.**
+    //
+    // 예전에는 `Number(r.credits) || 0` 으로 더했다. `Number(null)` ·
+    // `Number('')` · `Number([])` 가 모두 0 이라, `credits` 칸 하나가
+    // 깨진 날에는 그 줄이 조용히 0 으로 세어져 화면의 「오늘 사용 n ·
+    // 잔여 m」이 실제보다 적게·많게 그려졌다. 조회 실패는 위에서 이미
+    // 막았지만 이쪽은 열려 있었다.
+    //
+    // 칸을 읽는 판정은 `@/lib/ai/gateway` 의 `creditOf` 가 정본이다 —
+    // 할당량을 세는 `checkQuota` 바로 옆에 둔다. 관문을 두 곳에 두면
+    // 언젠가 갈린다.
+    const { creditOf, PLAN_QUOTAS } = await import('@/lib/ai/gateway');
+    let platformCredits = 0;
+    for (const r of rows) {
+      if (r.used_own_key) continue;          // 개인 키 호출은 플랫폼 크레딧이 아니다
+      const c = creditOf(r.credits);
+      if (c == null) {
+        return NextResponse.json({
+          ok: false, error: 'usage_unreadable',
+          message: '오늘 사용량을 읽지 못했습니다 — 사용량이 0이라는 뜻이 아닙니다',
+        }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+      }
+      platformCredits += c;
+    }
     const cacheHits = rows.filter(r => r.cache_hit).length;
 
-    const { PLAN_QUOTAS } = await import('@/lib/ai/gateway');
     const hasOwnKey = Array.isArray(keys) && keys.some(k => k.active);
     const plan = hasOwnKey ? 'byok' : 'free';
     const quota = PLAN_QUOTAS[plan as keyof typeof PLAN_QUOTAS];
