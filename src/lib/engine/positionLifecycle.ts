@@ -36,7 +36,7 @@
 // '없다'가 아니라 '모른다'이고, 모르는 상태에서의 신규 진입은
 // 위 두 사고를 그대로 재현한다.
 
-import type { CloseVerdict } from './closeEvidence';
+import { positionAmountOrNull, type CloseVerdict } from './closeEvidence';
 
 /**
  * 지금 거래소에 열려 있는 포지션.
@@ -84,20 +84,36 @@ export function openPositionOf(res: any, symbol: string): OpenPosition {
   }
 
   const want = norm(symbol);
+  if (typeof symbol !== 'string' || want === '') {
+    return { ok: false, found: false, qty: null, side: null,
+      error: '조회할 종목을 읽지 못했습니다 — 포지션 없음을 확인하지 못했습니다' };
+  }
+  let unreadableRows = 0;
   for (const p of list) {
-    if (norm(p?.symbol ?? p?.contract) !== want) continue;
+    const rowSymbol = p?.symbol ?? p?.contract;
+    // Binance 어댑터가 종목 미상 행을 보존한다. 버리면 그 행이 조회한
+    // 포지션일 가능성을 잃고 신규 진입·고아 보호 정리를 열게 된다.
+    if (typeof rowSymbol !== 'string' || norm(rowSymbol) === '') {
+      unreadableRows++;
+      continue;
+    }
+    if (norm(rowSymbol) !== want) continue;
 
     const raw = p?.positionAmt ?? p?.amount ?? p?.size ?? p?.qty;
-    const n = Number(raw);
+    const n = positionAmountOrNull(raw);
 
     // **줄이 있는데 수량을 못 읽으면 '있다 · 모른다'다.** 0으로 보면
     // 없는 것이 되고, 그 위에서 신규 진입이 나간다.
-    if (!Number.isFinite(n)) {
+    if (n == null) {
       return { ok: true, found: true, qty: null, side: sideOf(p, null), error: null };
     }
     if (Math.abs(n) <= 0) continue;   // 0짜리 줄은 포지션이 아니다
 
     return { ok: true, found: true, qty: Math.abs(n), side: sideOf(p, n), error: null };
+  }
+  if (unreadableRows > 0) {
+    return { ok: false, found: false, qty: null, side: null,
+      error: `종목을 읽지 못한 포지션 행이 ${unreadableRows}개 있습니다 — ${want} 보유가 없음을 확인하지 못했습니다` };
   }
   return { ok: true, found: false, qty: 0, side: null, error: null };
 }
