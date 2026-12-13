@@ -35,6 +35,12 @@
 //  · **사용자가 적은 손절·익절을 낮추지 않는다.** 없으면 대신 정해 주지
 //    않고 들어가지 않는다
 import type { StrategyCondition } from '@/lib/strategies/types';
+// **상대 경로로 부른다.** `scripts/test-paper-runtime.mjs` 는 이 모듈을
+// 웹팩 없이 `require.extensions['.ts']` 로 직접 읽는다 — 거기서는 `@/`
+// 별칭이 풀리지 않아 `MODULE_NOT_FOUND` 로 **그 시험 전체가 죽는다**
+// (실행으로 확인). 위의 `@/lib/strategies/types` 는 타입 전용이라
+// 컴파일에서 지워지므로 그 경로를 타지 않는다.
+import { conditionShape } from '../strategies/conditionShape';
 import type { Bar } from '../risk/bars';
 import { snapshotFromCandles, evaluateAll } from '../autotrade/engine';
 
@@ -170,6 +176,21 @@ export function userStrategySignal(i: {
   if (!conditions || conditions.length === 0) {
     // 조건 없는 전략은 통과가 아니다. **빈 조건을 "전부 충족"으로 읽지 않는다.**
     return { side: null, reason: `'${name}' 에 조건이 하나도 없습니다 — 영원히 걸리지 않습니다` };
+  }
+
+  // ★ 조건 줄의 **모양**을 평가기보다 먼저 본다.
+  //
+  // `conditions` 는 `bot_settings` 의 jsonb 에서 온다 — 이 파일 머리말이
+  // 적어 둔 대로 전부 `unknown` 이다. 그 목록에 `null` 이 한 줄 있으면
+  // `evaluateAll` 이 **예외를 던진다**(`conditionShape.ts` 에 실행값이
+  // 있다). 이 함수에는 try/catch 가 없으므로 그 예외는 그대로 올라가
+  // **그 회차가 통째로 죽는다** — 같은 tick 의 다른 봇도 같이 멈춘다.
+  //
+  // 못 읽은 줄을 빼고 남은 줄로 판정하지 않는다. 조건 3개짜리 전략이
+  // 2개만 맞고 들어가면 사용자가 적은 진입조건을 시스템이 지운 것이다.
+  const shape = conditionShape(conditions);
+  if (!shape.readOk) {
+    return { side: null, reason: `'${name}' ${shape.why}` };
   }
 
   const action = String(spec.action ?? '').toLowerCase();

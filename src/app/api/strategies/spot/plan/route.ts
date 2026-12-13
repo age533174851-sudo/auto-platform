@@ -19,6 +19,7 @@ import {
   startTrailing, type PlanResult,
 } from '@/lib/strategies/spotOrderPlan';
 import { computeCostBasis } from '@/lib/markets/costBasis';
+import { bodyNumber } from '@/lib/markets/bodyNumber';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -108,6 +109,39 @@ export async function POST(req: NextRequest) {
     } catch { /* 못 읽으면 null로 남는다 — 아래 계획 함수가 거부한다 */ }
   }
 
+  // ── 본문의 수는 **한 곳에서** 읽는다 ──
+  //
+  // 예전에는 분기마다 `Number(body.x)` 였다. `Number()` 는 수가 아닌 것도
+  // 수로 만들어서, 보내지 않은 가격이 계획에 들어갔다 (실행으로 확인):
+  // `{fromPrice:true}` → 가격 1 · `{fromPrice:'0x64'}` → 100 ·
+  // `{fromPrice:[100]}` → 100. 익절은 거부되긴 했지만 "익절가(1)가 평균
+  // 매수가 이하"라는 **거짓 사유**가 붙었다.
+  //
+  // 값이 **왔는데 수로 못 읽히면** 여기서 막고 어느 칸인지 적는다.
+  // 아예 안 온 칸은 막지 않는다 — 그것은 계획 함수가 자기 사유로 거부한다.
+  const NUMERIC_FIELDS: Record<string, readonly string[]> = {
+    split:    ['total', 'tranches', 'fromPrice', 'toPrice'],
+    bracket:  ['takeProfit', 'stopLoss', 'coverPct'],
+    trailing: ['entryPrice', 'trailPct'],
+  };
+  const nums: Record<string, number | null> = {};
+  const unreadable: string[] = [];
+  for (const key of NUMERIC_FIELDS[kind] ?? []) {
+    const raw = body?.[key];
+    if (raw == null) { nums[key] = null; continue; }
+    const n = bodyNumber(raw);
+    if (n == null) unreadable.push(key);
+    else nums[key] = n;
+  }
+  if (unreadable.length > 0) {
+    return NextResponse.json({
+      error: 'unreadable_number',
+      fields: unreadable,
+      message: `${unreadable.join(', ')} 에 수가 아닌 값이 왔습니다 — `
+             + '수로 읽지 못한 값으로 가격·수량을 만들지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+
   const minNotional = await fetchMinNotional(symbol, specTestnet);
 
   let plan: PlanResult;
@@ -117,10 +151,10 @@ export async function POST(req: NextRequest) {
     case 'split': {
       plan = planSplit({
         side: String(body.side).toUpperCase() === 'SELL' ? 'SELL' : 'BUY',
-        total: Number(body.total),
-        tranches: Number(body.tranches),
-        fromPrice: Number(body.fromPrice),
-        toPrice: Number(body.toPrice),
+        total: nums.total ?? NaN,
+        tranches: nums.tranches ?? NaN,
+        fromPrice: nums.fromPrice ?? NaN,
+        toPrice: nums.toPrice ?? NaN,
         minNotionalUsd: minNotional ?? undefined,
         heldQty: heldQty ?? undefined,
       });
@@ -137,17 +171,17 @@ export async function POST(req: NextRequest) {
       }
       plan = planBracket({
         heldQty, avgPrice,
-        takeProfit: body.takeProfit != null ? Number(body.takeProfit) : null,
-        stopLoss: body.stopLoss != null ? Number(body.stopLoss) : null,
-        coverPct: body.coverPct != null ? Number(body.coverPct) : undefined,
+        takeProfit: nums.takeProfit,
+        stopLoss: nums.stopLoss,
+        coverPct: nums.coverPct ?? undefined,
       });
       break;
     }
     case 'trailing': {
       // 트레일링은 주문을 만들지 않는다. 시작 상태만 돌려주고, 이후는
       // 서버가 가격을 보며 갱신한다 — 그래서 앱 보호다.
-      const entry = Number(body.entryPrice);
-      const pct = Number(body.trailPct);
+      const entry = nums.entryPrice ?? NaN;
+      const pct = nums.trailPct ?? NaN;
       if (!Number.isFinite(entry) || entry <= 0 || !Number.isFinite(pct) || pct <= 0 || pct >= 100) {
         plan = { ok: false, orders: [], warnings: ['시작가 또는 트레일링 비율이 유효하지 않습니다'] };
         break;

@@ -2,7 +2,7 @@
 // 가상 체결(Paper) 엔진 — 실주문 없이 체결·손익을 계산한다.
 // 손익 계산은 순수 함수로 분리해 검증 가능하게 유지한다.
 import { paperFeeRate } from './paperPlan';
-import { exitOnBar } from './exitRules';
+import { exitOnBar, exitSide } from './exitRules';
 import type { PositionPlan } from './riskManager';
 
 export type ExitReason = 'TP' | 'SL' | 'LIQUIDATION' | 'MANUAL' | 'REVERSE';
@@ -34,7 +34,14 @@ export interface PaperClose {
 // 시장가 진입 시 슬리피지는 불리한 방향으로 적용한다 (낙관 편향 방지).
 export function applySlippage(price: number, side: 'LONG' | 'SHORT', slippagePct: number): number {
   const s = slippagePct / 100;
-  return side === 'LONG' ? price * (1 + s) : price * (1 - s);
+  // **방향 표기를 정본으로 읽는다**(`exitRules.exitSide`).
+  //
+  // 예전에는 `side === 'LONG'` 글자 비교였다. `paper_positions.side` 는
+  // `TEXT NOT NULL` 이고 CHECK 가 없어서(`010_paper_trading.sql:14`)
+  // `'long'` 처럼 **표기만 다른 롱**이 숏으로 읽혔고, 그러면 슬리피지가
+  // **유리한 쪽**으로 붙는다 — 이 함수 머리말이 막으려는 낙관 편향 그대로다.
+  // 기준 SHA `b1032e91` 에서 실행: `'long'` · 100원 · 1% -> 99 (옳으면 101).
+  return exitSide(side) === 'LONG' ? price * (1 + s) : price * (1 - s);
 }
 
 // 승인된 계획 → 가상 체결
@@ -77,7 +84,26 @@ export function computeClose(
   const feeRate = paperFeeRate(opts.feeRatePct);
 
   // 방향별 손익: 롱은 오르면 이익, 숏은 내리면 이익
-  const priceDiff = fill.side === 'LONG'
+  //
+  // **방향 표기를 정본으로 읽는다**(`exitRules.exitSide`). 예전에는
+  // `fill.side === 'LONG'` 글자 비교였고, `'LONG'` 이 아닌 모든 것이 숏이었다.
+  // 이 손익은 `paperStore.closePaperPosition` 이 **모의 장부와 계좌 잔고에
+  // 그대로 적는다.** 그리고 그 호출부는 `side: pos.side` 로 DB 값을 날것으로
+  // 넘긴다(`paperStore.ts:209`) — `paper_positions.side` 에는 CHECK 가 없다
+  // (`010_paper_trading.sql:14`, 주석만 `-- LONG | SHORT`).
+  //
+  // 기준 SHA `b1032e91` 에서 실행 — 롱 진입 100 을 110 에 닫는다(실제 +10):
+  //
+  //     side 'LONG'                    -> realizedPnl  +10   ← 옳다
+  //     side 'long' · 'Long' · ' LONG ' -> realizedPnl  -10   ← 부호가 반대다
+  //
+  // 이익이 손실로 장부에 남고 그 위에 모든 수치가 쌓인다.
+  //
+  // ⚠ 아직 남은 절반: `'SELL'` · `''` · `null` 처럼 **방향을 아예 모르는**
+  // 값은 여기서 거부할 수 없다 — 이 함수는 `PaperClose` 를 반드시 돌려주고,
+  // 거부는 호출부가 해야 한다(`paperStore` 가 `entryFee` 를 그렇게 막는다).
+  // 그 파일은 열린 PR #379 · #380 이 잡고 있어 이 변경에서 건드리지 않았다.
+  const priceDiff = exitSide(fill.side) === 'LONG'
     ? exitPrice - fill.fillPrice
     : fill.fillPrice - exitPrice;
   const grossPnl = priceDiff * fill.quantity;
@@ -126,7 +152,8 @@ export function checkExitTrigger(
 
 // 미실현 손익 (열린 포지션 평가)
 export function unrealizedPnl(fill: PaperFill, currentPrice: number): { pnl: number; pnlPct: number } {
-  const priceDiff = fill.side === 'LONG'
+  // 방향은 정본으로 읽는다 — `computeClose` 와 같은 이유다(아래 주석).
+  const priceDiff = exitSide(fill.side) === 'LONG'
     ? currentPrice - fill.fillPrice
     : fill.fillPrice - currentPrice;
   const pnl = priceDiff * fill.quantity - fill.entryFee;
