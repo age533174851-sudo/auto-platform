@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 // ── AI Assistant ───────────────────────────────────────────────
 async function runAIAssistant(question: string, context: any = {}): Promise<string> {
@@ -173,12 +174,60 @@ export async function GET(req: NextRequest) {
   }
 
   if (action === 'simulator') {
-    const winRate = parseFloat(searchParams.get('wr') || '0.55');
-    const avgWin  = parseFloat(searchParams.get('aw') || '0.03');
-    const avgLoss = parseFloat(searchParams.get('al') || '0.02');
-    const capital = parseFloat(searchParams.get('cap') || '10000000');
-    const trades  = parseInt(searchParams.get('n') || '100');
-    const result  = runMonteCarloSimulation(winRate, avgWin, avgLoss, capital, trades);
+    // **못 읽은 질의로 전망을 지어내지 않는다.**
+    //
+    // 예전에는 `parseFloat(searchParams.get('wr') || '0.55')` 였다. 이 함수를
+    // 실제로 돌려 잰 값(main ee08802a):
+    //
+    //   ?wr=abc   → 승률 NaN → `r < NaN` 이 늘 거짓이라 **모든 거래가 패배**인데
+    //               자본이 초기의 13%에서 멈춰 ruin 문턱(10%)을 안 넘어
+    //               **"파산 확률 0%"** 로 적혔다
+    //   ?al=abc   → 자본이 NaN → p50 · 기대 · 최대가 JSON 에서 **null** 이 됐다
+    //   ?cap=abc  → 같다
+    //   ?n=abc    → 거래수 NaN → 내부 루프가 **한 번도 안 돌고** 기대=초기자본 ·
+    //               파산 0% · 수익 0% · `trades: null` — 시뮬레이션을 하지 않고
+    //               결과를 적었다
+    //   ?n=1e9    → `parseInt('1e9')` 는 **1** 이라 1회만 돌고 "수익 56%" 를 적었다
+    //   ?wr=2 · ?wr=-1 · ?cap=-100 → 범위 검사가 없어 그대로 계산했다
+    //               (`cap=-100` 은 **파산 100% 와 수익 45% 를 동시에** 적었다)
+    //
+    // 읽기는 정본 하나로 한다. 범위는 **화면의 슬라이더가 정본**이다
+    // (`IntelligencePage` SimulatorTab: 승률 1~99% · 평균 수익/손실 0.1~20% ·
+    // 거래 횟수 10~500). API 를 화면보다 과하게 좁히지는 않되, **시뮬레이션이
+    // 될 수 없는 값**은 막는다.
+    const SIM_FIELDS = [
+      { key: 'wr',  label: '승률',      def: 0.55,      min: 0, max: 1 },
+      { key: 'aw',  label: '평균 수익', def: 0.03,      min: 0, max: 10 },
+      // 손실 1(=100%)이면 한 번에 자본이 0 이하가 된다 — 시뮬레이션이 아니다
+      { key: 'al',  label: '평균 손실', def: 0.02,      min: 0, max: 0.999999 },
+      { key: 'cap', label: '초기 자본', def: 10_000_000, min: Number.MIN_VALUE, max: Infinity },
+      // 루프가 거래수 × 1000 회다. 상한이 없으면 `n=1e9` 가 서버를 멈춘다.
+      { key: 'n',   label: '거래 횟수', def: 100,       min: 1, max: 500, int: true },
+    ] as const;
+
+    const vals: Record<string, number> = {};
+    const unreadable: string[] = [];
+    const outOfRange: string[] = [];
+    for (const f of SIM_FIELDS) {
+      const raw = searchParams.get(f.key);
+      if (raw == null || raw.trim() === '') { vals[f.key] = f.def; continue; }
+      const n = positionAmountOrNull(raw);
+      if (n == null) { unreadable.push(`${f.label}(${f.key})`); continue; }
+      if (n < f.min || n > f.max) { outOfRange.push(`${f.label}(${f.key})=${n}`); continue; }
+      vals[f.key] = (f as any).int ? Math.trunc(n) : n;
+    }
+    if (unreadable.length > 0 || outOfRange.length > 0) {
+      return NextResponse.json({
+        error: unreadable.length > 0 ? 'unreadable_param' : 'out_of_range',
+        unreadable, outOfRange,
+        message: [
+          unreadable.length > 0 ? `수로 읽지 못한 값: ${unreadable.join(' · ')}` : '',
+          outOfRange.length > 0 ? `범위를 벗어난 값: ${outOfRange.join(' · ')}` : '',
+        ].filter(Boolean).join(' / ') + ' — 시뮬레이션하지 않았습니다',
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+
+    const result = runMonteCarloSimulation(vals.wr, vals.aw, vals.al, vals.cap, vals.n);
     return NextResponse.json(result, { headers: { 'Cache-Control': 'no-store' } });
   }
 
