@@ -287,3 +287,130 @@ test('실제 화면→POST: 기존 계좌 조회 불명은 502·저장 0', async
   assert.equal(r.responses[0].status, 502);
   assert.equal(r.saved.length, 0);
 });
+
+// ─────────────────────────────────────────────────────────────
+// 정지(halted) 는 참·거짓으로만 읽는다
+//
+// 같은 라우트의 `halted` 칸이 `!!body.halted` 였다. `!!` 는 `0`·`''`·`NaN`
+// 을 **false** 로 접는다. 기준 SHA `e88a660e` 의 이 라우트를 모형 저장소로
+// 그대로 불러 잰 값 — **정지 중(`halted: true`)인 계좌**에 POST 했을 때
+// 저장된 값:
+//
+//     halted: (안 보냄)              -> true   (정상 — 기존 정지 유지)
+//     halted: false                 -> false  (정상 — 사용자가 끈 것)
+//     halted: 0                     -> false  ← 사용자가 세운 정지가 풀렸다
+//     halted: ''                    -> false  ← 같다
+//     halted: NaN                   -> false  ← 같다
+//     halted: 'false'               -> true   (끄려는 글자가 오히려 켠다)
+//     halted: 'off' · '0' · [] · {} -> true   (같다)
+//
+// 읽기 쪽은 이미 엄격했다 — `sleeveStore.recordOf` 의 `row.halted === true`.
+// **쓰기만 느슨했다.** 배정액(위 시험들)과 같은 파일, 같은 결함군이다.
+function haltedRoute(beforeHalted) {
+  const ledger = load(resolve(ROOT, 'src/lib/strategies/sleeveLedger.ts'));
+  const saved = [];
+  const before = {
+    rowId: 'fixture-row',
+    spec: { id: 'A', label: 'A', allocated: 30000, riskPerTradePct: 1,
+      maxDrawdownPct: 15, maxLeverage: 3, stage: 'SPECIFICATION' },
+    state: { id: 'A', allocated: 30000, reservedMargin: 0, realizedPnl: 0,
+      unrealizedPnl: 0, fees: 0, peakEquity: 30000, maxDrawdownPct: 15,
+      positions: {}, avgPrices: {} },
+    connectionId: 'fixture-owned',
+    halted: beforeHalted,
+    haltReason: beforeHalted ? '사용자가 정지시킴' : '',
+  };
+  const js = ts.transpileModule(readFileSync(resolve(ROOT, ROUTE), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020,
+      esModuleInterop: true },
+  }).outputText;
+  const deps = {
+    'next/server': { NextResponse: { json: (b, o) => ({ body: b, status: o?.status ?? 200 }) } },
+    '@/lib/supabase/admin': { getSupabaseAdmin: () => ({}), resolveUserId: async () => 'fixture-user' },
+    '@/lib/strategies/sleeveStore': {
+      loadSleeves: async () => ({ installed: true, known: true, reason: 'fixture', records: [before] }),
+      saveSleeve: async (_sb, _uid, rec) => {
+        saved.push(JSON.parse(JSON.stringify(rec))); return { ok: true, rowId: 'fixture-row' };
+      },
+      stageOf: v => ledger.STAGE_ORDER.includes(v) ? v : 'SPECIFICATION',
+    },
+    '@/lib/strategies/sleeveLedger': ledger,
+    '@/lib/engine/closeEvidence': { positionAmountOrNull },
+  };
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', js)(
+    name => {
+      assert.ok(Object.hasOwn(deps, name), `모형에 없는 의존성: ${name}`);
+      return deps[name];
+    }, mod, mod.exports);
+  return { POST: mod.exports.POST, saved, before };
+}
+const haltedPost = async (extra, beforeHalted = true) => {
+  const { POST, saved } = haltedRoute(beforeHalted);
+  const res = await POST({
+    json: async () => ({ sleeveId: 'A', label: 'A', ...extra }),
+    headers: { get: () => null },
+  });
+  return { status: res.status, body: res.body, saved };
+};
+
+// `JSON.stringify(NaN)` 은 `"null"` 이라 라벨이 `null`(= 안 보냄, 200)과 헷갈린다.
+// 값과 이름을 같이 적는다.
+const BAD_HALTED = [
+  ['0', 0], ["''", ''], ['NaN', NaN], ["'false'", 'false'], ["'off'", 'off'],
+  ["'0'", '0'], ["'FALSE'", 'FALSE'], ['[]', []], ['{}', {}], ['[true]', [true]],
+  ["'true'", 'true'], ['1', 1], ['-1', -1],
+];
+for (const [label, raw] of BAD_HALTED) {
+  test(`정지 중인 계좌: halted ${label} 는 400 이고 저장 0`, async () => {
+    const r = await haltedPost({ halted: raw }, true);
+    assert.equal(r.status, 400, `halted=${label}`);
+    assert.equal(r.body.error, 'halted_unreadable', `halted=${label}`);
+    assert.equal(r.body.ok, false);
+    assert.match(r.body.message, /전략 계좌를 저장하지 않았습니다/);
+    // **정지가 풀리지 않는다** — 저장 자체가 0건이다
+    assert.equal(r.saved.length, 0, `halted=${label} 가 저장됐다`);
+  });
+}
+
+test('정지 중인 계좌: 참·거짓과 안 보낸 것은 그대로 돈다 (대조군)', async () => {
+  // 사용자가 **진짜 끈 것**은 끈다
+  const off = await haltedPost({ halted: false }, true);
+  assert.equal(off.status, 200);
+  assert.equal(off.saved[0].halted, false);
+  // 켠 채로 다시 저장해도 켜져 있다
+  const on = await haltedPost({ halted: true }, true);
+  assert.equal(on.status, 200);
+  assert.equal(on.saved[0].halted, true);
+  // **안 보내면 기존 정지를 유지한다** — 다른 칸만 고치는 저장이 정지를 풀지 않는다
+  const absent = await haltedPost({}, true);
+  assert.equal(absent.status, 200);
+  assert.equal(absent.saved[0].halted, true);
+  // null 도 「안 보냄」이다 (기존 계약 그대로)
+  const nul = await haltedPost({ halted: null }, true);
+  assert.equal(nul.status, 200);
+  assert.equal(nul.saved[0].halted, true);
+});
+
+test('정지 아닌 계좌: 켜는 것과 안 보낸 것 (대조군)', async () => {
+  const on = await haltedPost({ halted: true }, false);
+  assert.equal(on.status, 200);
+  assert.equal(on.saved[0].halted, true);
+  const absent = await haltedPost({}, false);
+  assert.equal(absent.status, 200);
+  assert.equal(absent.saved[0].halted, false);
+  // 못 읽은 값은 **켜지도 않는다** — 지어낸 값으로 상태를 바꾸지 않는다
+  const bad = await haltedPost({ halted: 'true' }, false);
+  assert.equal(bad.status, 400);
+  assert.equal(bad.saved.length, 0);
+});
+
+test('★ 정지 관문의 조건이 살아 있다 (본문만 앵커로 잡으면 if(false) 로 죽는다)', () => {
+  const code = readFileSync(resolve(ROOT, ROUTE), 'utf8')
+    .split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+  assert.match(code, /const haltedSent = body\?\.halted != null;/);
+  assert.match(code, /if \(haltedSent && typeof body\.halted !== 'boolean'\) \{/);
+  assert.match(code, /halted: haltedSent \? body\.halted : \(existing\?\.halted \?\? false\)/);
+  // 옛 읽기가 돌아오지 않는다
+  assert.doesNotMatch(code, /!!body\.halted/);
+});

@@ -193,6 +193,35 @@ export async function POST(req: NextRequest) {
     stage: body?.stage != null ? stageOf(body.stage) : (existing?.spec.stage ?? 'SPECIFICATION'),
   };
 
+  // **정지 여부를 참·거짓으로 못 읽으면 저장하지 않는다.**
+  //
+  // 예전에는 `!!body.halted` 였다. `!!` 는 `0`·`''`·`NaN` 을 **false** 로
+  // 접는다. 기준 SHA `e88a660e` 의 이 라우트를 모형 저장소로 그대로 불러
+  // 잰 값 — 정지 중(`halted: true`)인 계좌에 POST 했을 때 **저장된 값**:
+  //
+  //     halted: (안 보냄)             -> true   (정상 — 기존 정지 유지)
+  //     halted: false                -> false  (정상 — 사용자가 끈 것)
+  //     halted: 0                    -> false  ← 사용자가 세운 정지가 풀렸다
+  //     halted: ''                   -> false  ← 같다
+  //     halted: NaN                  -> false  ← 같다
+  //     halted: 'false'              -> true   (끄려는 글자가 오히려 켠다)
+  //     halted: 'off' · '0' · [] · {} -> true   (같다)
+  //
+  // 정지는 사용자가 **손으로 세운 보호**다. 못 읽은 칸이 그것을 거두는 것은
+  // 지어낸 값으로 보호를 푸는 것이고, 그 뒤의 주문은 사용자가 막아 둔 계좌에서
+  // 나간다(`binance/futures/order` 가 `rec?.halted` 로 막는 바로 그 칸이다).
+  //
+  // 읽기 쪽은 이미 엄격하다 — `sleeveStore.recordOf` 는 `row.halted === true`
+  // 로 읽는다. **쓰기만 느슨했다.** 승패를 읽는 `/api/safety`
+  // `record-result` 와 같은 규칙(`typeof !== 'boolean'` 이면 400)을 쓴다.
+  const haltedSent = body?.halted != null;
+  if (haltedSent && typeof body.halted !== 'boolean') {
+    return NextResponse.json({
+      ok: false, error: 'halted_unreadable',
+      message: '정지 여부를 참·거짓으로 읽지 못해 전략 계좌를 저장하지 않았습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+
   // **장부는 그대로 둔다.** 있으면 기존 것, 없으면 새 것.
   // positions·realized_pnl은 체결이 만드는 값이라 이 라우트가 만지지 않는다.
   const record: SleeveRecord = {
@@ -207,7 +236,7 @@ export async function POST(req: NextRequest) {
     connectionId: body?.connectionId != null
       ? (String(body.connectionId) || null)
       : (existing?.connectionId ?? null),
-    halted: body?.halted != null ? !!body.halted : (existing?.halted ?? false),
+    halted: haltedSent ? body.halted : (existing?.halted ?? false),
     haltReason: String(body?.haltReason ?? existing?.haltReason ?? ''),
   };
 
