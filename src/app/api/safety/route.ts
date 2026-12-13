@@ -54,7 +54,39 @@ export async function GET(req: NextRequest) {
 
   // ── Audit log ─────────────────────────────────────────────
   if (action === 'audit') {
-    const limit  = Math.min(100, parseInt(searchParams.get('limit') || '50'));
+    // **개수를 못 읽으면 「0건」으로 적지 않는다.**
+    //
+    // `Math.min(100, parseInt('abc'))` 는 **NaN** 이고, `getAuditLog` 의
+    // `filtered.slice(0, NaN)` 은 **빈 배열**이다. 기준 SHA `ee08802a` 코드에
+    // 직접 돌려 본 값 (저장된 감사 사건 3건):
+    //
+    //     ?limit=20    -> limit 20   count 3
+    //     ?limit=abc   -> limit NaN  count 0   ← 사건이 있는데 「0건」
+    //     ?limit=true  -> 같다
+    //     ?limit=      -> 같다 ('' 은 falsy 라 '50' 으로 가지만 trim 뒤 빈 값도 같은 자리)
+    //     ?limit=-5    -> limit -5   count 0   ← 같다
+    //     ?limit=0x10  -> limit 16   (16진수를 읽는다)
+    //     ?limit=1e1   -> limit 1    ('e' 앞에서 끊는다)
+    //
+    // 감사 로그에 「0건」은 **「사건이 없었다」로 읽힌다.** 확인하지 못한 것은
+    // 통과가 아니다 (`CLAUDE.md`). 읽기는 이 파일의 POST 가 쓰는 것과 같은
+    // 정본(`positionAmountOrNull`)을 쓴다.
+    const rawLimit = searchParams.get('limit');
+    let limit = 50;
+    if (rawLimit != null && rawLimit.trim() !== '') {
+      const n = positionAmountOrNull(rawLimit);
+      if (n == null || !Number.isInteger(n) || n < 1 || n > 100) {
+        return NextResponse.json({
+          error: n == null ? 'limit_unreadable' : 'limit_out_of_range',
+          message: n == null
+            ? `조회 개수를 수로 읽지 못했습니다 (limit=${rawLimit.slice(0, 20)}) `
+              + '— 감사 로그를 읽지 않았습니다'
+            : `조회 개수가 범위를 벗어났습니다 (limit=${n}, 가능 1~100) `
+              + '— 감사 로그를 읽지 않았습니다',
+        }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+      }
+      limit = n;
+    }
     const target = isAdmin(req) ? (searchParams.get('userId') || uid) : uid;
     const events = getAuditLog(target, limit);
     return NextResponse.json({ events, count: events.length });
