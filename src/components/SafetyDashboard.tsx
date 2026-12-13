@@ -6,6 +6,8 @@ import { notifyInfo } from '@/lib/notify/center';
 // 팔레트는 공용 하나만 쓴다. 복사본을 두면 테마를 바꿨을 때
 // 이 화면만 옛 색으로 남고, 그 차이를 아무도 눈치채지 못한다.
 import { T } from '@/lib/constants';
+import { readSafetyStatus, killActionResult, type SafetyStatusView } from '@/lib/ui/safetyPanel';
+import { UNKNOWN_LABEL } from '@/lib/ui/display';
 
 // ── Risk Disclosure Modal ─────────────────────────────────────
 export function RiskDisclosureModal({
@@ -171,22 +173,28 @@ export function PreOrderEstimate({
 
 // ── Safety Dashboard (main page) ──────────────────────────────
 export default function SafetyDashboard() {
-  const [status, setStatus] = useState<any>(null);
+  // 못 읽은 상태는 「정상」이 아니라 UNKNOWN이다 (`lib/ui/safetyPanel`).
+  const [status, setStatus] = useState<SafetyStatusView>(() => readSafetyStatus(false, null));
+  const [actionMsg, setActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [auditLog, setAuditLog] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [killReason, setKillReason] = useState('');
   const [activatingKill, setActivatingKill] = useState(false);
 
   const loadStatus = useCallback(async () => {
+    // 둘을 따로 읽는다. 하나가 실패했다고 다른 하나를 버리지 않고,
+    // **상태를 못 읽은 것을 이전 값이나 「정상」으로 남기지 않는다.**
+    const readStatus = fetch('/api/safety?action=status')
+      .then(async r => readSafetyStatus(r.ok, await r.json().catch(() => null)))
+      .catch(() => readSafetyStatus(false, null));
+    const readAudit = fetch('/api/safety?action=audit&limit=20')
+      .then(r => r.json()).then(a => (Array.isArray(a?.events) ? a.events : []))
+      .catch(() => []);
     try {
-      const [s, a] = await Promise.all([
-        fetch('/api/safety?action=status').then(r => r.json()),
-        fetch('/api/safety?action=audit&limit=20').then(r => r.json()),
-      ]);
+      const [s, a] = await Promise.all([readStatus, readAudit]);
       setStatus(s);
-      setAuditLog(a.events || []);
-    } catch {}
-    finally { setLoading(false); }
+      setAuditLog(a);
+    } finally { setLoading(false); }
   }, []);
 
   useEffect(() => { loadStatus(); }, [loadStatus]);
@@ -194,24 +202,35 @@ export default function SafetyDashboard() {
   const handleKillSwitch = async (on: boolean) => {
     if (on && !killReason.trim()) { notifyInfo('정지 이유를 입력하세요'); return; }
     setActivatingKill(true);
+    setActionMsg(null);
     try {
-      await fetch('/api/safety', {
+      // **응답을 본다.** 예전에는 403이어도 사유칸을 비우고 다시 읽기만
+      // 해서, 누른 사람은 정지했다고 믿었다.
+      const r = await fetch('/api/safety', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-secret': 'traigo-admin-dev' },
         body: JSON.stringify({ action: on ? 'kill-switch-on' : 'kill-switch-off', reason: killReason }),
       });
-      setKillReason('');
+      const result = killActionResult(on, r.status, await r.json().catch(() => null));
+      setActionMsg(result);
+      if (result.ok) setKillReason('');
+    } catch (e: any) {
+      setActionMsg({ ok: false,
+        text: `${on ? '정지' : '해제'} 요청이 응답하지 않았습니다 (${e?.message || e}) — 상태를 다시 읽어 확인하세요` });
+    } finally {
       await loadStatus();
-    } finally { setActivatingKill(false); }
+      setActivatingKill(false);
+    }
   };
 
   if (loading) return (
     <div style={{ color:T.muted, textAlign:'center', padding:'40px 0' }}>안전 상태 로딩 중…</div>
   );
 
-  const ks = status?.killSwitch;
-  const dl = status?.dailyLossKRW || 0;
-  const cl = status?.consecutiveLoss || 0;
+  const active = status.kill === 'ACTIVE';
+  const unknown = status.kill === 'UNKNOWN';
+  const dl = status.dailyLossKRW;
+  const cl = status.consecutiveLoss;
 
   return (
     <div style={{ color:T.txt }}>
@@ -226,21 +245,32 @@ export default function SafetyDashboard() {
       </div>
 
       {/* Kill switch */}
-      <div style={{ background: ks?.active ? '#EF444415' : T.card, border:`2px solid ${ks?.active ? T.red : T.border}`, borderRadius:14, padding:'14px 16px', marginBottom:10 }}>
+      <div style={{ background: active ? '#EF444415' : T.card, border:`2px solid ${active ? T.red : T.border}`, borderRadius:14, padding:'14px 16px', marginBottom:10 }}>
         <div style={{ display:'flex', alignItems:'center', gap:8, marginBottom:8 }}>
-          <div style={{ width:10, height:10, borderRadius:'50%', background: ks?.active ? T.red : T.grn, boxShadow: ks?.active ? `0 0 8px ${T.red}` : 'none' }}/>
-          <div style={{ fontWeight:800, fontSize:13, color: ks?.active ? T.red : T.txt }}>
-            {ks?.active ? '🚨 긴급 정지 활성화됨' : '자동매매 정상 운영 중'}
+          {/* 초록은 「꺼짐을 읽었다」일 때만. 못 읽었으면 회색이다. */}
+          <div style={{ width:10, height:10, borderRadius:'50%', background: active ? T.red : unknown ? T.muted : T.grn, boxShadow: active ? `0 0 8px ${T.red}` : 'none' }}/>
+          <div style={{ fontWeight:800, fontSize:13, color: active ? T.red : unknown ? T.muted : T.txt }}>
+            {status.headline}
           </div>
         </div>
-        {ks?.active && (
+        <div style={{ color:T.muted, fontSize:10, lineHeight:1.5, marginBottom:8 }}>
+          {unknown
+            ? '상태 요청이 실패했습니다. 켜져 있는지 꺼져 있는지 모릅니다 — 🔄로 다시 읽으세요.'
+            : '이 스위치는 TradingView 웹훅 신호만 막습니다. 자동매매 포지션 종료는 거래 화면의 킬스위치가 맡습니다.'}
+        </div>
+        {active && (
           <div style={{ background:'#EF444420', borderRadius:8, padding:'8px 10px', marginBottom:10, color:'#FCA5A5', fontSize:11 }}>
-            이유: {ks.reason}<br/>
-            활성화: {new Date(ks.activatedAt).toLocaleString('ko-KR')}
+            이유: {status.reason ?? UNKNOWN_LABEL}<br/>
+            활성화: {status.activatedAt ? new Date(status.activatedAt).toLocaleString('ko-KR') : UNKNOWN_LABEL}
+          </div>
+        )}
+        {actionMsg && (
+          <div role="status" style={{ background: actionMsg.ok ? A(T.grn,'15') : A(T.red,'15'), borderRadius:8, padding:'8px 10px', marginBottom:10, color: actionMsg.ok ? T.grn : T.red, fontSize:11 }}>
+            {actionMsg.text}
           </div>
         )}
 
-        {!ks?.active ? (
+        {!active ? (
           <div style={{ display:'flex', gap:8 }}>
             <input value={killReason} onChange={e => setKillReason(e.target.value)}
               placeholder="정지 이유 입력…"
@@ -260,23 +290,24 @@ export default function SafetyDashboard() {
 
       {/* Risk metrics */}
       <div className="mobile-1col" style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:8, marginBottom:10 }}>
-        <div style={{ background:T.card, border:`1px solid ${dl > 300000 ? A(T.red,'60') : T.border}`, borderRadius:12, padding:'12px' }}>
+        <div style={{ background:T.card, border:`1px solid ${dl != null && dl > 300000 ? A(T.red,'60') : T.border}`, borderRadius:12, padding:'12px' }}>
           <div style={{ color:T.muted, fontSize:9, marginBottom:4 }}>오늘 누적 손실</div>
-          <div style={{ color: dl > 300000 ? T.red : dl > 100000 ? T.ylw : T.grn, fontWeight:800, fontSize:16 }}>
-            ₩{dl.toLocaleString()}
+          {/* 못 읽은 손실은 ₩0(초록)이 아니다 */}
+          <div style={{ color: dl == null ? T.muted : dl > 300000 ? T.red : dl > 100000 ? T.ylw : T.grn, fontWeight:800, fontSize:16 }}>
+            {dl == null ? UNKNOWN_LABEL : `₩${dl.toLocaleString()}`}
           </div>
           <div style={{ marginTop:4, height:4, background:T.alt, borderRadius:2, overflow:'hidden' }}>
-            <div style={{ height:'100%', width:`${Math.min(100, dl/500000*100)}%`, background: dl>300000?T.red:T.ylw, borderRadius:2, transition:'width .3s' }}/>
+            <div style={{ height:'100%', width:`${dl == null ? 0 : Math.min(100, dl/500000*100)}%`, background: dl != null && dl>300000?T.red:T.ylw, borderRadius:2, transition:'width .3s' }}/>
           </div>
           <div style={{ color:T.muted, fontSize:8, marginTop:2 }}>한도 ₩500,000</div>
         </div>
-        <div style={{ background:T.card, border:`1px solid ${cl >= 2 ? A(T.ylw,'60') : T.border}`, borderRadius:12, padding:'12px' }}>
+        <div style={{ background:T.card, border:`1px solid ${cl != null && cl >= 2 ? A(T.ylw,'60') : T.border}`, borderRadius:12, padding:'12px' }}>
           <div style={{ color:T.muted, fontSize:9, marginBottom:4 }}>연속 손실 횟수</div>
-          <div style={{ color: cl >= 3 ? T.red : cl >= 2 ? T.ylw : T.grn, fontWeight:800, fontSize:28 }}>
-            {cl} <span style={{ fontSize:12, color:T.muted }}>/ 3</span>
+          <div style={{ color: cl == null ? T.muted : cl >= 3 ? T.red : cl >= 2 ? T.ylw : T.grn, fontWeight:800, fontSize: cl == null ? 16 : 28 }}>
+            {cl == null ? UNKNOWN_LABEL : <>{cl} <span style={{ fontSize:12, color:T.muted }}>/ 3</span></>}
           </div>
-          <div style={{ color: cl >= 2 ? T.ylw : T.muted, fontSize:10, marginTop:4 }}>
-            {cl >= 3 ? '🛑 쿨다운 중' : cl >= 2 ? '⚠️ 주의 필요' : '✅ 정상'}
+          <div style={{ color: cl != null && cl >= 2 ? T.ylw : T.muted, fontSize:10, marginTop:4 }}>
+            {cl == null ? '읽지 못했습니다' : cl >= 3 ? '🛑 쿨다운 중' : cl >= 2 ? '⚠️ 주의 필요' : '✅ 정상'}
           </div>
         </div>
       </div>
