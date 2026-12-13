@@ -68,7 +68,7 @@ function loadRoute() {
   };
 }
 
-const { route: { POST }, safety } = loadRoute();
+const { route: { POST, GET }, safety } = loadRoute();
 
 let seq = 0;
 const newUser = () => `t${process.pid}_${seq++}`;
@@ -323,10 +323,13 @@ test('손실 금액을 안 보내면 기존처럼 승패만 적는다', async ()
   assert.equal(safety.getConsecutiveLoss(uid), 1);
 });
 
-test('이 라우트의 두 자리가 같은 정본 하나를 쓴다', async () => {
+test('이 라우트의 세 자리가 같은 정본 하나를 쓴다', async () => {
   const src = readFileSync(resolve(ROOT, ROUTE), 'utf8');
   const code = src.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
-  assert.equal((code.match(/positionAmountOrNull\(/g) || []).length, 2);
+  // POST 의 수 읽기 두 자리 + GET `?action=audit` 의 개수 한 자리 = 3.
+  // **수가 늘어난 것은 관문이 늘어난 것이다.** 줄면 그 자리가 정본을 떠난 것이고,
+  // 그때는 이 수를 내리지 말고 떠난 자리를 되돌린다.
+  assert.equal((code.match(/positionAmountOrNull\(/g) || []).length, 3);
   assert.ok(code.includes('const usesLoss = !isWin;'), '손실 금액을 소비 분기에 묶는다');
 });
 
@@ -375,4 +378,106 @@ test('실제 boolean 손실은 기존처럼 손실 금액과 연속 횟수를 �
   assert.equal(safety.getDailyLoss(uid), 150_000);
   const after = await validate(OK, uid);
   assert.equal(check(after.json, 'CONSECUTIVE_LOSS').pass, false);
+});
+
+// ─────────────────────────────────────────────────────────────
+// GET ?action=audit — 개수를 못 읽으면 「0건」으로 적지 않는다
+//
+// `Math.min(100, parseInt('abc'))` 는 **NaN** 이고, `getAuditLog` 의
+// `filtered.slice(0, NaN)` 은 **빈 배열**이다. 기준 SHA ee08802a 의 라우트와
+// `getAuditLog` 를 그대로 불러 잰 값 (저장된 감사 사건 3건):
+//
+//     ?limit=20    -> limit 20   count 3
+//     ?limit=abc   -> limit NaN  count 0   ← 사건이 있는데 「0건」
+//     ?limit=true  -> 같다
+//     ?limit=-5    -> limit -5   count 0   ← 같다
+//     ?limit=0x10  -> limit 16   (16진수를 읽는다)
+//     ?limit=1e1   -> limit 1    ('e' 앞에서 끊는다 — 10 이 아니다)
+//
+// 감사 로그의 「0건」은 **「사건이 없었다」로 읽힌다.** 안전 판단의 기록이
+// 비어 보이는 것은 통과가 아니다.
+const auditGet = async (qs, uid) => {
+  const res = await GET({
+    url: `https://x.test/api/safety?action=audit${qs ? '&' + qs : ''}`,
+    headers: { get: k => (k === 'x-user-id' ? (uid ?? null) : null) },
+  });
+  return { status: res.status, json: await res.json() };
+};
+
+/** 이 시험 전용 사용자에게 감사 사건 n건을 실제로 적는다. */
+function seedAudit(uid, n) {
+  for (let i = 0; i < n; i++) {
+    safety.logAudit({
+      userId: uid, action: 'ORDER_BLOCKED', resource: `BTCUSDT#${i}`,
+      detail: { i }, result: 'blocked',
+    });
+  }
+}
+
+test('audit GET: 개수를 못 읽으면 400 이고 「0건」을 적지 않는다', async () => {
+  const uid = newUser();
+  seedAudit(uid, 3);
+  for (const raw of ['abc', 'true', '0x10', '20개', '0b11']) {
+    const { status, json } = await auditGet(`limit=${encodeURIComponent(raw)}`, uid);
+    assert.equal(status, 400, `limit=${raw}`);
+    assert.equal(json.error, 'limit_unreadable', `limit=${raw}`);
+    // 「0건」이 실려 나가지 않는다
+    assert.equal(json.count, undefined, `limit=${raw}`);
+    assert.equal(json.events, undefined, `limit=${raw}`);
+    assert.match(json.message, /감사 로그를 읽지 않았습니다/);
+  }
+});
+
+test('audit GET: 범위를 벗어난 개수도 400 이다', async () => {
+  const uid = newUser();
+  seedAudit(uid, 3);
+  for (const raw of ['0', '-5', '101', '2.5', '1000']) {
+    const { status, json } = await auditGet(`limit=${encodeURIComponent(raw)}`, uid);
+    assert.equal(status, 400, `limit=${raw}`);
+    assert.equal(json.error, 'limit_out_of_range', `limit=${raw}`);
+    assert.equal(json.count, undefined, `limit=${raw}`);
+  }
+});
+
+test('audit GET: 화면이 보내는 값과 안 적은 값은 그대로 돈다 (대조군)', async () => {
+  const uid = newUser();
+  seedAudit(uid, 3);
+  // SafetyDashboard 는 `?action=audit&limit=20` 을 보낸다.
+  const twenty = await auditGet('limit=20', uid);
+  assert.equal(twenty.status, 200);
+  assert.equal(twenty.json.count, 3);
+  assert.equal(twenty.json.events.length, 3);
+  // 안 적으면 기본 50 으로 돈다 — 못 읽은 것이 아니다
+  for (const qs of ['', 'limit=', 'limit=%20']) {
+    const r = await auditGet(qs, uid);
+    assert.equal(r.status, 200, `qs=${qs}`);
+    assert.equal(r.json.count, 3, `qs=${qs}`);
+  }
+  // 공백만 다른 값은 그 수로 읽는다
+  const padded = await auditGet('limit=%202%20', uid);
+  assert.equal(padded.status, 200);
+  assert.equal(padded.json.count, 2);
+  // '1e1' 은 정본이 **10 으로** 읽는다. 옛 `parseInt('1e1')` 은 'e' 앞에서
+  // 끊어 **1** 이었고, 그래서 10건을 요청한 화면이 1건만 받았다.
+  const exp = await auditGet('limit=1e1', uid);
+  assert.equal(exp.status, 200);
+  assert.equal(exp.json.count, 3);
+});
+
+test('audit GET: 사건이 정말 없으면 0건이 맞다 (0 을 모두 막지는 않는다)', async () => {
+  const uid = newUser();          // 아무것도 적지 않은 사용자
+  const { status, json } = await auditGet('limit=20', uid);
+  assert.equal(status, 200);
+  assert.equal(json.count, 0);
+  assert.deepEqual(json.events, []);
+});
+
+test('★ audit 관문의 조건이 살아 있다 (본문만 앵커로 잡으면 if(false) 로 죽는다)', () => {
+  const code = readFileSync(resolve(ROOT, ROUTE), 'utf8')
+    .split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+  assert.match(code, /const n = positionAmountOrNull\(rawLimit\);/);
+  assert.match(code, /if \(n == null \|\| !Number\.isInteger\(n\) \|\| n < 1 \|\| n > 100\) \{/);
+  assert.match(code, /if \(rawLimit != null && rawLimit\.trim\(\) !== ''\) \{/);
+  // 옛 읽기가 돌아오지 않는다
+  assert.doesNotMatch(code, /parseInt\(searchParams\.get\('limit'\)/);
 });
