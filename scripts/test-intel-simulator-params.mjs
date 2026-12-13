@@ -209,3 +209,71 @@ test('★ 두 관문의 조건이 살아 있다 (본문만 앵커로 잡으면 i
   // 거래 횟수 상한이 남아 있어야 한다 — 없으면 n=1e9 가 서버를 멈춘다
   assert.match(code, /key: 'n',.*min: 1, max: 500, int: true/);
 });
+
+// ───────────── ④ 세금 리포트도 같은 정본으로 연도를 읽는다 ─────────────
+//
+// 같은 라우트의 `action=tax` 가지는 `parseInt(searchParams.get('year') || …)`
+// 였다. 기준 SHA 442f8329 코드의 `generateTaxReport` 를 소스에서 잘라
+// 컴파일해 돌려 잰 값:
+//
+//   ?year=abc · true · 올해 · ''  → year NaN → 월별 손익·수수료·거래수가
+//        전부 NaN 이 되고, `taxable > THRESHOLD ? … : 0` 이 그 NaN 을
+//        **`estimatedTax: 0`** 으로 적었다 (못 읽은 것을 0 으로 적었다)
+//   ?year=0x7e9 → `parseInt` 가 **2025** 로 읽었다 (16진수)
+//   ?year=2025년 → 2025 (숫자 뒤를 버린다)
+//
+// 읽기를 시뮬레이터와 같은 `positionAmountOrNull` 하나로 모은다.
+const tax = async (qs) =>
+  GET({ url: `https://x.test/api/intel?action=tax${qs ? '&' + qs : ''}` });
+
+const THIS_YEAR = new Date().getFullYear();
+
+test('tax: 못 읽은 연도는 400 이고 리포트를 만들지 않는다', async () => {
+  for (const raw of ['abc', 'true', '올해', '0x7e9', '0b11111101001', '2025년']) {
+    const r = await tax(`year=${encodeURIComponent(raw)}`);
+    assert.equal(r.status, 400, `year=${raw}`);
+    assert.equal(r.body.error, 'year_unreadable', `year=${raw}`);
+    // 리포트의 어느 칸도 실려 나가지 않는다 — 특히 `estimatedTax: 0`
+    assert.equal(r.body.estimatedTax, undefined, `year=${raw}`);
+    assert.equal(r.body.monthlyData, undefined, `year=${raw}`);
+    assert.match(r.body.message, /리포트를 만들지 않았습니다/);
+  }
+});
+
+test('tax: 집계할 역년이 아닌 값은 400 이다', async () => {
+  for (const raw of ['2025.5', '0', '-2025', '1999', String(THIS_YEAR + 2), '1e9']) {
+    const r = await tax(`year=${encodeURIComponent(raw)}`);
+    assert.equal(r.status, 400, `year=${raw}`);
+    assert.equal(r.body.error, 'year_out_of_range', `year=${raw}`);
+    assert.equal(r.body.estimatedTax, undefined, `year=${raw}`);
+  }
+});
+
+test('tax: 화면이 보내는 연도와 빈 값은 그대로 돈다 (대조군)', async () => {
+  // 화면(IntelligencePage TaxTab)의 버튼은 2023·2024·2025 를 보낸다.
+  for (const y of [2023, 2024, 2025]) {
+    const r = await tax(`year=${y}`);
+    assert.equal(r.status, 200, `year=${y}`);
+    assert.equal(r.body.year, y);
+    assert.equal(r.body.monthlyData.length, 12);
+    assert.ok(Number.isFinite(r.body.estimatedTax), `year=${y} estimatedTax`);
+    assert.ok(Number.isFinite(r.body.taxable), `year=${y} taxable`);
+    assert.ok(Number.isFinite(r.body.totalTrades), `year=${y} totalTrades`);
+    // 지어낸 데이터라는 사실은 계속 실려 나간다 (reportSource 가 읽는 칸)
+    assert.equal(r.body.source, 'mock');
+  }
+  // year 를 아예 안 보내면 올해로 돈다 — 기본값은 못 읽은 것이 아니다
+  // 공백만 적은 것은 **못 읽음이 아니라 안 적음**이다 (시뮬레이터 가지와 같다)
+  for (const qs of ['', 'year=', 'year=%20', 'year=%20%20']) {
+    const r = await tax(qs);
+    assert.equal(r.status, 200, `qs=${qs}`);
+    assert.equal(r.body.year, THIS_YEAR);
+    assert.ok(Number.isFinite(r.body.estimatedTax));
+  }
+});
+
+test('tax: 공백만 다른 연도는 그 연도로 읽는다', async () => {
+  const r = await tax('year=%202025%20');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.year, 2025);
+});

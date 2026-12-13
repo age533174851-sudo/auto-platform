@@ -161,7 +161,37 @@ export async function GET(req: NextRequest) {
   }
 
   if (action === 'tax') {
-    const year = parseInt(searchParams.get('year') || String(new Date().getFullYear()));
+    // **연도를 못 읽으면 리포트를 만들지 않는다.**
+    //
+    // `parseInt`는 `'0x7e9'`을 2025로, `'2025년'`을 2025로 바꾸고
+    // `'abc'`·`''`·`'올해'`·`'true'`는 NaN으로 흘려보낸다. NaN 연도는
+    // `Math.sin(i * 7 + year)` 씨앗을 타고 월별 손익·수수료·거래수를 전부
+    // NaN으로 만들고, 마지막 `taxable > THRESHOLD ? … : 0`이 그 NaN을
+    // **「예상 세금 0원」**으로 적는다 (기준 SHA 442f8329 코드에 직접 돌린 값:
+    // `?year=abc` -> `year: NaN · taxable: NaN · estimatedTax: 0`).
+    //
+    // 읽기는 시뮬레이터 가지와 **같은 정본**(`positionAmountOrNull`)을 쓴다 —
+    // 한 라우트 안에서 수를 두 규칙으로 읽으면 언젠가 갈린다.
+    const rawYear = searchParams.get('year');
+    const thisYear = new Date().getFullYear();
+    let year = thisYear;
+    if (rawYear != null && rawYear.trim() !== '') {
+      const n = positionAmountOrNull(rawYear);
+      // 세금 리포트는 **역년 하나**를 집계한다. 소수 연도·암호화폐 이전
+      // 연도·내년 너머는 집계할 역년이 아니다.
+      const ok = n != null && Number.isInteger(n) && n >= 2009 && n <= thisYear + 1;
+      if (!ok) {
+        return NextResponse.json({
+          error: n == null ? 'year_unreadable' : 'year_out_of_range',
+          message: n == null
+            ? `조회 연도를 수로 읽지 못했습니다 (year=${rawYear.slice(0, 20)}) `
+              + '— 리포트를 만들지 않았습니다'
+            : `조회 연도가 집계 범위를 벗어났습니다 (year=${n}, 가능 2009~${thisYear + 1}) `
+              + '— 리포트를 만들지 않았습니다',
+        }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+      }
+      year = n;
+    }
     return NextResponse.json(generateTaxReport(year), {
       headers: { 'Cache-Control': 'no-store' },
     });
