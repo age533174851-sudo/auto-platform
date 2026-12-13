@@ -12,7 +12,7 @@ import { listStrategies, saveStrategy } from './store';
 // **판정은 여기서 새로 적지 않는다.** `syncPlan` 이 이미 그 판정을 하고
 // 시험까지 붙어 있었는데(`runStrategySyncTests`), 이 파일이 그것을 **부르지
 // 않았다** — `CLAUDE.md` "만들어 놓고 배선을 안 함".
-import { syncPlan, type SyncItem } from './syncPlan';
+import { syncPlan, updatedAtUnreadable, type SyncItem } from './syncPlan';
 
 const PULLED_KEY  = 'tg_strategies_synced_at_v1';
 
@@ -69,6 +69,37 @@ export interface PullResult {
  *
  * 이제 **내려받을 것만 내려받고, 충돌은 손대지 않고 돌려준다.**
  */
+/**
+ * `saveStrategy` 가 `null` 을 돌려준 **이유**.
+ *
+ * ★ **이 함수가 생긴 이유 — 내가 만든 회귀다.**
+ *
+ * 이 PR 의 앞 커밋에서 `store.writeAll` 이 성공 여부를 돌려주게 바뀌었고,
+ * 그래서 `saveStrategy` 의 `null` 이 **두 가지**를 뜻하게 됐다:
+ *
+ *   ① 서버가 준 수정 시각을 읽을 수 없다 (`keepUpdatedAt` 가 거절)
+ *   ② 이 브라우저에 **쓰지 못했다** (용량 초과·저장 차단)
+ *
+ * 그런데 여기 문구는 ①만 적고 있었다. 2026-12-09 실측 (`store.ts` 를 가짜
+ * `localStorage` 로 직접 실행):
+ *
+ *   시각 NaN      → null · updatedAtUnreadable=true  → ① 이 맞다
+ *   시각 'nope'   → null · updatedAtUnreadable=true  → ① 이 맞다
+ *   시각 5000 + 쓰기 실패 → null · updatedAtUnreadable=**false**
+ *                 → 그런데도 "서버가 준 수정 시각을 읽지 못했습니다" 라고
+ *                   **서버 탓을 했다.** 확인하지 않은 원인을 적은 것이다
+ *
+ * 둘은 `updatedAtUnreadable` **정본**으로 정확히 갈린다(위 표). 사유 판정을
+ * 한 곳에 두고 그것만 부른다 — 문구를 두 벌로 늘리지 않는다.
+ */
+export function downloadFailReason(row: unknown): string {
+  return updatedAtUnreadable(row)
+    ? '서버가 준 수정 시각을 읽지 못했습니다 — 지금 시각으로 지어내면'
+      + ' 다른 기기의 진짜 변경을 이깁니다'
+    : '이 브라우저에 저장하지 못했습니다 (저장 공간이 가득 찼거나 막혀 있습니다)'
+      + ' — 내려받은 것으로 세지 않습니다';
+}
+
 export async function pullStrategies(): Promise<PullResult> {
   const none = { merged: 0, conflicts: [] as SyncItem[], uploadsPending: 0 };
   if (typeof window === 'undefined') return { ok: false, ...none };
@@ -109,10 +140,8 @@ export async function pullStrategies(): Promise<PullResult> {
       // **서버가 적은 시각을 그대로 둔다.** 지금으로 다시 찍으면 다음
       // 기기에서 비교가 뒤집힌다.
       if (saveStrategy(row, { keepUpdatedAt: true }) != null) { merged++; continue; }
-      // 시각을 못 읽어서 저장을 거절했다. **내려받은 것으로 세지 않는다.**
-      unreadable.push({ ...item, action: 'CONFLICT',
-        reason: '서버가 준 수정 시각을 읽지 못했습니다 — 지금 시각으로 지어내면'
-          + ' 다른 기기의 진짜 변경을 이깁니다' });
+      // 저장이 안 됐다. **내려받은 것으로 세지 않고, 왜인지도 지어내지 않는다.**
+      unreadable.push({ ...item, action: 'CONFLICT', reason: downloadFailReason(row) });
     }
 
     const conflicts = [...plan.conflicts, ...unreadable];

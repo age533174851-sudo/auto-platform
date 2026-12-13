@@ -89,7 +89,35 @@ export async function POST(req: NextRequest) {
     const { count, error: cErr } = await (c.sb as any).from('sub_accounts')
       .select('id', { count: 'exact', head: true }).eq('user_id', c.uid);
     if (cErr) throw new Error(cErr.message);
-    if ((count ?? 0) >= MAX_ACCOUNTS) {
+
+    // ── 세지 못했으면 **만들지 않는다** ──
+    //
+    // 예전에는 `(count ?? 0) >= MAX_ACCOUNTS` 였다. `count: 'exact', head: true`
+    // 는 개수를 응답 헤더로 받으므로, 프록시가 그 헤더를 지우면 `error` 없이
+    // `count`가 `null`로 온다. 그러면 그 식은 **0으로 읽어 한도를 통과**시킨다.
+    //
+    // 실측(main b1032e91, 이 라우트를 직접 호출):
+    //   count=3        → 200 ok=true  · insert 1   (정상)
+    //   count=20       → 400 too_many · insert 0   (세어지면 막는다)
+    //   count=null     → 200 ok=true  · **insert 1**
+    //   count=undefined→ 200 ok=true  · **insert 1**
+    //   count='abc'    → 200 ok=true  · **insert 1**
+    //
+    // 같은 저장소가 이미 더 엄하게 닫은 선례가 있다 —
+    // `/api/paper/account` 는 열린 포지션 수를 못 세면 503 으로 멈추고
+    // "0건이라는 뜻이 아닙니다"를 적는다. 여기도 같은 모양으로 둔다.
+    // 이 표의 값은 주문을 실제로 막으므로(체크리스트 SUBACCOUNT_LIMIT)
+    // 몇 개인지 모르는 상태에서 하나 더 만들면 그 한도가 무르게 바뀐다.
+    // `typeof NaN === 'number'` 이므로 유한성까지 본다.
+    // 유한해도 음수·분수는 개수가 아니다. 깨진 개수로 남은 한도를 만들지 않는다.
+    if (typeof count !== 'number' || !Number.isFinite(count)
+      || !Number.isInteger(count) || count < 0) {
+      return NextResponse.json({
+        ok: false, error: 'account_count_unreadable',
+        message: '서브계좌가 몇 개인지 확인하지 못해 만들지 않았습니다 — 0개라는 뜻이 아닙니다',
+      }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+    }
+    if (count >= MAX_ACCOUNTS) {
       return NextResponse.json({
         ok: false, error: 'too_many',
         message: `서브계좌는 ${MAX_ACCOUNTS}개까지입니다`,

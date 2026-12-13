@@ -42,6 +42,26 @@ export interface PaperRunnerStatus {
   reason: string;
 }
 
+/**
+ * 회차 기록이 **`null` 일 때** 쓰는 말. 두 분기가 이 하나를 쓴다.
+ *
+ * `lastRunAt` 이 `null` 인 것은 두 가지다 — **한 번도 안 돌았거나, 기록을
+ * 읽지 못했거나.** 호출부(`/api/paper/automation`)는 봇별 최신 회차 조회가
+ * 실패하면 그 봇을 빈 값으로 넘긴다. 그래서 `null` 을 「없음」으로 단정하면
+ * 조회가 실패한 날 **있는 기록을 없다고 적는** 것이 된다.
+ *
+ * 같은 미지에 두 분기가 서로 다른 말을 하고 있었다 (실행으로 확인):
+ *   · 실행기 살아있음 분기 → "아직 한 번도 돌지 않았거나 기록을 읽지 못했습니다"
+ *   · 예약 대체 분기       → "완료된 평가 없음" / "완료된 평가 기록이 없습니다"
+ * 뒤쪽이 단정이다. 문장을 두 곳에 두면 한쪽만 고쳐진다 — 그래서 한 곳에 둔다.
+ *
+ * `heartbeatReadFailed` 를 따로 받는 것과 같은 이유다: 확인하지 못한 것을
+ * 확인한 것처럼 적지 않는다.
+ */
+export const NO_RUN_RECORD_HEADLINE = '회차 기록 확인 안 됨';
+export const NO_RUN_RECORD_REASON =
+  '완료된 회차 기록이 하나도 읽히지 않았습니다 — 아직 한 번도 돌지 않았거나 기록을 읽지 못했습니다';
+
 const ms = (v: any): number | null => {
   if (v == null || typeof v === 'boolean') return null;
   const n = typeof v === 'number' ? v : Date.parse(String(v));
@@ -110,9 +130,10 @@ export function paperRunnerStatus(i: {
         reason: `마지막 완료 ${formatAge(a.ageMs)} 전 · 현재 가동과 예약 실행 간격은 미확인` };
     }
     return { ...base, code: lastRunMs == null ? 'NEVER_RAN' : 'OVERDUE',
-      running: false, headline: lastRunMs == null ? '완료된 평가 없음' : '평가 지연',
+      running: false,
+      headline: lastRunMs == null ? NO_RUN_RECORD_HEADLINE : '평가 지연',
       reason: lastRunMs == null
-        ? '완료된 평가 기록이 없습니다 · 현재 가동과 예약 실행 간격은 미확인'
+        ? `${NO_RUN_RECORD_REASON} · 현재 가동과 예약 실행 간격은 미확인`
         : `마지막 완료 ${formatAge(a.ageMs)} 전 · 봇 주기 대비 평가 지연 · 현재 가동과 예약 실행 간격은 미확인` };
   }
 
@@ -159,9 +180,8 @@ export function paperRunnerStatus(i: {
   if (lastRunMs == null) {
     return {
       ...base, code: 'NEVER_RAN', running: false,
-      headline: `켜진 봇 ${enabledBots}개 · 회차 기록 없음`,
-      reason: '실행기는 살아 있는데 이 계정의 회차 기록이 하나도 없습니다 — '
-        + '아직 한 번도 돌지 않았거나 기록을 읽지 못했습니다',
+      headline: `켜진 봇 ${enabledBots}개 · ${NO_RUN_RECORD_HEADLINE}`,
+      reason: `실행기는 살아 있습니다 · ${NO_RUN_RECORD_REASON}`,
     };
   }
 

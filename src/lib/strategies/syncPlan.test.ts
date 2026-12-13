@@ -10,7 +10,8 @@
 //  3. 양쪽이 다 바뀌었는데 조용히 최신 것을 고르는 것 — 진 쪽의 변경은
 //     흔적도 없이 사라지고, 사용자는 자기가 바꾼 게 안 먹혔다고만 안다
 import { test, assert, eq } from '../../test/harness';
-import { syncPlan, listVerdict, fingerprintOf, fromRow, updatedAtUnreadable } from './syncPlan';
+import { syncPlan, listVerdict, fingerprintOf, fromRow, updatedAtUnreadable,
+  rowToStrategy, toRow } from './syncPlan';
 
 const S = (id: string, over: any = {}): any =>
   ({ id, name: id, enabled: false, tp: 1, updatedAt: 1000, createdAt: 0, ...over });
@@ -302,5 +303,163 @@ export function runStrategySyncTests() {
     eq(v.complete, false);
     eq(v.source, 'BROWSER');
     assert(v.warning.includes('서버 목록을 읽지 못해'), v.warning);
+  });
+
+  // ── 라우트가 들고 있던 사본 — 같은 판정으로 모았다 ─────────
+  //
+  // `api/strategies/sync/route.ts` 가 제 사본으로 줄↔전략을 읽고 있었고,
+  // 그 사본만 시각을 지어냈다. 여기 적는 값은 **라우트 모듈을 그대로
+  // 돌려서 잰 것**이다 (2026-12-09).
+
+  /** 못 읽은 시각 11가지 — `fromRow` 주석의 목록과 같다 */
+  const UNREADABLE: any[] = [undefined, null, '', '   ', 'not-a-date', '2026-13-45',
+    true, {}, [], NaN, Infinity];
+
+  test('★ 못 읽은 updated_at 이 "지금"이 되지 않는다 (덮어쓰기의 원인)', () => {
+    // 고치기 전 라우트 사본:
+    //   updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : Date.now()
+    // → undefined · null · '' · NaN 이 **지금**이 됐다. "지금"은 언제나
+    //   마지막 동기화보다 뒤이므로 `syncPlan` 이 remoteChanged 로 읽고
+    //   DOWNLOAD 를 골라 **이 브라우저의 수정을 조용히 덮는다.**
+    const now = Date.now();
+    const bad: string[] = [];
+    for (const v of UNREADABLE) {
+      const r = rowToStrategy({ id: 'str-1', updated_at: v, created_at: v });
+      if (!r) { bad.push(`${String(v)}: null 이 나왔다`); continue; }
+      if (Math.abs((r.updatedAt as number) - now) < 60_000) {
+        bad.push(`${String(v)}: updatedAt 이 지금(${r.updatedAt})이 됐다`);
+      }
+      if (r.updatedAtReadable !== false) bad.push(`${String(v)}: readable 깃발이 ${String(r.updatedAtReadable)}`);
+      if (r.createdAtReadable !== false) bad.push(`${String(v)}: createdAt 깃발이 ${String(r.createdAtReadable)}`);
+      if (!Number.isFinite(r.updatedAt)) bad.push(`${String(v)}: updatedAt 이 수가 아니다 (${String(r.updatedAt)})`);
+      if (!updatedAtUnreadable(r)) bad.push(`${String(v)}: updatedAtUnreadable 이 못 잡았다`);
+    }
+    eq(bad.join(' | '), '');
+  });
+
+  test('★ 못 읽은 시각의 서버 줄은 DOWNLOAD 가 아니라 CONFLICT 다', () => {
+    // 덮어쓰기가 실제로 막히는지 — 판정기까지 이어서 본다.
+    const local = [S('x', { tp: 2, updatedAt: 5_000 })];
+    const remote = [rowToStrategy({ id: 'x', tp: 9, updated_at: 'nope', created_at: 'nope' })];
+    const p = syncPlan({ local, remote, remoteReadOk: true, lastSyncAtMs: 1_000 });
+    eq(p.downloads.length, 0);
+    eq(p.uploads.length, 0);
+    eq(p.conflicts.length, 1);
+    assert(p.conflicts[0].reason.includes('언제 바뀌었는지 확인하지 못했습니다'), p.conflicts[0].reason);
+    eq(p.conflicts[0].remoteUpdatedAt, null);
+  });
+
+  test('★ 못 읽은 시각 11가지 전부 — 한쪽이 조용히 이기지 않는다', () => {
+    // 고치기 전(기준 52967828, 라우트 모듈을 그대로 돌려서 잰 값):
+    //   undefined · null · '' · NaN  → updatedAt = **지금** → remoteChanged
+    //     → **DOWNLOAD** (이 브라우저의 수정이 조용히 사라진다) 4건
+    //   나머지 7가지                  → updatedAt = NaN → JSON 으로 null → CONFLICT
+    // 고친 뒤: 11/11 **CONFLICT**.
+    const bad: string[] = [];
+    for (const v of UNREADABLE) {
+      const r = rowToStrategy({ id: 'x', tp: 9, updated_at: v, created_at: v });
+      const p = syncPlan({ local: [S('x', { tp: 2, updatedAt: 5_000 })], remote: [r],
+        remoteReadOk: true, lastSyncAtMs: 1_000 });
+      if (p.conflicts.length !== 1 || p.downloads.length || p.uploads.length) {
+        bad.push(`${String(v)}: 충돌 ${p.conflicts.length} · 내림 ${p.downloads.length}`
+          + ` · 올림 ${p.uploads.length}`);
+      }
+    }
+    eq(bad.join(' | '), '');
+  });
+
+  test('★ 대조군 — 읽히는 시각은 그대로 내려받는다', () => {
+    const r = rowToStrategy({ id: 'x', updated_at: '2026-12-01T00:00:00Z', created_at: '2026-11-01T00:00:00Z' });
+    eq(r!.updatedAtReadable, true);
+    eq(r!.updatedAt, Date.parse('2026-12-01T00:00:00Z'));
+    // 로컬은 마지막 동기화 이후 안 바뀌었고 서버만 바뀌었다 → DOWNLOAD
+    const p = syncPlan({ local: [S('x', { tp: 2, updatedAt: 500 })], remote: [r],
+      remoteReadOk: true, lastSyncAtMs: 1_000 });
+    eq(p.downloads.length, 1);
+    eq(p.conflicts.length, 0);
+  });
+
+  test('★ 라우트가 돌려주던 칸은 그대로 있다 (응답 모양을 깨지 않는다)', () => {
+    const r: any = rowToStrategy({
+      id: 'x', name: 'n', asset: 'BTC', market: 'crypto', timeframe: '4h',
+      mode: 'paper', action: 'sell', conditions: [{ indicator: 'RSI' }],
+      order_spec: { type: 'market', amount: 10, currency: 'KRW' },
+      risk: { stopLossPct: 2 }, enabled: true, source: 'ai', prompt: 'p',
+      updated_at: '2026-12-01T00:00:00Z', created_at: '2026-11-01T00:00:00Z',
+    });
+    eq(r.action, 'sell');
+    eq(r.timeframe, '4h');
+    eq(r.order.amount, 10);
+    eq(r.risk.stopLossPct, 2);
+    eq(r.enabled, true);
+    eq(r.source, 'ai');
+    eq(r.prompt, 'p');
+    eq(r.conditions.length, 1);
+    // 빈 줄의 기본값도 예전과 같다
+    const d: any = rowToStrategy({ id: 'y', updated_at: 0, created_at: 0 });
+    eq(d.market, 'crypto'); eq(d.timeframe, '1h'); eq(d.mode, 'paper'); eq(d.action, 'buy');
+    eq(d.order.currency, 'KRW'); eq(d.risk.stopLossPct, 0); eq(d.source, 'manual');
+    eq(d.enabled, false);
+  });
+
+  test('★ 못 읽은 시각으로는 DB 줄을 만들지 않는다 (1970 도 예외도 없다)', () => {
+    // 고치기 전 라우트 사본: `new Date(s.updatedAt).toISOString()`
+    //   undefined · 'not-a-date' · {} · NaN → **RangeError** → batch 전체 500
+    //   null                              → **1970-01-01 이 DB 에 적힌다**
+    const bad: string[] = [];
+    for (const v of [...UNREADABLE, 1e300, -1e300, 8.64e15 + 1]) {
+      let got: any;
+      try { got = toRow({ id: 'x', name: 'n', updatedAt: v, createdAt: v }, 'uid'); }
+      catch (e: any) { bad.push(`${String(v)}: 던졌다 (${e?.constructor?.name})`); continue; }
+      if (!('bad' in got)) {
+        bad.push(`${String(v)}: 거절하지 않고 ${JSON.stringify((got as any).row.updated_at)} 을 적으려 했다`);
+        continue;
+      }
+      if (!got.bad.includes('시각')) bad.push(`${String(v)}: 이유에 '시각'이 없다 — ${got.bad}`);
+      if (!got.bad.includes('n')) bad.push(`${String(v)}: 어느 전략인지 안 적었다 — ${got.bad}`);
+    }
+    eq(bad.join(' | '), '');
+  });
+
+  test('★ 대조군 — 읽히는 시각은 예전과 똑같은 줄을 만든다', () => {
+    const s = { id: 'x', name: 'n', asset: 'BTC', market: 'crypto', timeframe: '4h',
+      mode: 'paper', action: 'sell', conditions: [{ indicator: 'RSI' }],
+      order: { type: 'market', amount: 10, currency: 'KRW' }, risk: { stopLossPct: 2 },
+      enabled: true, source: 'ai', prompt: 'p',
+      createdAt: Date.parse('2026-11-01T00:00:00Z'), updatedAt: Date.parse('2026-12-01T00:00:00Z') };
+    const got = toRow(s, 'uid-1') as any;
+    assert(!('bad' in got), JSON.stringify(got));
+    eq(got.row.user_id, 'uid-1');
+    eq(got.row.created_at, '2026-11-01T00:00:00.000Z');
+    eq(got.row.updated_at, '2026-12-01T00:00:00.000Z');
+    eq(got.row.order_spec, s.order);
+    eq(got.row.risk, s.risk);
+    eq(got.row.action, 'sell');
+    eq(got.row.enabled, true);
+    eq(got.row.prompt, 'p');
+    eq(got.row.source, 'ai');
+  });
+
+  test('★ 켜 둔 봇을 저장하다가 끄지 않는다', () => {
+    // 읽기(`fromRow`)는 `=== true` 로 조여야 하지만, **쓰기를 조이면**
+    // `'true'`·`1` 로 저장된 켜진 봇이 DB 에 false 로 적혀 꺼진다.
+    const base = { id: 'x', name: 'n', createdAt: 1000, updatedAt: 2000 };
+    for (const v of [true, 'true', 1]) {
+      const got = toRow({ ...base, enabled: v }, 'u') as any;
+      eq(got.row.enabled, true);
+    }
+    for (const v of [false, undefined, null, 0, '']) {
+      const got = toRow({ ...base, enabled: v }, 'u') as any;
+      eq(got.row.enabled, false);
+    }
+  });
+
+  test('★ id 가 없는 줄은 지어내지 않는다', () => {
+    eq(rowToStrategy({ updated_at: 0 }), null);
+    eq(rowToStrategy(null), null);
+    for (const s of [null, undefined, 'x', [], { name: 'n' }]) {
+      const got: any = toRow(s, 'u');
+      assert('bad' in got, JSON.stringify(got));
+    }
   });
 }

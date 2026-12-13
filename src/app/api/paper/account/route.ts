@@ -16,6 +16,7 @@
 // 남의 가상 계좌를 URL만 바꿔 들여다볼 수 있었다는 뜻이다. 여기서는
 // 인증 헤더에서만 사용자를 얻는다.
 import { NextRequest, NextResponse } from 'next/server';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 
 export const dynamic = 'force-dynamic';
@@ -336,7 +337,24 @@ export async function POST(req: NextRequest) {
     }, { headers: { 'Cache-Control': 'no-store' } });
   }
 
-  const amount = Number(body?.amount);
+  // 충전 금액은 **수 읽기 정본**으로 읽는다.
+  //
+  // 예전에는 `Number(body?.amount)` 였다. 바로 아래 관문이
+  // `!Number.isFinite(amount) || amount <= 0` 이므로 **수가 아니었는데
+  // 수로 접힌 값은 그 관문을 지나간다.** 이 라우트를 돌려 잰 값:
+  //
+  //   amount: true      → 1 USDT 충전      · 초기자본 10,000 → 10,001
+  //   amount: [50000]   → 50,000 USDT 충전 · 초기자본 10,000 → 60,000
+  //   amount: [[250]]   → 250 USDT 충전
+  //   amount: ['1000']  → 1,000 USDT 충전
+  //
+  // 잔고만 틀리는 것이 아니다. 충전은 **초기자본도 같이 올린다**(아래
+  // 주석 참고) — 수익률의 분모가 바뀌고, 그건 되돌릴 수 없다.
+  //
+  // 읽히는 값은 그대로 넘긴다: `500` · `'500'` · `'5e2'` 는 500 이고,
+  // `false` · `'abc'` · `{}` · `null` · `0` · `-5` · `''` 는 **예전과 똑같이**
+  // 아래 관문에서 걸린다. 한도(MAX_DEPOSIT)도 그대로다.
+  const amount = positionAmountOrNull(body?.amount) ?? NaN;
   if (!Number.isFinite(amount) || amount <= 0) {
     return NextResponse.json({
       ok: false, error: 'invalid_amount', message: `충전 금액이 유효하지 않습니다 (${body?.amount})`,
