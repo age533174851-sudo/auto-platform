@@ -2,6 +2,7 @@
 import { A } from '@/lib/theme/colors';
 import { errorTextOf } from '@/lib/http/errorText';
 import { lossPreview } from '@/lib/engine/orderSizing';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 // src/components/terminal/OrderPane.tsx
 //
 // 호가판과 주문판. **따로 export한다.**
@@ -642,9 +643,25 @@ export const OrderFormPanel = memo(function OrderFormPanel({
   // 거래소는 언제나 코인 개수로 받는다. 사용자가 USDT로 적었으면 화면이
   // 나눠서 개수를 만든다. 그 환산을 서버에도 두면 두 곳이 나누게 되고,
   // 그러면 실제로 나간 수량이 어느 쪽 계산인지 알 수 없다.
-  const unitPx = Number(price) || mid || 0;
-  /** 사용자가 입력란에 적은 숫자 (단위는 unit) */
-  const typedQty = Number(qty);
+  // ── 적은 글자를 수로 읽는 일은 **이 두 줄에서만** 한다 ──
+  //
+  // `Number('0x10')` 은 16이다. 두 칸은 사용자가 적은 글자를 그대로
+  // 들고 있고(`inputMode="decimal"` 은 키보드 힌트일 뿐 검증이 아니며
+  // 붙여넣기는 막히지 않는다), 아래에서 본문에 실어 보낸다. 그래서
+  // **서버의 거부 규칙은 이미 수가 된 16만 보고 통과시킨다** —
+  // 지정가 칸에 `0x10`, USDT 총액에 1000을 적으면 환산 기준가가
+  // 50,000 대신 16이 되어 62.5개가 나갔다(의도는 0.02개).
+  //
+  // 규칙은 `closeEvidence.positionAmountOrNull` 한 곳에 있다. 화면이
+  // 자기 규칙을 들고 있으면 서버와 갈리고, 갈리면 한쪽만 고쳐진다.
+  /** 지정가 칸을 수로 읽은 값. 못 읽었으면 null (0과 구분된다) */
+  const priceNum = positionAmountOrNull(price);
+  const unitPx = (priceNum || mid) || 0;
+  /** 사용자가 입력란에 적은 숫자 (단위는 unit). 못 읽었으면 NaN */
+  const typedQty = positionAmountOrNull(qty) ?? NaN;
+  /** 적었는데 수로 읽지 못한 칸 — 화면에 적고, 보내지 않는다 */
+  const priceUnreadable = orderType === 'LIMIT' && price.trim() !== '' && priceNum == null;
+  const qtyUnreadable = qty.trim() !== '' && positionAmountOrNull(qty) == null;
   /**
    * 실제로 주문에 나갈 코인 개수.
    *
@@ -853,7 +870,7 @@ export const OrderFormPanel = memo(function OrderFormPanel({
   // 한 눈금 = 표시 자릿수의 최소 단위. 가격이 없으면 움직이지 않는다 —
   // 0에서 시작하면 엉뚱한 지정가가 만들어진다.
   const nudgePrice = (dir: 1 | -1) => {
-    const cur = Number(price) || mid;
+    const cur = priceNum || mid;
     if (!Number.isFinite(cur as number) || (cur as number) <= 0) return;
     const step = (cur as number) >= 1000 ? 0.1 : (cur as number) >= 1 ? 0.001 : 0.00001;
     const next = Math.max(0, (cur as number) + dir * step);
@@ -892,7 +909,7 @@ export const OrderFormPanel = memo(function OrderFormPanel({
     // 같은 버튼이 두 뜻을 갖는데 예전에는 언제나 잔고 기준이라, 청산 탭에서
     // 50%를 누르면 **가진 것과 무관한 수량**이 들어갔다.
     if (reduceOnly) { setClosePercentIntent(pct); return; }
-    const px = Number(price) || mid || 0;
+    const px = (priceNum || mid) || 0;
     // 잔고를 모르면 비율 계산이 불가능하다. 임의 값으로 채우지 않는다.
     if (px <= 0 || balanceUsd == null) return;
     // 이 비율로 열 명목가(USDT). 코인 개수는 여기서 나눠 만든다.
@@ -924,7 +941,7 @@ export const OrderFormPanel = memo(function OrderFormPanel({
    * 여기서 다시 쓰면 확인창에 적히는 손실과 어긋난다.
    */
   const setByRisk = async (riskPct: number) => {
-    const px = orderType === 'LIMIT' ? (Number(price) || mid || 0) : (mid || 0);
+    const px = orderType === 'LIMIT' ? ((priceNum || mid) || 0) : (mid || 0);
     const { planSize } = await import('@/lib/engine/orderSizing');
     const r = planSize({
       equity: balanceUsd, entryPrice: px,
@@ -985,6 +1002,20 @@ export const OrderFormPanel = memo(function OrderFormPanel({
       // 확인하지 못한 것이 거부가 된다. 서버가 진짜 판정자다.
       const sup = marketSupportsExchange((chosen as any)?.exchange_id, 'USDM');
       if (!sup.ok) { setMsg({ ok: false, text: sup.reason }); return; }
+    }
+    // ── 적었는데 수로 읽지 못한 칸 ──
+    //
+    // 아래의 '수량을 입력하세요'로 흘려보내지 않는다. 사용자는 **적었다** —
+    // 안 적은 것과 읽지 못한 것은 다른 일이고, 다르게 말해야 고칠 수 있다.
+    // 0으로 대신 보내지도 않는다: `0x10` 을 16으로 읽어 보내던 것이 이
+    // 결함의 원래 모습이다.
+    if (qtyUnreadable) {
+      setMsg({ ok: false, text: `수량을 수로 읽지 못했습니다 — 적으신 '${qty}' 대신 0이나 다른 수로 주문하지 않습니다. 0.5 처럼 십진수로 적어 주세요` });
+      return;
+    }
+    if (priceUnreadable) {
+      setMsg({ ok: false, text: `지정가를 수로 읽지 못했습니다 — 적으신 '${price}' 대신 시장가나 다른 수로 주문하지 않습니다. 50000 처럼 십진수로 적어 주세요` });
+      return;
     }
     // USDT로 적었으면 여기서 코인 개수가 된다. **가격을 모르면 환산이
     // 불가능하고, 그건 '수량을 안 적었다'와 다른 문제다** — 다르게 말한다.
@@ -1063,7 +1094,7 @@ export const OrderFormPanel = memo(function OrderFormPanel({
         // 계산은 orderSizing 한 곳에서 온다. 확인창이 자기 식을 들고
         // 있으면 여기 적힌 손실과 실제로 나가는 수량이 어긋난다.
         const { lossPreview } = await import('@/lib/engine/orderSizing');
-        const refPx = orderType === 'LIMIT' ? Number(price) : (mid ?? 0);
+        const refPx = orderType === 'LIMIT' ? (priceNum ?? NaN) : (mid ?? 0);
         const lp = lossPreview({
           equity: balanceUsd, entryPrice: refPx, qty: q,
           side: orderSide === 'BUY' ? 'LONG' : 'SHORT', pricePct: slPct,
@@ -1094,7 +1125,7 @@ export const OrderFormPanel = memo(function OrderFormPanel({
           // **어느 계좌인가.** 이 화면에서 되돌릴 수 없는 질문의 절반이다.
           isPaper ? '계좌      모의 (거래소에 나가지 않음)'
                   : `계좌      ${acct?.label || acct?.exchange_id || '연결'} · ${real ? '실전' : '테스트넷'}`,
-          `기준가    ${orderType === 'LIMIT' ? fmtPrice(Number(price)) : (mid != null ? fmtPrice(mid) : '시장가')}`,
+          `기준가    ${orderType === 'LIMIT' ? (priceNum != null ? fmtPrice(priceNum) : '확인 불가') : (mid != null ? fmtPrice(mid) : '시장가')}`,
           `손절      ${lp.stopPrice != null ? fmtPrice(lp.stopPrice) : '—'} (가격 ${slPct}%)`,
           // 못 구한 것을 0으로 적지 않는다. 0은 '안 잃는다'는 뜻이 된다.
           `예상 최대 손실  ${lp.loss != null ? `${fmtPrice(lp.loss)} USDT` : '계산 불가'}`
@@ -1165,7 +1196,7 @@ export const OrderFormPanel = memo(function OrderFormPanel({
           : {
               connectionId: modeResolution.connId, confirmToken: 'LIVE_ORDER_CONFIRMED',
               symbol: symbol.id, side: orderSide, type: orderType, quantity: q, leverage,
-              price: orderType === 'LIMIT' ? Number(price) || undefined : undefined,
+              price: orderType === 'LIMIT' ? (priceNum || undefined) : undefined,
               reduceOnly: reduceOnly || undefined,
               // 이 값이 빠져서 신규 진입이 전부 거부되고 있었다
               stopLossPct: reduceOnly ? undefined : slPct,
@@ -1764,12 +1795,24 @@ export const OrderFormPanel = memo(function OrderFormPanel({
         </button>
       </div>
 
+      {/* ── 적었는데 수로 읽지 못한 칸은 **누르기 전에** 적는다 ──
+          이 화면에 이미 적혀 있는 규칙이다: 누를 수 없는 것은 눌러 보고
+          알 일이 아니다. 0으로 대신 보내지도, 조용히 넘기지도 않는다. */}
+      {(qtyUnreadable || priceUnreadable) && (
+        <div style={{
+          margin: '-4px 0 0', fontSize: FS.micro, lineHeight: 1.6, color: C.warn, ...NUM,
+        }}>
+          {qtyUnreadable && <div>수량을 수로 읽지 못했습니다 — 0으로 대신 주문하지 않습니다. 0.5 처럼 십진수로 적어 주세요</div>}
+          {priceUnreadable && <div>지정가를 수로 읽지 못했습니다 — 시장가로 대신 보내지 않습니다. 50000 처럼 십진수로 적어 주세요</div>}
+        </div>
+      )}
+
       {/* **실제로 나갈 개수를 적는다.**
           USDT로 적으면 거래소에 나가는 것은 그 숫자가 아니라 나눈 결과다.
           그 값을 안 보여주면 사용자가 확인할 방법이 없고, 그러면 이 칸은
           '얼마인지 모르는 주문'을 만드는 칸이 된다.
           가격을 못 읽었으면 환산도 못 한다 — 그 사실을 그대로 적는다. */}
-      {qtyMode !== 'BASE_ASSET' && Number(qty) > 0 && (
+      {qtyMode !== 'BASE_ASSET' && typedQty > 0 && (
         <div style={{
           margin: '-4px 0 0', fontSize: FS.micro, lineHeight: 1.6,
           color: conv.ok ? C.faint : C.warn, ...NUM,
@@ -1941,7 +1984,7 @@ export const OrderFormPanel = memo(function OrderFormPanel({
               그래서 **기준을 적고 결과를 숫자로 보여준다.** 계산은
               orderSizing에서 온다 — 확인창과 같은 함수다. */}
           {(() => {
-            const refPx = orderType === 'LIMIT' ? (Number(price) || mid) : mid;
+            const refPx = orderType === 'LIMIT' ? (priceNum || mid) : mid;
             // ── 어느 수량으로 계산하는가 ──
             //
             // **화면에 이 문구가 떠 있었다:** "수량이 없어 손실을
@@ -2007,7 +2050,7 @@ export const OrderFormPanel = memo(function OrderFormPanel({
               여기서만 환산하면 나머지는 손댈 필요가 없다 — 단위를 두 벌로
               들고 다니면 한쪽만 갱신되는 순간 손절가가 조용히 달라진다. */}
           {(() => {
-            const ref0 = orderType === 'LIMIT' ? (Number(price) || mid) : mid;
+            const ref0 = orderType === 'LIMIT' ? (priceNum || mid) : mid;
             if (ref0 == null || !(ref0 > 0)) return null;
             return (
               <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 4 }}>
@@ -2038,7 +2081,7 @@ export const OrderFormPanel = memo(function OrderFormPanel({
           {(() => {
             // 결과 손절가와, 그게 청산 안쪽인지. %만 보면 배율이 높을 때
             // 손절이 청산 너머라는 것을 알 수 없다.
-            const ref = orderType === 'LIMIT' ? (Number(price) || mid) : mid;
+            const ref = orderType === 'LIMIT' ? (priceNum || mid) : mid;
             if (ref == null || !(ref > 0)) return null;
             const buyStop = ref * (1 - slPct / 100);
             const sellStop = ref * (1 + slPct / 100);
