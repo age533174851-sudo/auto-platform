@@ -316,7 +316,9 @@ export interface GateSpotFill {
  * 것**이지 0이 아니다. 0으로 적으면 화면에 '미체결'로 보이고, 사용자는
  * 같은 주문을 다시 넣는다.
  */
-export function gateSpotFillOf(order: any): GateSpotFill {
+export function gateSpotFillOf(
+  order: any, request?: Pick<GateSpotPlanInput, 'side' | 'type'>,
+): GateSpotFill {
   const num = (v: any): number | null => {
     if (v == null || v === '') return null;
     const n = Number(v);
@@ -326,9 +328,14 @@ export function gateSpotFillOf(order: any): GateSpotFill {
   const status = order?.status != null ? String(order.status) : null;
   const amount = num(order?.amount);
   const left = num(order?.left);
+  // 시장가 매수의 amount/left는 결제통화다. 요청을 함께 받아 응답에
+  // type/side가 빠져도 100 USDT를 100 BTC 체결로 만들지 않는다.
+  const amountIsQuote = (request?.type === 'MARKET' && request.side === 'BUY')
+    || (String(order?.type ?? '').toLowerCase() === 'market'
+      && String(order?.side ?? '').toLowerCase() === 'buy');
 
   let filledQty: number | null = null;
-  if (amount != null && left != null) filledQty = Math.max(0, amount - left);
+  if (!amountIsQuote && amount != null && left != null) filledQty = Math.max(0, amount - left);
   // 시장가 매수는 amount가 금액이라 위 뺄셈이 수량이 아니다.
   // Gate가 따로 주는 체결 수량이 있으면 그쪽을 믿는다.
   const explicit = num(order?.filled_amount) ?? num(order?.filled_base_amount);

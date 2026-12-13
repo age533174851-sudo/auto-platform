@@ -600,7 +600,7 @@ async function placeGateSpot(
     //
     //   Gate 현물 어휘로 한 번 판정해서 **같은 값을** 양쪽에 쓴다.
     const { gateSpotFillOf } = await import('./gateSpotPlan');
-    const dupFill = gateSpotFillOf(dup.order);
+    const dupFill = gateSpotFillOf(dup.order, { side: ctx.side, type: ctx.type });
     const dupVerdict = gateSpotLedgerStatus({
       status: dupFill.status, filledQty: dupFill.filledQty, unfilled: dupFill.unfilled,
     });
