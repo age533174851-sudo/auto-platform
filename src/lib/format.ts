@@ -57,36 +57,71 @@ export function safeDisplay(value: unknown, fallback = '-'): string {
 }
 
 
-/** Safe date formatter — returns '방금 전' for invalid dates */
+/**
+ * 시각을 읽지 못했을 때 화면에 적는 말.
+ *
+ * **'방금 전'이 아니다.** 예전에는 못 읽은 시각도 '방금 전'이었고, 그래서
+ * 시각이 깨진 뉴스가 **가장 새 소식처럼** 보였다. 모르는 것은 모른다고
+ * 적는다 — 화면이 덜 예뻐도 틀리지는 않는다.
+ */
+export const TIME_UNKNOWN_TEXT = '시각 확인 불가';
+
+/**
+ * 화면에 쓸 시각을 epoch ms 로 읽는다. **못 읽으면 `null`.**
+ *
+ * 왜 `new Date(x)` 를 그대로 쓰지 않나
+ * ─────────────────────────────────
+ * `new Date(x)` 는 시각이 아닌 것도 날짜로 만든다. 실측(이 파일의 두
+ * 함수를 직접 호출, main 9ba32c72):
+ *   `true`  → "1월 1일 오전 12:00"   ← 1970년이 진짜 날짜처럼 보인다
+ *   `[1]`   → "1월 1일"              ← 같다
+ * 그래서 **글자·수·Date 만** 시각으로 받는다. 참·거짓·배열·객체는
+ * 시각이 아니다.
+ */
+export function displayTimeMsOrNull(value: unknown): number | null {
+  if (value instanceof Date) {
+    const t = value.getTime();
+    return Number.isFinite(t) ? t : null;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value !== 'string') return null;
+  const s = value.trim();
+  if (!s) return null;
+  const t = new Date(s).getTime();
+  return Number.isFinite(t) ? t : null;
+}
+
+/** Safe date formatter — 못 읽은 시각은 `TIME_UNKNOWN_TEXT` 로 적는다 */
 export function formatNewsDate(value: unknown): string {
-  if (!value) return '방금 전';
+  const t = displayTimeMsOrNull(value);
+  if (t == null) return TIME_UNKNOWN_TEXT;
   try {
-    const d = new Date(value as any);
-    if (!Number.isFinite(d.getTime())) return '방금 전';
-    return d.toLocaleString('ko-KR', {
+    return new Date(t).toLocaleString('ko-KR', {
       month: 'short', day: 'numeric',
       hour: '2-digit', minute: '2-digit',
     });
   } catch {
-    return '방금 전';
+    // 서식을 못 만든 것도 '방금 전'이 아니다
+    return TIME_UNKNOWN_TEXT;
   }
 }
 
 /** Relative time: "5분 전", "2시간 전", "어제" */
 export function formatRelativeTime(value: unknown): string {
-  if (!value) return '방금 전';
+  const t = displayTimeMsOrNull(value);
+  if (t == null) return TIME_UNKNOWN_TEXT;
   try {
-    const d = new Date(value as any);
-    const t = d.getTime();
-    if (!Number.isFinite(t)) return '방금 전';
     const diffSec = Math.floor((Date.now() - t) / 1000);
+    // 읽은 시각이 1분 안이면 **진짜로** 방금이다 — 이 가지는 그대로 둔다
     if (diffSec < 60)      return '방금 전';
     if (diffSec < 3600)    return Math.floor(diffSec / 60) + '분 전';
     if (diffSec < 86400)   return Math.floor(diffSec / 3600) + '시간 전';
     if (diffSec < 604800)  return Math.floor(diffSec / 86400) + '일 전';
-    return d.toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' });
+    return new Date(t).toLocaleDateString('ko-KR', { month: 'short', day: 'numeric' });
   } catch {
-    return '방금 전';
+    return TIME_UNKNOWN_TEXT;
   }
 }
 
