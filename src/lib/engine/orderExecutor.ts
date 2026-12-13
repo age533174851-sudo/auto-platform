@@ -2242,7 +2242,12 @@ export async function reconcilePendingOrders(
       const pr: any = await bf.getFuturesPositions(creds.apiKey, creds.apiSecret, creds.testnet);
       if (pr?.success) {
         posBySymbol = new Map(
-          (pr.positions as any[]).map((p: any) => [String(p.symbol).toUpperCase(), Number(p.amount) || 0]),
+          // **`|| 0`으로 접지 않는다** (#439). `getFuturesPositions`는 읽을 수
+          // 없는 수량 행을 `amount: NaN`으로 남긴다 — '있다·모른다'다. 그것을
+          // 0으로 바꾸면 기준값 0과 같아 "포지션 그대로"가 되고, 주문 미발견과
+          // 합쳐져 FAILED(전송 안 됨) 확정 → 재전송이 열린다. NaN은 그대로
+          // 넘겨 `resolveUnknown`이 '교차 확인 불가'로 읽게 한다.
+          (pr.positions as any[]).map((p: any) => [String(p.symbol).toUpperCase(), Number(p.amount)]),
         );
       }
     } catch { posBySymbol = null; }   // null이면 교차 확인 불가로 취급된다
