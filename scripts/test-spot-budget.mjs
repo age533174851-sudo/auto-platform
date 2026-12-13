@@ -57,9 +57,12 @@ for (const ext of ['.ts', '.tsx']) {
 STUBS.set('next/server', {
   NextResponse: { json: (body, init) => ({ __json: body, status: init?.status ?? 200 }) },
 });
+// `live_orders` 조회(= `.limit()`)의 응답을 시험이 갈아끼울 수 있게 둔다.
+// 기본값은 예전과 같다 — "읽었고 매수 기록이 없다".
+let LIVE_ORDERS = () => Promise.resolve({ data: [], error: null });
 const chain = {
   select: () => chain, eq: () => chain, in: () => chain, order: () => chain,
-  limit: () => Promise.resolve({ data: [] }), maybeSingle: () => Promise.resolve({ data: null }),
+  limit: () => LIVE_ORDERS(), maybeSingle: () => Promise.resolve({ data: null }),
 };
 STUBS.set('@/lib/supabase/server', {
   resolveUserId: async () => 'u-test',
@@ -225,4 +228,100 @@ test('코드만 받은 화면도 사람 문장을 본다 (errorText 정본에 �
     assert.ok(!t.includes(c), `${c} 가 errorText 표에 없다 — 화면에 코드가 그대로 보인다: ${t}`);
     assert.match(t, /숫자|예산/, `${c} 문장이 무엇에 대한 것인지 적지 않았다: ${t}`);
   }
+});
+
+// ── 적립 주기: 조회 실패를 "산 적 없음"으로 접지 않는다 ─────────────
+//
+// 실측(main 9ba32c72 에서 이 라우트를 직접 호출, 어제 매수 1건):
+//   조회 성공 · created_at 정상 → HOLD "적립 주기까지 6일 남았습니다"
+//   조회 실패(error)            → BUY  "7일 주기 적립 매수"   ← 또 산다
+//   created_at 'abc'·null·객체  → BUY  같다
+//
+// `lastBuyAt: null` 은 전략에게 **"산 적 없다"**로 읽히고, 그러면 주기
+// 가드(`ctx.lastBuyAt != null && …`)를 통째로 지나간다. 조회 실패와 시각
+// 판독 실패를 그 칸에 적으면 적립 전략이 주기를 무시한다.
+const DAY = 86_400_000;
+const BUY_ROW = (createdAt) => ({
+  signal_id: '[s:dca]sig-1', created_at: createdAt, side: 'BUY', symbol: 'BTCUSDT',
+});
+const dcaOf = async (qs = 'symbol=BTCUSDT&budget=1000&strategy=dca') => {
+  const r = await call(qs);
+  return r.__json?.results?.[0] ?? { action: null, reason: r.__json?.error };
+};
+const resetLedger = () => { LIVE_ORDERS = () => Promise.resolve({ data: [], error: null }); };
+
+test('전제: 어제 매수가 읽히면 적립 주기가 걸린다 (대조군)', async () => {
+  LIVE_ORDERS = () => Promise.resolve({
+    data: [BUY_ROW(new Date(Date.now() - DAY).toISOString())], error: null });
+  const r = await dcaOf();
+  resetLedger();
+  assert.equal(r.action, 'HOLD');
+  assert.match(r.reason, /주기까지 6일 남았/, r.reason);
+});
+
+test('매수 장부 조회가 실패하면 적립 전략은 사지 않는다', async () => {
+  // supabase 는 보통 `data: null` 과 함께 오류를 준다
+  LIVE_ORDERS = () => Promise.resolve({ data: null, error: { message: 'unavailable' } });
+  const r = await dcaOf();
+  resetLedger();
+  assert.equal(r.action, 'HOLD', '조회 실패가 BUY 가 됐다 — 주기 가드가 사라졌다');
+  assert.match(r.reason, /읽지 못/, r.reason);
+});
+
+test('오류가 왔는데 배열이 같이 와도 "읽었다"로 보지 않는다', async () => {
+  // `!Array.isArray(data)` 만 보면 이 모양이 통과한다 — `error` 를 봐야 한다
+  LIVE_ORDERS = () => Promise.resolve({ data: [], error: { message: 'partial' } });
+  const r = await dcaOf();
+  resetLedger();
+  assert.equal(r.action, 'HOLD', '오류를 무시하고 빈 목록으로 읽었다');
+  assert.match(r.reason, /읽지 못/, r.reason);
+});
+
+test('조회가 예외를 던져도 "첫 실행"이 되지 않는다', async () => {
+  LIVE_ORDERS = () => { throw new Error('boom'); };
+  const r = await dcaOf();
+  resetLedger();
+  assert.equal(r.action, 'HOLD', 'catch 가 못 읽음을 지웠다');
+  assert.match(r.reason, /읽지 못/, r.reason);
+});
+
+test('매수 시각을 못 읽은 줄은 그 전략의 주기를 모르는 것으로 둔다', async () => {
+  for (const bad of ['abc', null, '', '   ', 1, true, {}, []]) {
+    LIVE_ORDERS = () => Promise.resolve({ data: [BUY_ROW(bad)], error: null });
+    const r = await dcaOf();
+    assert.equal(r.action, 'HOLD', `created_at=${JSON.stringify(bad)} 에서 샀다`);
+    assert.match(r.reason, /읽지 못/, `${JSON.stringify(bad)}: ${r.reason}`);
+  }
+  resetLedger();
+});
+
+test('산 적이 없으면 적립 전략은 산다 — 못 읽음 가드가 이것까지 막지 않는다', async () => {
+  resetLedger();   // data: [] · error: null = 읽었고 기록이 없다
+  const r = await dcaOf();
+  assert.equal(r.action, 'BUY', '읽었는데 기록이 없는 것까지 막았다');
+  assert.match(r.reason, /적립 매수/, r.reason);
+});
+
+test('못 읽은 사실을 응답에도 적는다 — 0건과 구분한다', async () => {
+  LIVE_ORDERS = () => Promise.resolve({ data: null, error: { message: 'x' } });
+  const fail = await call('symbol=BTCUSDT&budget=1000&strategy=dca');
+  resetLedger();
+  const ok = await call('symbol=BTCUSDT&budget=1000&strategy=dca');
+  assert.match(String(fail.__json?.lastBuyUnknownReason), /읽지 못/,
+    '장부를 못 읽었는데 응답이 조용하다');
+  assert.equal(ok.__json?.lastBuyUnknownReason, null,
+    '읽었는데도 못 읽었다고 적는다');
+});
+
+test('★ 배선 — 라우트가 조회 오류를 다시 버리지 않는다', () => {
+  assert.ok(code.includes('const { data, error } = await sb.from(\'live_orders\')'),
+    '조회 오류를 받지 않는다');
+  assert.ok(code.includes('if (error || !Array.isArray(data))'),
+    '오류를 보지 않고 배열 여부만 본다');
+  assert.ok(/catch \{ ledgerUnreadable = true; \}/.test(code),
+    'catch 가 못 읽음을 표시하지 않는다');
+  assert.ok(code.includes('lastBuyUnknown: ledgerUnreadable || lastBuyUnknown.has(id)'),
+    '못 읽음을 전략에 전달하지 않는다');
+  assert.ok(!code.includes('new Date(r.created_at).getTime()'),
+    '라우트가 다시 시각을 접는다');
 });

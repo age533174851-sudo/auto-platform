@@ -9,7 +9,7 @@ import { join } from 'path';
 import {
   tagStrategy, strategyOf, attribute, canClose,
   canSpend, checkOverAllocation, detectConflicts, resolveConflict,
-  readExchangeQty, exchangeQtyFor,
+  readExchangeQty, exchangeQtyFor, orderTimeMsOrNull,
   type StrategyHolding, type Allocation, type StrategyIntent,
 } from './ledger';
 
@@ -458,5 +458,47 @@ export function runLedgerTests() {
       '라우트가 목록 판독 결과를 보지 않고 readable 을 정한다');
     assert(!src.includes('exchangeReadable = true;'), '라우트가 다시 무조건 readable 을 켠다');
     assert(src.includes('exchangeMarket'), '어느 시장을 조회했는지 응답에 적지 않는다');
+  });
+
+  console.log('[주문 행 시각 — 못 읽은 것을 0·NaN 으로 접지 않는다]');
+
+  test('정상 시각은 그대로 읽는다', () => {
+    const iso = '2026-12-12T03:04:05.000Z';
+    eq(orderTimeMsOrNull(iso), Date.parse(iso));
+    eq(orderTimeMsOrNull('2026-12-12'), Date.parse('2026-12-12'));
+    eq(orderTimeMsOrNull(' 2026-12-12T03:04:05Z '), Date.parse('2026-12-12T03:04:05Z'),
+      '앞뒤 공백은 사람이 흔히 넣는다');
+  });
+
+  test('못 읽은 시각은 null 이다 — 0 도 NaN 도 아니다', () => {
+    for (const bad of [
+      null, undefined, '', '   ', 'abc', '내일', true, false, [], {},
+      NaN, Infinity, -Infinity, 0, -1, ['2026-12-12'],
+      // 수는 받지 않는다 — `1` 이 1970년이 되어 어떤 주기도 지난 것이 된다
+      1, 1_700_000_000_000, 20261212,
+    ]) {
+      eq(orderTimeMsOrNull(bad as any), null, `${JSON.stringify(bad)} 를 수로 읽었다`);
+    }
+  });
+
+  test('못 읽은 시각이 "가장 오래된 매수"가 되지 않는다', () => {
+    // 0 으로 접으면 1970년이 되어 어떤 주기도 지난 것이 된다
+    const v = orderTimeMsOrNull('abc');
+    assert(v == null, '0 으로 접혔다');
+    assert(!Number.isNaN(v as any), 'NaN 을 돌려줬다 — 비교가 전부 false 가 된다');
+  });
+
+  test('★ 배선 — 현물 전략 라우트가 제 나름의 시각 읽기로 되돌아가지 않는다', () => {
+    const src = readFileSync(
+      join(process.cwd(), 'src/app/api/strategies/spot/route.ts'), 'utf8')
+      .split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    assert(src.includes('orderTimeMsOrNull'), '정본을 부르지 않는다');
+    assert(!src.includes('new Date(r.created_at).getTime()'),
+      '라우트가 다시 시각을 접는다 — NaN 이 주기 가드를 통과한다');
+    // 조회 실패를 빈 목록으로 접던 자리
+    assert(src.includes('const { data, error } = await sb.from(\'live_orders\')'),
+      '조회 오류를 받지 않는다');
+    assert(src.includes('ledgerUnreadable = true'), '조회 실패를 표시하지 않는다');
+    assert(src.includes('lastBuyUnknown'), '못 읽음을 전략에 전달하지 않는다');
   });
 }

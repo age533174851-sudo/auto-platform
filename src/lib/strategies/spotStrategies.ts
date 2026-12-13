@@ -39,6 +39,14 @@ export interface SpotContext {
   now: number;
   /** 이 전략이 마지막으로 매수한 시각. 없으면 null */
   lastBuyAt: number | null;
+  /**
+   * 마지막 매수 시각을 **읽지 못했다**.
+   *
+   * `lastBuyAt: null`(산 적 없다)과 **다른 상태**다 — 산 적이 없으면 사야
+   * 맞지만, 못 읽었으면 주기를 지킬 수 없다. 두 상태를 한 칸으로 적으면
+   * 장부 조회가 실패한 날 적립 전략이 **주기를 무시하고 또 산다.**
+   */
+  lastBuyUnknown?: boolean;
 }
 
 /**
@@ -202,6 +210,11 @@ export function runSpotStrategy(
     // ── 적립식 매수 ──
     case 'dca': {
       const days = cfg(config, 'intervalDays');
+      // 주기를 모르면 사지 않는다. 모르는 것을 "산 적 없음"으로 적으면
+      // 어제 산 종목을 오늘 또 산다.
+      if (ctx.lastBuyUnknown) {
+        return HOLD('마지막 매수 시각을 읽지 못해 적립 주기를 지킬 수 없습니다');
+      }
       if (ctx.lastBuyAt != null && ctx.now - ctx.lastBuyAt < days * DAY_MS) {
         const left = Math.ceil((days * DAY_MS - (ctx.now - ctx.lastBuyAt)) / DAY_MS);
         return HOLD(`적립 주기까지 ${left}일 남았습니다`);
@@ -275,6 +288,10 @@ export function runSpotStrategy(
       const ma = smaLast(ctx.closes, period);
       if (ma == null) return HOLD(`${period}일 이동평균을 계산할 봉이 모자랍니다`);
       const days = cfg(config, 'intervalDays');
+      // `dca` 와 같은 이유로 같은 판단을 한다 — 주기를 모르면 보류다.
+      if (ctx.lastBuyUnknown) {
+        return HOLD('마지막 매수 시각을 읽지 못해 적립 주기를 지킬 수 없습니다');
+      }
       if (ctx.lastBuyAt != null && ctx.now - ctx.lastBuyAt < days * DAY_MS) {
         return HOLD('적립 주기 안입니다');
       }

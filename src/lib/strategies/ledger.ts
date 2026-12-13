@@ -51,6 +51,31 @@ export function strategyOf(row: any): string | null {
   return m ? m[1] : null;
 }
 
+/**
+ * 주문 행의 시각을 epoch ms 로 읽는다. **못 읽으면 `null`.**
+ *
+ * `new Date(x).getTime()` 은 못 읽은 값을 `NaN` 으로 돌려주는데, `NaN` 은
+ * 비교를 **전부 false** 로 만들어 주기 가드를 통째로 통과시킨다
+ * (`now - NaN < 7일` 은 false 다). 0 으로 접으면 반대로 "1970년에 샀다"가
+ * 되어 가장 오래된 매수가 된다. **둘 다 적지 않는다** — 못 읽은 것은
+ * 못 읽었다고 돌려주고, 판단은 호출자가 보류한다.
+ *
+ * 실측(`/api/strategies/spot` 를 직접 호출, main 9ba32c72):
+ *   created_at 정상       → HOLD "적립 주기까지 6일 남았습니다"
+ *   created_at 'abc'      → BUY  "7일 주기 적립 매수"   ← 어제 샀는데 또 산다
+ *   created_at null·객체   → 같다
+ */
+export function orderTimeMsOrNull(raw: unknown): number | null {
+  // **글자만 읽는다.** `created_at` 은 timestamptz 글자다. 수를 epoch ms 로
+  // 받아 주면 `created_at: 1` 이 "1970-01-01에 샀다"가 되어 **어떤 주기도
+  // 지난 것**이 된다 (실측: 그 줄 하나로 적립 전략이 BUY 를 냈다).
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s) return null;
+  const ms = new Date(s).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
 // ── 귀속 ───────────────────────────────────────────────
 
 export interface StrategyHolding {

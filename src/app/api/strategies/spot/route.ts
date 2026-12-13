@@ -19,7 +19,7 @@ import {
   type SpotStrategyId, type SpotContext,
 } from '@/lib/strategies/spotStrategies';
 import { computeCostBasis } from '@/lib/markets/costBasis';
-import { strategyOf } from '@/lib/strategies/ledger';
+import { strategyOf, orderTimeMsOrNull } from '@/lib/strategies/ledger';
 import { priceAssets, totalValueUsd } from '@/lib/markets/pricing';
 import {
   readSpotHeld, readSpotAmounts, spotTotalKnown, readSpotTrades, spotTradesKnown,
@@ -182,20 +182,40 @@ export async function GET(req: NextRequest) {
   // ── 이 전략이 마지막으로 산 시각 ──
   // 적립식·이동평균 적립이 주기를 지키려면 필요하다.
   const lastBuyAt = new Map<string, number>();
+  /**
+   * 마지막 매수 시각을 **못 읽은** 전략. `lastBuyAt` 에 없는 것과 다르다 —
+   * 없는 것은 "산 적 없다", 여기 있는 것은 "모른다"다.
+   */
+  const lastBuyUnknown = new Set<string>();
+  /** 매수 장부 자체를 못 읽었다. 그러면 **모든** 전략이 주기를 모른다 */
+  let ledgerUnreadable = false;
   try {
-    const { data } = await sb.from('live_orders')
+    const { data, error } = await sb.from('live_orders')
       // strategy_id 컬럼은 아직 없다. strategyOf가 signal_id 표식으로
       // 읽으므로 여기서는 요청하지 않는다 (요청하면 조회 자체가 실패한다).
       .select('signal_id, created_at, side, symbol')
       .eq('user_id', uid).eq('symbol', symbol).eq('side', 'BUY')
       .in('status', [...HOLDING_EVIDENCE_STATUSES])
       .order('created_at', { ascending: false }).limit(200);
-    for (const r of (Array.isArray(data) ? data : [])) {
-      const s = strategyOf(r);
-      if (!s || lastBuyAt.has(s)) continue;
-      lastBuyAt.set(s, new Date(r.created_at).getTime());
+    // 조회 실패를 빈 목록으로 접지 않는다. 예전에는 `error` 를 받지도
+    // 않아서 **조회가 실패한 날 적립 전략이 주기를 무시하고 또 샀다**
+    // (실측: 어제 샀는데 "7일 주기 적립 매수" BUY).
+    if (error || !Array.isArray(data)) {
+      ledgerUnreadable = true;
+    } else {
+      for (const r of data) {
+        const s = strategyOf(r);
+        // 주인을 모르는 줄은 어느 전략에도 귀속시키지 않는다
+        if (!s || lastBuyAt.has(s) || lastBuyUnknown.has(s)) continue;
+        // 목록은 최신순이다. 그 전략의 **가장 최근 줄**의 시각을 못 읽으면
+        // 더 옛 줄로 대신하지 않는다 — 더 옛 줄을 쓰면 "오래 전에 샀다"가
+        // 되어 주기가 지난 것처럼 보인다.
+        const ms = orderTimeMsOrNull(r?.created_at);
+        if (ms == null) { lastBuyUnknown.add(s); continue; }
+        lastBuyAt.set(s, ms);
+      }
     }
-  } catch { /* 없으면 첫 실행으로 본다 */ }
+  } catch { ledgerUnreadable = true; }
 
   const ids = only && SPOT_STRATEGY_IDS.includes(only) ? [only] : SPOT_STRATEGY_IDS;
   const now = Date.now();
@@ -210,6 +230,7 @@ export async function GET(req: NextRequest) {
       usedUsd: 0,
       now,
       lastBuyAt: lastBuyAt.get(id) ?? null,
+      lastBuyUnknown: ledgerUnreadable || lastBuyUnknown.has(id),
     };
     const r = decideSpot(id, ctx, {});
     return {
@@ -234,6 +255,12 @@ export async function GET(req: NextRequest) {
     avgPrice,
     tradesUnreadable,
     avgPriceUnknownReason: avgPriceUnknownReason || null,
+    /** 매수 장부를 못 읽은 이유. **0건과 구분해서** 적는다 */
+    lastBuyUnknownReason: ledgerUnreadable
+      ? '매수 장부를 읽지 못해 적립 주기를 판단하지 않았습니다'
+      : (lastBuyUnknown.size > 0
+        ? `마지막 매수 시각을 읽지 못한 전략이 ${lastBuyUnknown.size}건 있습니다`
+        : null),
     holdingsReadable,
     portfolioValueUsd,
     results,
