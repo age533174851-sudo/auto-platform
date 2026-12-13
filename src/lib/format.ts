@@ -84,7 +84,18 @@ export function displayTimeMsOrNull(value: unknown): number | null {
     return Number.isFinite(t) ? t : null;
   }
   if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : null;
+    // **유한해도 `Date` 가 표현하지 못하는 수가 있다.** 시각의 범위는
+    // ±8.64e15ms 다(약 ±27만 년). 그 밖이면 `new Date(v).getTime()` 이
+    // `NaN` 이고, 그대로 돌려주면 화면에 영문 **"Invalid Date"** 가 찍히거나
+    // — 더 나쁘게 — 상대시각이 **"방금 전"** 이 된다.
+    //
+    // 실측(이 PR 의 직전 HEAD 6e2738b8 에서 두 함수를 직접 호출):
+    //   8640000000000001        → news "Invalid Date" · rel "방금 전"
+    //   -8640000000000001       → news "Invalid Date" · rel "Invalid Date"
+    //   ±Number.MAX_VALUE       → 같다 (양수 rel 은 "방금 전")
+    //   8640000000000000(경계)   → 읽힌다. 경계는 막지 않는다.
+    const t = new Date(value).getTime();
+    return Number.isFinite(t) ? t : null;
   }
   if (typeof value !== 'string') return null;
   const s = value.trim();

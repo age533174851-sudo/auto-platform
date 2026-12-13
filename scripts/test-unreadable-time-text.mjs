@@ -43,7 +43,16 @@ const UNREADABLE = [
   undefined, null, '', '   ', '\t', 'abc', '내일', '어제쯤',
   {}, [], [1], ['2026-12-12'], true, false, NaN, Infinity, -Infinity,
   () => 0,
+  // 유한해도 `Date` 가 표현하지 못하는 수 (±8.64e15ms 밖).
+  // 이것이 빠져 있던 동안 두 함수가 영문 "Invalid Date" 와 "방금 전"을 적었다.
+  8640000000000001, -8640000000000001,
+  Number.MAX_VALUE, -Number.MAX_VALUE,
+  new Date(8640000000000001),
 ];
+
+// `Date` 가 표현하는 시각의 경계. **이 값은 읽혀야 한다** —
+// 범위 가드가 넓어져 멀쩡한 시각까지 "확인 불가"가 되는 것을 잡는다.
+const IN_RANGE_EDGE = [8640000000000000, -8640000000000000, 0];
 
 test('전제: 읽지 못한 시각을 적는 말이 "방금 전"이 아니다', () => {
   assert.equal(typeof TIME_UNKNOWN_TEXT, 'string');
@@ -131,4 +140,31 @@ test('★ 배선 — 화면 세 곳이 이 함수들을 그대로 쓴다', () =>
     assert.ok(!/new Date\([^)]*\)\.toLocaleString/.test(src),
       `${rel} 가 제 나름대로 시각을 서식한다`);
   }
+});
+
+test('★ Date 범위 밖의 수를 시각으로 읽지 않는다 (경계는 읽는다)', () => {
+  // 유한하다고 다 시각이 아니다. 범위 밖이면 `new Date(v).getTime()` 이 NaN 이라
+  // 그대로 돌려주면 화면에 영문 "Invalid Date" 가 찍히거나 "방금 전"이 된다.
+  for (const v of [8640000000000001, -8640000000000001, Number.MAX_VALUE, -Number.MAX_VALUE]) {
+    assert.equal(displayTimeMsOrNull(v), null, `범위 밖 ${v} 가 시각으로 읽혔다`);
+    assert.equal(formatNewsDate(v), TIME_UNKNOWN_TEXT, `범위 밖 ${v} 의 날짜 표기`);
+    assert.equal(formatRelativeTime(v), TIME_UNKNOWN_TEXT, `범위 밖 ${v} 의 상대 표기`);
+    assert.ok(!/Invalid Date/.test(formatNewsDate(v)), '영문 "Invalid Date" 를 화면에 적지 않는다');
+    assert.notEqual(formatRelativeTime(v), '방금 전', '범위 밖 수가 "방금 전"이 됐다');
+  }
+  // 경계 자체는 읽힌다 (과확장 가드). 실측: toLocaleString 이 던지지 않는다.
+  for (const v of IN_RANGE_EDGE) {
+    assert.equal(displayTimeMsOrNull(v), v, `경계 ${v} 를 막으면 멀쩡한 시각이 사라진다`);
+    assert.notEqual(formatNewsDate(v), TIME_UNKNOWN_TEXT, `경계 ${v} 가 확인 불가가 됐다`);
+  }
+});
+
+test('★ 배선 — 숫자 가지가 범위 검사 없이 값을 그대로 돌려주지 않는다', () => {
+  // `return Number.isFinite(value) ? value : null;` 로 되돌아가면 이 시험이 막는다.
+  const numBranch = /typeof\s+value\s*===\s*'number'[\s\S]{0,400}?\n  \}/.exec(stripped);
+  assert.ok(numBranch, '숫자 가지를 찾지 못했다');
+  assert.ok(/new Date\(\s*value\s*\)/.test(numBranch[0]),
+    '숫자 가지가 `new Date(value)` 로 범위를 확인하지 않는다');
+  assert.ok(!/Number\.isFinite\(\s*value\s*\)\s*\?\s*value/.test(numBranch[0]),
+    '숫자 가지가 값을 그대로 돌려준다 — 범위 밖 수가 통과한다');
 });
