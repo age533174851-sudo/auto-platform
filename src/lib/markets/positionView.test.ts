@@ -8,6 +8,7 @@
 //  4. 값을 못 받았는데 0으로 그려 '손익 0'처럼 보이는 것
 import { test, assert, eq } from '../../test/harness';
 import { derivePosition, closeSideFor } from './positionView';
+import { readFileSync, existsSync } from 'node:fs';
 
 const near = (a: number | null, b: number, eps = 1e-6) =>
   a != null && Math.abs(a - b) < eps;
@@ -189,5 +190,137 @@ export function runPositionViewTests() {
     });
     eq(v.sideConflict, null);
     eq(v.sideKnown, true);
+  });
+
+  // ── 수가 아닌 것을 수량으로 읽지 않는다 ──────────────────────────
+  //
+  // 막으려는 사고: **지어낸 수량이 실제 청산 주문에 실리는 것.**
+  //
+  // `/api/binance/futures/account` 는 Gate 계약 배수를 못 읽으면
+  // `amount: null` 을 보내면서 "못 읽으면 null이다"라고 적어 뒀다. 그런데
+  // 이 파일의 지역 헬퍼가 그 null 을 0으로 접었고, boolean·배열·16진
+  // 글자는 **양수**로 접었다 — 아래 값들은 전부 실행으로 확인한 것이다.
+  console.log('[포지션 카드 — 수량을 못 읽으면 수량이 아니다]');
+
+  const UNREADABLE: Array<[string, any]> = [
+    ['null (Gate 계약 배수를 못 읽음 — 라우트가 일부러 보내는 값)', null],
+    ['undefined (칸 자체가 없음)', undefined],
+    ["'' (빈 문자열)", ''],
+    ["'  ' (공백만)", '  '],
+    ['true (boolean)', true],
+    ['false (boolean)', false],
+    ['[] (빈 배열)', []],
+    ["['2'] (한 칸 배열 — 예전에는 2였다)", ['2']],
+    ["'0x10' (16진 — 예전에는 16이었다)", '0x10'],
+    ["'0b11' (2진)", '0b11'],
+    ["'abc' (글자)", 'abc'],
+    ['{} (객체)', {}],
+    ['NaN', NaN],
+    ['Infinity', Infinity],
+  ];
+
+  test('못 읽은 수량은 양수가 되지 않는다 — 청산 버튼의 수량 관문에 걸린다', () => {
+    for (const [label, amount] of UNREADABLE) {
+      const v = derivePosition({
+        symbol: 'BTCUSDT', side: 'LONG', amount,
+        entryPrice: 50000, markPrice: 50100, leverage: 10,
+        liquidationPrice: 45000, unrealizedPnl: 12.5,
+        marginType: 'isolated', isolatedMargin: 4900,
+      });
+      // BottomDock 의 청산 관문은 `!Number.isFinite(qty) || qty <= 0` 이다.
+      // 양수가 되면 그 관문을 통과해 **거래소로 나간다.**
+      assert(!(v.qty > 0), `amount=${label} 가 양수 수량 ${v.qty} 가 되었습니다`);
+      eq(v.notional, 0, `amount=${label} 의 명목가`);
+    }
+  });
+
+  test('못 읽은 수량에서 방향을 부호로 지어내지 않는다', () => {
+    // 부호가 없으면 `sideSource` 는 'none' 이다. 예전에는 `true` 가 +1 이라
+    // 'sign' 으로 적혔다 — 읽은 적 없는 부호를 근거로 적은 것이다.
+    const v = derivePosition({ symbol: 'X', amount: true, entryPrice: 50000 });
+    eq(v.sideSource, 'none');
+    eq(v.sideKnown, false);
+  });
+
+  test('읽을 수 있는 수량은 그대로 읽는다 — 관문이 정상 포지션을 막지 않는다', () => {
+    const CASES: Array<[any, number, 'LONG' | 'SHORT']> = [
+      [0.98, 0.98, 'LONG'],
+      [-0.98, 0.98, 'SHORT'],
+      ['0.98', 0.98, 'LONG'],
+      ['-0.98', 0.98, 'SHORT'],
+      ['+2', 2, 'LONG'],
+      ['.5', 0.5, 'LONG'],
+      ['1e1', 10, 'LONG'],
+      [0.9800000000000001, 0.9800000000000001, 'LONG'],
+    ];
+    for (const [amount, qty, side] of CASES) {
+      const v = derivePosition({ symbol: 'X', amount, entryPrice: 100 });
+      eq(v.qty, qty, `amount=${JSON.stringify(amount)} 의 수량`);
+      eq(v.side, side, `amount=${JSON.stringify(amount)} 의 방향`);
+      eq(v.sideKnown, true, `amount=${JSON.stringify(amount)} 의 방향 확정`);
+    }
+  });
+
+  test('수량 0은 "없음"이지 "못 읽음"이 아니다 — 둘을 같게 취급하지 않는다', () => {
+    // 0 은 거래소가 실제로 말한 값이다. 방향을 말할 수 없는 것은 맞지만,
+    // 그건 읽기 실패가 아니라 포지션이 없다는 진술이다.
+    const v = derivePosition({ symbol: 'X', amount: 0, entryPrice: 100 });
+    eq(v.qty, 0);
+    eq(v.sideSource, 'none');
+  });
+
+  test('같은 looseness 가 있던 나머지 칸도 정본을 쓴다', () => {
+    const v = derivePosition({
+      symbol: 'X', side: 'LONG', amount: 1,
+      entryPrice: true, markPrice: '', leverage: '0x10',
+      unrealizedPnl: '', isolatedMargin: true,
+    });
+    eq(v.entry, null, 'entryPrice:true 를 1 로 읽지 않는다');
+    eq(v.mark, null, "markPrice:'' 를 0 으로 읽지 않는다");
+    eq(v.leverage, null, "leverage:'0x10' 을 16 으로 읽지 않는다");
+    // 0 으로 적으면 화면에서 **본전**처럼 보인다 — 읽은 적 없는 사실이다.
+    eq(v.pnl, null, "unrealizedPnl:'' 를 0 으로 읽지 않는다");
+    eq(v.roi, null, '분모도 분자도 모르면 수익률을 적지 않는다');
+  });
+
+  // ── 배선 ──────────────────────────────────────────────────────
+  //
+  // 위 판정은 `positionView.ts` 안에서만 참이면 소용이 없다. 실제로
+  // **청산 주문을 막는 관문은 BottomDock 에 있다.** 그 관문이 사라지면
+  // 이 수정은 아무것도 지키지 않으므로, 둘을 함께 붙들어 둔다.
+  const codeOf = (path: string): string => {
+    assert(existsSync(path), `${path} 를 읽지 못했습니다 — 통과로 적지 않습니다`);
+    return readFileSync(path, 'utf8')
+      .split('\n')
+      .filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l))
+      .join('\n');
+  };
+
+  test('이 파일은 수 읽기 정본을 쓴다 — 지역 사본을 다시 만들지 않는다', () => {
+    const code = codeOf('src/lib/markets/positionView.ts');
+    assert(
+      code.includes("import { positionAmountOrNull } from '@/lib/engine/closeEvidence'"),
+      '정본 import 가 사라졌습니다',
+    );
+    assert(
+      !/Number\.isFinite\(Number\(/.test(code),
+      '지역 수 읽기 사본이 다시 생겼습니다 — 같은 판정이 두 곳에 있으면 갈린다',
+    );
+  });
+
+  test('청산 버튼의 수량·방향 관문이 화면에 살아 있다', () => {
+    const code = codeOf('src/components/terminal/BottomDock.tsx');
+    assert(
+      code.includes('if (!Number.isFinite(qty) || qty <= 0) {'),
+      '청산 전 수량 관문이 사라졌습니다',
+    );
+    assert(
+      code.includes('if (!v.sideKnown) {'),
+      '청산 전 방향 관문이 사라졌습니다',
+    );
+    assert(
+      code.includes('quantity: qty, reduceOnly: true,'),
+      '청산 주문이 더 이상 derivePosition 의 수량을 쓰지 않습니다 — 관문이 비켜 갔습니다',
+    );
   });
 }
