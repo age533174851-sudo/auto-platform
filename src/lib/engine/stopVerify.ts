@@ -39,6 +39,12 @@ export interface OpenOrderLike {
   orderId?: number | string | null;
   reduceOnly?: boolean | null;
   closePosition?: boolean | null;
+  /**
+   * 거래소 응답에 closePosition 칸이 있었는가. 매퍼(`getFuturesOpenOrders`)는
+   * `!!o.closePosition`으로 false를 만들고 이 칸을 같이 준다 — false면 위의
+   * closePosition=false는 읽은 값이 아니다.
+   */
+  closePositionKnown?: boolean | null;
 }
 
 export type StopVerdict = 'attached' | 'missing' | 'unknown';
@@ -76,6 +82,28 @@ function isStopType(t: any): boolean {
 }
 
 /**
+ * 이 STOP이 **포지션을 닫기만 하는 주문**인가 (#494).
+ *
+ * 같은 종목·같은 닫는 방향·같은 발동가의 STOP_MARKET이라도 reduceOnly와
+ * closePosition이 **둘 다 false**면 신규 진입 예약이다 — 발동하면 롱을
+ * 닫고 그 수량만큼 숏을 연다. 손절로 세면 없는 방어선이 생긴다.
+ * `protectiveReadback.binanceProtectiveKind`와 같은 규칙이다.
+ *
+ *   'yes'     — 둘 중 하나가 true
+ *   'no'      — 둘 다 **읽은 값으로** false
+ *   'unknown' — 칸이 없거나 못 읽었다. 없음으로도 있음으로도 세지 않는다
+ */
+function closesOnly(o: OpenOrderLike): 'yes' | 'no' | 'unknown' {
+  if (o.reduceOnly === true || o.closePosition === true) return 'yes';
+  const cpRead = o.closePosition === false && o.closePositionKnown !== false;
+  if (o.reduceOnly === false && cpRead) return 'no';
+  return 'unknown';
+}
+
+const AMBIGUOUS_REASON =
+  '손절 후보가 있지만 청산 전용(reduceOnly/closePosition) 여부를 읽지 못해 보호를 확인하지 못했습니다';
+
+/**
  * 되읽은 주문 목록에서 이 손절을 찾는다.
  *
  * 순수 함수다 — 네트워크를 타지 않는다.
@@ -107,6 +135,7 @@ export function verifyStopAttached(
   const side = String(want?.side || '').toUpperCase();
 
   const tol = Math.abs(wantPx) * (Math.max(0, tolPct) / 100);
+  let ambiguous = false;
 
   for (const o of orders) {
     if (!o) continue;
@@ -119,6 +148,11 @@ export function verifyStopAttached(
     if (px == null) continue;
     if (Math.abs(px - wantPx) > tol) continue;
 
+    // 청산 전용이 아니면 손절이 아니다. 못 읽었으면 기억해 두고 계속 찾는다.
+    const co = closesOnly(o);
+    if (co === 'no') continue;
+    if (co === 'unknown') { ambiguous = true; continue; }
+
     return {
       status: 'attached',
       reason: `손절이 거래소에 걸려 있습니다 (발동가 ${px})`,
@@ -126,6 +160,9 @@ export function verifyStopAttached(
       foundStopPrice: px,
     };
   }
+
+  // 청산 전용 여부를 못 읽은 후보가 있었다면 '없음'이 아니다.
+  if (ambiguous) return none('unknown', AMBIGUOUS_REASON);
 
   // 목록은 읽었는데 없다. 이건 확인된 '없음'이다.
   return none('missing',
@@ -181,12 +218,17 @@ export function findAnyStop(
   const sym = String(want?.symbol || '').toUpperCase();
   // 포지션을 닫는 방향. 이걸 안 보면 반대 방향 진입 예약이 손절로 잡힌다.
   const closeSide = want?.positionSide === 'LONG' ? 'SELL' : 'BUY';
+  let ambiguous = false;
 
   for (const o of orders) {
     if (!o) continue;
     if (sym && String(o.symbol || '').toUpperCase() !== sym) continue;
     if (String(o.side || '').toUpperCase() !== closeSide) continue;
     if (!isStopType(o.type)) continue;
+    // `verifyStopAttached`와 같은 규칙 — 판정을 두 벌 두지 않는다.
+    const co = closesOnly(o);
+    if (co === 'no') continue;
+    if (co === 'unknown') { ambiguous = true; continue; }
 
     const px = num(o.stopPrice) ?? num(o.triggerPrice) ?? num(o.price);
 
@@ -216,6 +258,7 @@ export function findAnyStop(
     };
   }
 
+  if (ambiguous) return none('unknown', AMBIGUOUS_REASON);
   return none('missing', '이 포지션에 걸린 손절 주문이 없습니다');
 }
 
