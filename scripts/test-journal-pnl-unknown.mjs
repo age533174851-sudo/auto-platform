@@ -112,3 +112,29 @@ test('HistoryPage 가 정본을 쓰고 「|| 0」 손익 계산 사본을 두지
   assert.doesNotMatch(code, /parseFloat\([^)]*\)\s*\|\|\s*0/, '못 읽은 수를 0 으로 바꾸는 줄이 남아 있다');
   assert.doesNotMatch(code, /\(e\.pnl\s*\|\|\s*0\)/, '못 읽은 손익을 0 으로 세는 줄이 남아 있다');
 });
+
+
+// 입력은 유한해도 계산·반올림·합산 결과는 넘칠 수 있다.
+for (const [label, check] of [
+  ['유한한 입력의 손익 곱셈이 넘치면 미상', () => assert.deepEqual(
+    lib.journalPnl({ side: '매수', entryPrice: 1, exitPrice: 1e308, size: 1e308 }),
+    { pnl: null, pnlPct: null })],
+  ['유한한 입력의 수익률 나눗셈이 넘치면 미상', () => assert.deepEqual(
+    lib.journalPnl({ side: '매수', entryPrice: 1e-300, exitPrice: 1e308, size: 1e-308 }),
+    { pnl: null, pnlPct: null })],
+  ['반올림 중간값만 넘치는 큰 유한 수익률은 유지', () => assert.deepEqual(
+    lib.journalPnl({ side: '매수', entryPrice: 1, exitPrice: 1e306, size: 1e-306 }),
+    { pnl: 1, pnlPct: 1e308 })],
+  ['개별 손익은 유한해도 합계가 넘치면 총손익만 미상', () => {
+    const e = { side: '매수', entryPrice: 1, exitPrice: 2, size: 1e308, pnl: 1e308 };
+    const s = lib.journalStats([e, e]);
+    assert.equal(s.known, 2); assert.equal(s.wins, 2); assert.equal(s.winRate, 100);
+    assert.equal(s.totalPnl, null);
+  }],
+  ['진짜 본전은 연산 검사 뒤에도 0', () => assert.deepEqual(
+    lib.journalPnl({ side: '매수', entryPrice: 100, exitPrice: 100, size: 1 }),
+    { pnl: 0, pnlPct: 0 })],
+  ['기존 반올림과 매도 방향은 유지', () => assert.deepEqual(
+    lib.journalPnl({ side: '매도', entryPrice: 100, exitPrice: 101.235, size: 2 }),
+    { pnl: -2, pnlPct: -1.23 })],
+]) test(label, check);

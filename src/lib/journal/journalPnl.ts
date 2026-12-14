@@ -42,7 +42,12 @@ export function journalPnl(f: {
   const long = f?.side === '매수';
   const raw = long ? (exit - entry) * size : (entry - exit) * size;
   const pct = (exit - entry) / entry * (long ? 1 : -1) * 100;
-  return { pnl: Math.round(raw), pnlPct: Math.round(pct * 100) / 100 };
+  if (!Number.isFinite(raw) || !Number.isFinite(pct)) return { pnl: null, pnlPct: null };
+  // 큰 유한 수익률은 이미 소수 2자리보다 정밀도가 거칠다. *100만 넘친
+  // 경우에는 원래 유한한 값을 보존하고, 보통 값의 반올림은 그대로 둔다.
+  const scaledPct = pct * 100;
+  const roundedPct = Number.isFinite(scaledPct) ? Math.round(scaledPct) / 100 : pct;
+  return { pnl: Math.round(raw), pnlPct: roundedPct };
 }
 
 /**
@@ -84,6 +89,6 @@ export function journalStats(entries: unknown): JournalStats {
     unknown: list.length - known,
     wins,
     winRate: known > 0 ? Math.round(wins / known * 100) : null,
-    totalPnl: known > 0 ? sum : null,
+    totalPnl: known > 0 && Number.isFinite(sum) ? sum : null,
   };
 }
