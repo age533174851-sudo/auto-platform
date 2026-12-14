@@ -325,3 +325,39 @@ test('★ 배선 — 라우트가 조회 오류를 다시 버리지 않는다', 
   assert.ok(!code.includes('new Date(r.created_at).getTime()'),
     '라우트가 다시 시각을 접는다');
 });
+
+
+// 최신200건만으로 보이지 않는 전략이 산 적 없다고 확정하지 않는다.
+const cappedRows = () => Array.from({ length: 200 }, (_, i) => ({
+ signal_id: '[s:grid]other-'+i, side:'BUY',symbol:'BTCUSDT',
+ created_at:new Date(Date.now() - i*60_000).toISOString(),
+}));
+for(const id of ['dca','ma-dca']) test(`200-row cap cannot confirm ${id} has never bought`,async()=>{
+ const fullLedger=[...cappedRows(),BUY_ROW(new Date(Date.now()-DAY).toISOString())];
+ // Same projection as the actual query .limit(200); the older matching row is hidden.
+ LIVE_ORDERS=()=>Promise.resolve({data:fullLedger.slice(0,200),error:null});
+ try {const r=await dcaOf('symbol=BTCUSDT&budget=1000&strategy='+id);
+  assert.equal(r.action,'HOLD',JSON.stringify({id,result:r,returned:200,fixtureTotal:201}));
+  assert.match(r.reason,/읽지 못|확인|상한|주기/);
+ } finally {resetLedger();}
+});
+test('199 rows below cap preserve confirmed absence behavior',async()=>{
+ LIVE_ORDERS=()=>Promise.resolve({data:cappedRows().slice(0,199),error:null});
+ try {assert.equal((await dcaOf()).action,'BUY');} finally {resetLedger();}
+});
+test('visible yesterday buy at cap keeps ordinary interval hold',async()=>{
+ const rows=cappedRows();rows[199]=BUY_ROW(new Date(Date.now()-DAY).toISOString());
+ LIVE_ORDERS=()=>Promise.resolve({data:rows,error:null});
+ try {const r=await dcaOf();assert.equal(r.action,'HOLD');assert.match(r.reason,/6일 남았/);} finally {resetLedger();}
+});
+test('visible past-interval buy at cap is not marked unreadable',async()=>{
+ const rows=cappedRows();rows[199]=BUY_ROW(new Date(Date.now()-30*DAY).toISOString());
+ LIVE_ORDERS=()=>Promise.resolve({data:rows,error:null});
+ try {assert.equal((await dcaOf()).action,'BUY');} finally {resetLedger();}
+});
+test('capped absent strategy is disclosed as unknown in response',async()=>{
+ LIVE_ORDERS=()=>Promise.resolve({data:cappedRows(),error:null});
+ try {const r=await call('symbol=BTCUSDT&budget=1000&strategy=dca');
+  assert.ok(r.__json.lastBuyUnknownReason,JSON.stringify(r.__json));
+ } finally {resetLedger();}
+});

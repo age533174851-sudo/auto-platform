@@ -214,6 +214,14 @@ export async function GET(req: NextRequest) {
         if (ms == null) { lastBuyUnknown.add(s); continue; }
         lastBuyAt.set(s, ms);
       }
+      // 최신 200건까지만 읽는다. 상한에 닿은 목록에서 보이지 않는
+      // 전략은 그 뒤에 매수가 있을 수 있어 "산 적 없음"으로 확정하지 않는다.
+      // 보이는 최신 매수는 그대로 믿고, 확인된 빈 목록의 첫 매수도 유지한다.
+      if (data.length >= 200) {
+        for (const id of SPOT_STRATEGY_IDS) {
+          if (!lastBuyAt.has(id)) lastBuyUnknown.add(id);
+        }
+      }
     }
   } catch { ledgerUnreadable = true; }
 
