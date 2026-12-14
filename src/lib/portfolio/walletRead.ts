@@ -72,7 +72,29 @@ export async function readUserWallets(sb: any, userId: string): Promise<WalletRe
   // 하나가 실패해도 나머지는 보여준다. **실패한 것을 0으로 채우지
   // 않는다** — 합산 쪽이 "하나라도 모르면 null"로 처리한다.
   const reads = await Promise.all(connections.map(async (c: any): Promise<ConnectionWallet> => {
-    const r: any = await readConnectionWallet(sb, userId, String(c.id));
+    let r: any;
+    try {
+      r = await readConnectionWallet(sb, userId, String(c.id));
+    } catch (e: any) {
+      // **한 연결이 던져도 나머지를 죽이지 않는다.** 바로 위 주석이
+      // 약속한 "하나가 실패해도 나머지는 보여준다"가 `Promise.all`에서는
+      // 지켜지지 않았다 — 하나가 reject하면 이미 읽은 연결까지 함께
+      // 사라져, 호출부가 받는 것은 "연결된 계좌가 없습니다"다.
+      //
+      // **실패한 것을 0으로 채우지 않는다**: 그 연결만 `ok: false`로
+      // 남기고 이유를 적는다. 합산 쪽이 "하나라도 모르면 null"로 처리한다.
+      detail[String(c.id)] = { spotAssets: [], futures: null };
+      return {
+        connectionId: String(c.id),
+        exchangeId: String(c.exchange_id ?? ''),
+        testnet: c.is_testnet === false ? false : c.is_testnet === true ? true : null,
+        label: c.label ?? null,
+        ok: false,
+        error: String(e?.message || e),
+        futures: null,
+        spot: null,
+      } as ConnectionWallet;
+    }
     detail[String(c.id)] = {
       // **못 읽었으면 빈 목록이 아니라 그 사실을 남긴다.**
       spotAssets: r.spotOk && Array.isArray(r.spot?.assets)
