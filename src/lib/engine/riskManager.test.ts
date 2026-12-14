@@ -278,4 +278,33 @@ export function runRiskManagerTests() {
     eq(planPosition(signal(), cfg()).approved, true);
     eq(planPosition(signal(), cfg({ equityKnown: true })).approved, true);
   });
+
+  // ── **못 읽은 열린 위험을 '열린 위험 없음'으로 세지 않는다** ──
+  //
+  // 전체 동시 위험 상한(`maxAccountRiskPct`, 기본 5%)은 "지금 걸려 있는
+  // 위험 + 신규 위험"으로 판정한다. 그 앞쪽 숫자를 못 읽으면 0이 들어가
+  // 상한이 신규 한 건만 보고 통과했다 — 이미 4.9% 위험이 걸려 있어도.
+  console.log('[위험 관리 — 열린 위험을 못 읽으면 막는다]');
+
+  test('열린 위험을 확인하지 못했으면 거부한다', () => {
+    const p = planPosition(signal(), cfg({ openRiskKnown: false }), 0);
+    eq(p.approved, false, '열린 위험을 모르는 채로 통과했다');
+    eq(p.rejectCode, 'OPEN_RISK_UNKNOWN');
+  });
+
+  test('확인했고 0이면 통과한다 — 0 자체는 문제가 아니다', () => {
+    const p = planPosition(signal(), cfg({ openRiskKnown: true }), 0);
+    assert(p.rejectCode !== 'OPEN_RISK_UNKNOWN', '확인한 0을 막았다');
+  });
+
+  test('안 넘기면 예전대로 — 백테스트 호출자를 막지 않는다', () => {
+    const p = planPosition(signal(), cfg(), 0);
+    assert(p.rejectCode !== 'OPEN_RISK_UNKNOWN', 'undefined를 false로 읽었다');
+  });
+
+  test('확인한 열린 위험은 예전처럼 전체 상한에 걸린다', () => {
+    // 자산 100,000 · 상한 5% = 5,000. 이미 4,500 + 신규 1,000 > 5,000.
+    const p = planPosition(signal(), cfg({ openRiskKnown: true }), 4_500);
+    eq(p.rejectCode, 'TOTAL_RISK_LIMIT');
+  });
 }

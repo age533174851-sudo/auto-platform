@@ -313,4 +313,64 @@ export function runRiskContextTests() {
     assert(!ctx.warnings.some(w => w.includes('가정값')),
       '모의 자산을 정확히 읽었는데 가정값이라고 적었다: ' + ctx.warnings.join(' / '));
   });
+
+  // ══ 열린 위험: 못 읽은 것을 0으로 넘기지 않는다 ══
+  //
+  // `position_plans` 조회가 `{ data: null, error }`로 끝나면(Supabase는
+  // 대개 던지지 않는다) `currentOpenRisk`가 0으로 남고 경고도 없었다.
+  // 그러면 전체 동시 위험 상한이 신규 한 건만 보고 통과한다.
+
+  /** position_plans만 원하는 대로 답하는 가짜 Supabase */
+  const plansSb = (plans: { data?: any; error?: any; throws?: boolean }) => ({
+    from(table: string) {
+      const b: any = {
+        select() { return b; }, eq() { return b; }, gte() { return b; },
+        order() { return b; }, limit() { return b; },
+        maybeSingle() { return Promise.resolve({ data: null, error: null }); },
+        then(res: any, rej: any) {
+          if (table === 'position_plans') {
+            if (plans.throws) return Promise.reject(new Error('network')).then(res, rej);
+            return res({ data: plans.data ?? null, error: plans.error ?? null });
+          }
+          return res({ data: [], error: null });
+        },
+      };
+      return b;
+    },
+  });
+
+  test('열린 위험 조회가 오류면 모르는 것이다 — 0으로 넘기지 않는다', async () => {
+    const ctx = await buildRiskContext(plansSb({ error: { message: 'boom' } }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, false, '조회 오류를 열린 위험 0으로 넘겼다');
+    assert(ctx.warnings.some(w => w.includes('열린 위험')), '조용히 넘겼다: ' + ctx.warnings.join(' / '));
+  });
+
+  test('열린 위험 조회가 던져도 모르는 것이다', async () => {
+    const ctx = await buildRiskContext(plansSb({ throws: true }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, false);
+  });
+
+  test('위험액을 못 읽은 줄이 있으면 합계를 믿지 않는다', async () => {
+    const ctx = await buildRiskContext(
+      plansSb({ data: [{ risk_amount: 100 }, { risk_amount: 'bad' }] }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, false, '못 읽은 줄을 0으로 더했다');
+  });
+
+  test('정상으로 읽으면 합계와 함께 확인됨으로 넘긴다', async () => {
+    const ctx = await buildRiskContext(
+      plansSb({ data: [{ risk_amount: 100 }, { risk_amount: '250.5' }] }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, true);
+    eq(ctx.currentOpenRisk, 350.5);
+  });
+
+  test('열린 계획이 없으면 확인된 0이다', async () => {
+    const ctx = await buildRiskContext(plansSb({ data: [] }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, true);
+    eq(ctx.currentOpenRisk, 0);
+  });
+
+  test('물어볼 곳이 없으면 막지 않는다 — 백테스트·시뮬레이터', async () => {
+    const ctx = await buildRiskContext(null, {});
+    assert(ctx.config.openRiskKnown !== false, '확인할 대상이 없는 것을 실패로 읽었다');
+  });
 }
