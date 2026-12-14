@@ -311,20 +311,46 @@ export async function buildRiskContext(
   }
 
   // ── 4) 현재 열린 위험 (승인된 계획 중 아직 청산 안 된 것) ──
+  //
+  // **못 읽은 것을 "열린 위험 0"으로 적지 않는다.** 이 숫자는 계좌 전체 위험
+  // 상한의 왼쪽 항이라, 0으로 두면 상한이 열린다. 예전에는 error를 안 보고,
+  // 던지면 삼키고, risk_amount가 빈 줄을 0으로 셌다 — 셋 다 "보유 $0"이 됐다.
   let currentOpenRisk = 0;
+  let openRiskKnown = false;
   if (sb && opts.userId) {
     try {
       const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
-      const { data } = await sb
+      const { data, error } = await sb
         .from('position_plans')
         .select('risk_amount')
         .eq('user_id', opts.userId)
         .eq('approved', true)
         .gte('created_at', since);
-      if (Array.isArray(data)) {
-        currentOpenRisk = data.reduce((a: number, r: any) => a + (Number(r.risk_amount) || 0), 0);
+      if (error) {
+        warnings.push(`현재 열린 위험을 확인하지 못했습니다 — 계좌 전체 위험 한도를 평가할 수 없습니다 (${error.message || error})`);
+      } else if (!Array.isArray(data)) {
+        warnings.push('현재 열린 위험을 확인하지 못했습니다 — 응답이 배열이 아닙니다');
+      } else {
+        let sum = 0;
+        let unreadable = 0;
+        for (const r of data) {
+          const raw = (r as any)?.risk_amount;
+          const v = raw == null || raw === '' ? NaN : Number(raw);
+          if (!Number.isFinite(v)) { unreadable++; continue; }
+          sum += v;
+        }
+        if (unreadable > 0) {
+          warnings.push(`현재 열린 위험을 확인하지 못했습니다 — 위험액을 읽지 못한 승인 계획 ${unreadable}건`);
+        } else {
+          currentOpenRisk = sum;
+          openRiskKnown = true;
+        }
       }
-    } catch { /* 없으면 0 */ }
+    } catch (e: any) {
+      warnings.push(`현재 열린 위험을 확인하지 못했습니다 — ${e?.message || e}`);
+    }
+  } else {
+    warnings.push('사용자 미지정 — 현재 열린 위험을 확인할 수 없습니다');
   }
 
   // ── 연속 손실 (Veto 입력) ──
@@ -431,6 +457,7 @@ export async function buildRiskContext(
       normalMaxLeverage,
       dailyPnl,
       dailyPnlKnown,
+      openRiskKnown,
       maxLeverage: limits.maxLeverage,
       riskPerTradePct: limits.riskPerTradePct,
       maxAccountRiskPct: limits.maxAccountRiskPct,
