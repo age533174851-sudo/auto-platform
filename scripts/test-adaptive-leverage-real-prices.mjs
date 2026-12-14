@@ -54,6 +54,17 @@ const { computeATRPct } = R('lib/autotrade/dynamicSizing.ts');
 
 const PANEL = resolve(root, 'src/components/AdaptiveLeveragePanel.tsx');
 const panelSrc = readFileSync(PANEL, 'utf8');
+const HOOK = resolve(root, 'src/components/hooks/useSymbolCloses.ts');
+const hookSrc = readFileSync(HOOK, 'utf8');
+const SIZING = resolve(root, 'src/components/DynamicSizingPanel.tsx');
+const sizingSrc = readFileSync(SIZING, 'utf8');
+/** 봉을 읽는 판정이 **한 곳** 이어야 하는 카드들 */
+const WIRED_PANELS = [
+  ['AdaptiveLeveragePanel', panelSrc],
+  ['DynamicSizingPanel', sizingSrc],
+];
+const stripped = (src) =>
+  src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/.*$/gm, '$1');
 
 const bars = (closes) => ({ ok: true, bars: { closes }, symbol: 'BTCUSDT', interval: '1h' });
 const real = Array.from({ length: 300 }, (_, i) => 84000 + Math.round(Math.cos(i / 7) * 900));
@@ -150,45 +161,69 @@ test('실제 봉이면 배율·ATR 이 그 봉에서 나온다', () => {
 });
 
 // ── 배선: 카드가 가격을 지어내지 않는다 ──────────────────────────────
-test('카드 소스에 가격을 만들어 내는 식이 없다', () => {
-  assert.ok(!/function\s+demoPrices/.test(panelSrc), 'demoPrices 가 남아 있다');
-  const code = panelSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/.*$/gm, '$1');
-  assert.ok(!/Math\.sin|Math\.cos|Math\.random/.test(code),
-    '가격을 생성하는 식이 남아 있다');
-  assert.ok(!/charCodeAt/.test(code), '종목 이름으로 수를 만드는 식이 남아 있다');
+for (const [name, src] of WIRED_PANELS) {
+  test(`${name}: 소스에 가격을 만들어 내는 식이 없다`, () => {
+    assert.ok(!/function\s+demoPrices/.test(src), 'demoPrices 가 남아 있다');
+    const code = stripped(src);
+    assert.ok(!/Math\.sin|Math\.cos|Math\.random/.test(code),
+      '가격을 생성하는 식이 남아 있다');
+    assert.ok(!/charCodeAt/.test(code), '종목 이름으로 수를 만드는 식이 남아 있다');
+  });
+
+  test(`${name}: 봉을 공용 훅 한 곳에서 읽는다`, () => {
+    assert.ok(src.includes("from './hooks/useSymbolCloses'"), '공용 훅을 import 하지 않는다');
+    assert.ok(/useSymbolCloses\(/.test(src), '공용 훅을 부르지 않는다');
+    // 카드가 자기 fetch 를 다시 갖지 않는다 — 가지면 "못 받았을 때" 판정이 또 갈린다
+    assert.ok(!/\/api\/market\/candles/.test(stripped(src)),
+      '카드가 봉 라우트를 직접 부른다 — 판정이 두 곳이 된다');
+  });
+
+  test(`${name}: 못 읽었으면 숫자를 적지 않는 가지가 있다`, () => {
+    const code = stripped(src);
+    assert.match(code, /(result|plan) == null \?/, '모름 가지가 없다');
+    assert.match(src, /계산하지 않았습니다/, '모름 문구가 없다');
+    assert.match(src, /뜻도 아닙니다/, '모름을 0 으로 오해하지 말라는 문장이 없다');
+    assert.ok(/priceReason/.test(code), '못 읽은 이유를 적지 않는다');
+  });
+}
+
+test('공용 훅이 정본을 쓰고 봉 라우트를 부른다', () => {
+  assert.ok(hookSrc.includes("from '@/lib/markets/candleCloses'"), '정본을 import 하지 않는다');
+  assert.ok(/closesFromCandles\(/.test(hookSrc), '정본을 부르지 않는다');
+  assert.ok(/\/api\/market\/candles\?symbol=/.test(hookSrc), '봉 라우트를 부르지 않는다');
+  const code = stripped(hookSrc);
+  assert.ok(!/read\.closes\s*(\?\?|\|\|)/.test(code), '못 읽은 봉에 기본값을 붙이고 있다');
+  assert.ok(/setCloses\(read\.closes\);/.test(code), '정본이 돌려준 값을 그대로 넣지 않는다');
 });
 
-test('카드가 봉 라우트를 부르고 정본으로 읽는다', () => {
-  assert.ok(panelSrc.includes("from '@/lib/markets/candleCloses'"), '정본을 import 하지 않는다');
-  assert.ok(/\/api\/market\/candles\?symbol=/.test(panelSrc), '봉 라우트를 부르지 않는다');
-  assert.ok(/closesFromCandles\(/.test(panelSrc), '정본을 부르지 않는다');
-  // 못 읽었을 때 숫자를 적지 않는다는 분기가 살아 있어야 한다
-  assert.ok(/result == null \?/.test(panelSrc), '모름 가지가 없다');
-  assert.ok(panelSrc.includes('배율을 계산하지 않았습니다'), '모름 문구가 없다');
-  assert.ok(panelSrc.includes('0배라는 뜻도, 안전하다는 뜻도 아닙니다'),
-    '모름을 0배로 오해하지 말라는 문장이 없다');
+test('DynamicSizingPanel: 변동성 시뮬 슬라이더를 없앴다', () => {
+  // 지어낸 잡음의 진폭을 키우는 손잡이다. 실제 봉에서는 뜻이 없고,
+  // 남겨 두면 사용자가 실제 변동성을 조절하는 것으로 오해한다.
+  const code = stripped(sizingSrc);
+  // 주석은 "없앴다" 고 적을 수 있어야 하므로 코드에서만 센다.
+  assert.ok(!/volMult/.test(code), 'volMult 가 코드에 남아 있다');
+  assert.ok(!/변동성 시뮬/.test(code), '변동성 시뮬 슬라이더가 남아 있다');
+  assert.ok(!/setVolMult/.test(sizingSrc), 'setVolMult 가 남아 있다');
 });
 
-test('종목을 바꾸면 이전 종목의 봉을 지운다', () => {
+test('공용 훅: 종목을 바꾸면 이전 종목의 봉을 지운다', () => {
   // 되돌림은 **불러오기 전에** 일어나야 한다. 없으면 BTC 를 골랐는데 ETH 의
   // 배율이 잠깐 보이고, 그 사이에 사용자가 읽는다.
   //
   // `catch` 안에도 `setPrices(null)` 이 있으므로 "어딘가에 있다" 로는
   // 못 센다 — **불러오기 전 되돌림 짝**을 그대로 찾는다.
   assert.match(
-    panelSrc,
-    /setPrices\(null\);\s*\n\s*setPriceReason\('봉을 불러오는 중입니다'\);/,
+    hookSrc,
+    /setCloses\(null\);\s*\n\s*setReason\('봉을 불러오는 중입니다'\);/,
     '종목 전환 때 이전 봉을 지우고 "불러오는 중" 으로 되돌리지 않는다');
 });
 
-test('못 읽은 봉을 빈 배열로 접지 않는다', () => {
+test('공용 훅: 못 읽은 봉을 빈 배열로 접지 않는다', () => {
   // `read.closes ?? []` 한 글자면 위의 모든 관문이 무력해진다 — 빈 배열은
   // `null` 이 아니라서 모름 가지를 지나가고, 지표는 0 을 돌려준다.
-  const code = panelSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/.*$/gm, '$1');
-  assert.ok(/setPrices\(read\.closes\);/.test(code),
-    '정본이 돌려준 값을 그대로 넣지 않는다');
-  assert.ok(!/read\.closes\s*(\?\?|\|\|)/.test(code),
-    '못 읽은 봉에 기본값을 붙이고 있다');
-  assert.ok(!/setPrices\(\s*\[\s*\]\s*\)/.test(code),
-    '빈 배열을 봉으로 넣는 자리가 있다');
+  const code = stripped(hookSrc);
+  assert.ok(!/setCloses\(\s*\[\s*\]\s*\)/.test(code), '빈 배열을 봉으로 넣는 자리가 있다');
+  for (const [name, src] of WIRED_PANELS) {
+    assert.ok(!/\?\?\s*\[\s*\]/.test(stripped(src)), `${name} 이 빈 배열 기본값을 붙인다`);
+  }
 });

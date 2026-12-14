@@ -22,50 +22,21 @@ import { T } from '@/lib/constants';
 import { Gauge, ShieldAlert, AlertTriangle, Check } from 'lucide-react';
 import { computeAdaptiveLeverage, leverageScenarios } from '@/lib/autotrade/adaptiveLeverage';
 import { convene } from '@/lib/autotrade/committee';
-import { closesFromCandles } from '@/lib/markets/candleCloses';
-
-/** 지표(국면·ATR)가 설 만큼의 봉. 모자라면 숫자를 내지 않는다 */
-const MIN_BARS = 40;
+import { useSymbolCloses } from './hooks/useSymbolCloses';
 
 export default function AdaptiveLeveragePanel({ symbols = ['BTC', 'ETH', 'SOL'], strategyScore }: { symbols?: string[]; strategyScore?: number }) {
   const [sel, setSel] = useState(symbols[0] || 'BTC');
   const [maxLev, setMaxLev] = useState(5);
   const [fg, setFg] = useState<number>(50);
-  /** 선택한 종목의 실제 종가. **못 읽었으면 `null`**(빈 배열이 아니다) */
-  const [prices, setPrices] = useState<number[] | null>(null);
-  /** 봉을 못 읽은 이유. 읽었으면 `''` */
-  const [priceReason, setPriceReason] = useState('봉을 불러오는 중입니다');
+  // 봉은 **한 곳에서** 읽는다 — 패널마다 따로 받으면 "못 받았을 때 무엇을
+  // 적나" 가 패널 수만큼 갈린다.
+  const { closes: prices, reason: priceReason } = useSymbolCloses(sel);
 
   useEffect(() => {
     let alive = true;
     (async () => { try { const r = await fetch('/api/feargreed', { cache: 'no-store' }); const d = await r.json(); if (alive) setFg(d?.crypto?.value ?? d?.value ?? 50); } catch {} })();
     return () => { alive = false; };
   }, []);
-
-  // 종목이 바뀌면 **이전 종목의 봉을 그대로 두지 않는다.** 두면 BTC 를 골랐는데
-  // ETH 의 배율이 잠깐 보이고, 그 사이에 사용자가 읽는다.
-  useEffect(() => {
-    let alive = true;
-    setPrices(null);
-    setPriceReason('봉을 불러오는 중입니다');
-    (async () => {
-      try {
-        const r = await fetch(
-          `/api/market/candles?symbol=${encodeURIComponent(sel.toUpperCase())}USDT`
-          + `&interval=1h&market=USDM&limit=300`, { cache: 'no-store' });
-        const j = await r.json().catch(() => null);
-        if (!alive) return;
-        const read = closesFromCandles(j, { min: MIN_BARS });
-        setPrices(read.closes);
-        setPriceReason(read.reason);
-      } catch (e: any) {
-        if (!alive) return;
-        setPrices(null);
-        setPriceReason(`봉을 받지 못했습니다 — ${String(e?.message || e).slice(0, 120)}`);
-      }
-    })();
-    return () => { alive = false; };
-  }, [sel]);
 
   const committee = useMemo(
     () => (prices ? convene({ prices, fearGreed: fg, strategyScore }) : null),
