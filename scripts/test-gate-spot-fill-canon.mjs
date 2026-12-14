@@ -131,6 +131,91 @@ test('조건부 주문 등록은 전과 같다 — 등록은 요청값을 적는
   assert.match(String(r.message), /조건부 주문 등록/);
 });
 
+// ── 시장가 매수: `amount`가 코인 수량이 아니라 **USDT 금액**이다 ──────
+//
+// 2026-12-14 소유자 레인이 이 PR 에 올린 검수 지적(#1072 코멘트 7713201444)
+// 을 실행으로 재현해 확인했다: 25,500 USDT 짜리 시장가 매수에 Gate 가
+// base 체결 수량을 따로 주지 않으면 `amount - left = 25500`이 **「25,500개
+// 체결」**로 적히고 평균가는 25500/25500 = **1 USDT** 가 됐다.
+// 돈을 코인 수량으로 적는 자리다.
+const marketBuy = (amount = 25500) => placeOrderGate('k', 's', {
+  symbol: 'BTC/USDT', side: 'BUY', type: 'MARKET', amount,
+}, true);
+
+test('시장가 매수에서 USDT 금액을 코인 수량으로 적지 않는다', async () => {
+  reply({ id: '901', currency_pair: 'BTC_USDT', side: 'buy', status: 'closed',
+          amount: '25500', left: '0', filled_total: '25500' });
+  const r = await marketBuy();
+  assert.equal(r.success, true, '거래소가 주문은 받았다');
+  assert.equal(r.qty, null, '25,500 USDT 를 25,500개로 적었다');
+  assert.equal(r.price, null, '수량을 모르면 평균가도 적지 않는다 (25500/25500 = 1)');
+  assert.match(String(r.message), /체결 수량을 응답에서 읽지 못했습니다/);
+});
+
+test('시장가 매수에 평균가가 와도 수량 증거가 없으면 수량을 적지 않는다', async () => {
+  reply({ id: '902', currency_pair: 'BTC_USDT', side: 'buy', status: 'closed',
+          amount: '25500', left: '0', filled_total: '25500', avg_deal_price: '85000' });
+  const r = await marketBuy();
+  assert.equal(r.qty, null, '평균가가 있다고 금액이 수량이 되지는 않는다');
+});
+
+test('시장가 매수라도 base 체결 수량을 주면 그것을 적는다', async () => {
+  reply({ id: '903', currency_pair: 'BTC_USDT', side: 'buy', status: 'closed',
+          amount: '25500', left: '0', filled_total: '25500',
+          filled_amount: '0.3', avg_deal_price: '85000' });
+  const r = await marketBuy();
+  assert.equal(r.qty, 0.3);
+  assert.equal(r.price, 85000);
+  assert.match(String(r.message), /주문 체결 0\.3/);
+});
+
+test('시장가 **매도**는 amount 가 코인 수량이다 — 바뀌지 않는다', async () => {
+  reply({ id: '904', currency_pair: 'BTC_USDT', side: 'sell', status: 'closed',
+          amount: '0.5', left: '0', filled_total: '42500', avg_deal_price: '85000' });
+  const r = await placeOrderGate('k', 's', {
+    symbol: 'BTC/USDT', side: 'SELL', type: 'MARKET', quantity: 0.5,
+  }, true);
+  assert.equal(r.qty, 0.5);
+  assert.equal(r.price, 85000);
+});
+
+test('요청에 금액이 없는 시장가 매수는 금액 주문이 아니다 — 수량으로 읽는다', async () => {
+  // `amount`를 안 보내고 `quantity`로 보낸 시장가 매수는 base 수량 주문이다
+  // (위 `body.amount` 분기가 그렇게 보낸다). 여기까지 null 로 만들면
+  // 멀쩡히 읽은 수량을 모른다고 적게 된다.
+  reply({ id: '905', currency_pair: 'BTC_USDT', side: 'buy', status: 'closed',
+          amount: '0.4', left: '0', filled_total: '34000', avg_deal_price: '85000' });
+  const r = await placeOrderGate('k', 's', {
+    symbol: 'BTC/USDT', side: 'BUY', type: 'MARKET', quantity: 0.4,
+  }, true);
+  assert.equal(r.qty, 0.4);
+  assert.equal(r.price, 85000);
+});
+
+// 아래 둘은 **경계**다. 호출부가 `amount`를 함께 넘겨도, 금액 주문이 되는
+// 것은 **시장가 매수뿐**이다 — 요청 본문을 만드는 위 분기가 그렇게 쓴다.
+// 이 경계가 없으면 `side`·`type` 조건을 지워도 시험이 통과해 버린다
+// (변이 자기점검에서 실제로 두 건이 새어 나갔다).
+test('경계 — 시장가 매도는 amount 를 같이 넘겨도 수량 주문이다', async () => {
+  reply({ id: '906', currency_pair: 'BTC_USDT', side: 'sell', status: 'closed',
+          amount: '0.5', left: '0', filled_total: '42500', avg_deal_price: '85000' });
+  const r = await placeOrderGate('k', 's', {
+    symbol: 'BTC/USDT', side: 'SELL', type: 'MARKET', quantity: 0.5, amount: 42500,
+  }, true);
+  assert.equal(r.qty, 0.5, '매도는 보낸 amount 가 쓰이지 않는다 — 수량을 모른다고 적으면 안 된다');
+  assert.equal(r.price, 85000);
+});
+
+test('경계 — 지정가는 amount 를 같이 넘겨도 수량 주문이다', async () => {
+  reply({ id: '907', currency_pair: 'BTC_USDT', side: 'buy', status: 'open',
+          amount: '0.5', left: '0.2', price: '50000' });
+  const r = await placeOrderGate('k', 's', {
+    symbol: 'BTC/USDT', side: 'BUY', type: 'LIMIT', quantity: 0.5, price: 50000, amount: 25000,
+  }, true);
+  assert.equal(r.qty, 0.3, '지정가는 보낸 amount 가 쓰이지 않는다');
+  assert.equal(r.price, 50000);
+});
+
 test('소스 앵커 — 체결을 정본 하나로 읽고, 옛 패턴이 남아 있지 않다', () => {
   const txt = fs.readFileSync(SRC, 'utf8');
   assert.match(txt, /import \{[^}]*gateSpotFillOf[^}]*\} from '\.\/gateSpotPlan'/,

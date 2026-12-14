@@ -195,7 +195,19 @@ export async function placeOrderGate(
     // 체결은 **정본 하나**로 읽는다 (`gateSpotPlan.gateSpotFillOf`).
     // 같은 판단을 여기 다시 쓰면 `placeGateSpotOrder`와 갈린다 — 이
     // 저장소가 반복해서 겪은 고장이다.
-    const fill = gateSpotFillOf(d);
+    //
+    // 다만 **시장가 매수만은 `amount`가 코인 수량이 아니라 USDT 금액**이다
+    // (위 `body.amount` 분기가 그렇게 보낸다). 정본은 요청을 받지 않으므로
+    // 응답의 `amount - left`를 체결 수량으로 내는데, 그러면 25,500 USDT
+    // 주문이 **「25,500개 체결」**로 적히고 평균가는 25500/25500 = 1이 된다
+    // (실행으로 확인).
+    //
+    // 그래서 이 경우에는 **금액 칸을 뺀 응답으로 정본에 다시 묻는다.**
+    // 그러면 `filled_amount`·`filled_base_amount` 같은 **base 체결 증거만**
+    // 수량이 된다. 정본을 복제하거나 고치지 않는다 — 요청 문맥을 아는 쪽은
+    // 호출부인 여기뿐이고, 공유 정본(`gateSpotPlan.ts`)은 #1060이 잡고 있다.
+    const quoteSized = opts.type === 'MARKET' && opts.side === 'BUY' && opts.amount != null;
+    const fill = quoteSized ? gateSpotFillOf({ ...d, amount: null, left: null }) : gateSpotFillOf(d);
     const filled = fill.filledQty;
 
     return {
