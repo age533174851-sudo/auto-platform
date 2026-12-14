@@ -12,6 +12,7 @@ import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
          DonutChart, MiniBar, GlobalSearch, getLeverageRec,
          LiquidationCalc, PositionSizer, RiskDashboard,
          InlineTVChart } from './SharedUI';
+import { SliderField } from '@/components/ui/SettingField';
 
 
 const PRODUCT_LABEL:Record<ProductType,string> = {
@@ -191,8 +192,16 @@ function TradFiPage({prices,currency}:{prices:Asset[];currency:string}) {
               ))}
             </div>
 
-            {/* Amount */}
-            <input type="number" value={amount} onChange={e=>setAmount(e.target.value)} placeholder="USDT 금액 입력" style={{width:'100%',background:T.alt,border:`1px solid ${T.border2}`,borderRadius:10,padding:'12px 14px',color:T.txt,fontSize:16,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums',fontWeight:700,outline:'none',marginBottom:8}}/>
+            {/* Amount — 슬라이더로 범위 감, 숫자칸으로 정확한 USDT.
+                quick 버튼은 그대로 — 100·500·1000·5000 USDT가 자주 쓰는 단위다. */}
+            <SliderField
+              label="USDT"
+              value={Number(amount) || 0}
+              unit="U"
+              min={0} max={100000} step={10}
+              onChange={v => setAmount(String(v))}
+              hint="0 ~ 100,000 USDT. 아래 퀵 버튼으로 자주 쓰는 금액을 한 번에 넣는다."
+            />
             <div style={{display:'flex',gap:5,marginBottom:14}}>
               {['100','500','1000','5000'].map(v=><button key={v} onClick={()=>setAmount(v)} style={{flex:1,background:T.alt,color:T.sub,border:`1px solid ${T.border}`,borderRadius:7,padding:'5px',fontSize:10,fontWeight:700,cursor:'pointer'}}>{v}U</button>)}
             </div>
