@@ -115,7 +115,17 @@ export async function GET(req: NextRequest) {
   // ── 보유·평균가 ──
   // 못 읽으면 0/null로 두되, 그 사실을 응답에 남긴다. 전략은 어차피
   // 모르는 값에서는 보류한다.
-  let heldQty = 0;
+  /**
+   * 지금 보유 수량. **읽으려다 못 읽었으면 `null`**(0 이 아니다).
+   *
+   * 연결을 고르지 않았으면 조회 자체를 하지 않는다 — 그때는 "보유 없음
+   * 가정" 미리보기이므로 0 이다. `null` 은 **조회를 했는데 실패했다**는
+   * 뜻만 쓴다. 두 가지를 한 칸으로 적으면 미리보기가 쓸모없어지거나
+   * (전부 보류) 모르는 것이 0 으로 샌다.
+   */
+  let heldQty: number | null = 0;
+  /** 평균가를 **읽으려다** 못 읽었다 (연결을 안 고른 것과 다르다) */
+  let avgPriceUnknown = false;
   let avgPrice: number | null = null;
   /** 못 읽은 체결 줄 수. **목록을 못 읽었으면 `null`**(0 이 아니다) */
   let tradesUnreadable: number | null = null;
@@ -143,7 +153,9 @@ export async function GET(req: NextRequest) {
         // 여기서 접었고, 목록이 배열이 아니어도 `holdingsReadable` 이 참이
         // 돼 아래 `holdingsReadable ? heldQty : null` 관문이 열려 있었다.
         const held = readSpotHeld(balances, base);
-        heldQty = held.qty ?? 0;
+        // 못 읽은 수량을 0 으로 접지 않는다. 접으면 전략이 "보유 0" 과
+        // 구분하지 못해 `hodl` 이 "장기 보유 최초 매수" 를 낸다(실측).
+        heldQty = held.qty;
         heldUnknownReason = held.reason;
         holdingsReadable = held.listOk && held.qty != null;
 
@@ -175,8 +187,15 @@ export async function GET(req: NextRequest) {
         tradesUnreadable = read.unreadable;
         avgPriceUnknownReason = read.reason;
         avgPrice = spotTradesKnown(read) ? computeCostBasis(read.trades).avgPrice : null;
+        avgPriceUnknown = !spotTradesKnown(read);
       }
-    } catch { /* 못 읽으면 holdingsReadable=false */ }
+    } catch {
+      // 조회가 통째로 실패했다. 0/null 로 두면 "보유 없음" 과 같아진다.
+      heldQty = null;
+      avgPriceUnknown = true;
+      holdingsReadable = false;
+      if (!heldUnknownReason) heldUnknownReason = '현물 잔고를 조회하지 못했습니다 — 보유 0 이라는 뜻이 아닙니다';
+    }
   }
 
   // ── 이 전략이 마지막으로 산 시각 ──
@@ -232,6 +251,8 @@ export async function GET(req: NextRequest) {
     const ctx: SpotContext = {
       symbol, price, closes,
       heldQty, avgPrice, portfolioValueUsd,
+      // 체결 목록을 못 읽은 것을 "체결 없음"으로 적지 않는다.
+      avgPriceUnknown,
       budgetUsd,
       // 사용액은 전략별 예산 장부가 생기기 전까지 0으로 둔다.
       // 0이라고 해서 예산이 무제한이 되지는 않는다 — budgetUsd가 상한이다.
@@ -257,7 +278,7 @@ export async function GET(req: NextRequest) {
     marketType: 'SPOT',
     symbol,
     price,
-    heldQty: holdingsReadable ? heldQty : null,
+    heldQty: holdingsReadable ? heldQty : null,   // 정본과 같은 값이다 (못 읽으면 양쪽 다 null)
     heldUnknownReason,
     portfolioUnknownReason,
     avgPrice,

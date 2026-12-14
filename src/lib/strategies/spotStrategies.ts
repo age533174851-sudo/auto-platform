@@ -25,10 +25,25 @@ export interface SpotContext {
   price: number | null;
   /** 일봉 종가, 오래된 것부터. 지표 계산용 */
   closes: number[];
-  /** 지금 보유 수량 */
-  heldQty: number;
+  /**
+   * 지금 보유 수량. **못 읽었으면 `null`**(0 이 아니다).
+   *
+   * `0`(정말 없다)과 `null`(모른다)은 **다른 상태**다. 모르는 것을 0 으로
+   * 접으면 이미 들고 있는 종목에 "최초 매수"를 낸다 — 실측: 잔고 행의
+   * 수량 칸이 깨진 상태에서 `hodl` 이 `BUY 100 USD "장기 보유 최초 매수"`
+   * 를 냈고, 같은 응답의 `heldQty` 칸은 `null`(확인 불가)이었다.
+   */
+  heldQty: number | null;
   /** 평균 매수가. 보유가 없으면 null */
   avgPrice: number | null;
+  /**
+   * 평균 매수가를 **읽지 못했다**.
+   *
+   * `avgPrice: null`(산 적 없다)과 **다른 상태**다 — `lastBuyUnknown` 과
+   * 같은 이유다. 체결 목록을 못 읽은 것을 "체결 없음"으로 적으면
+   * `dip-buy`·`grid` 가 평단을 모른 채 "첫 진입"을 낸다.
+   */
+  avgPriceUnknown?: boolean;
   /** 이 전략에 배정된 예산(USD) */
   budgetUsd: number;
   /** 이 전략이 이미 쓴 금액(USD) */
@@ -130,14 +145,27 @@ export function clampIntent(intent: SpotIntent, ctx: SpotContext): ClampResult {
   if (want <= 0) {
     return { intent: HOLD('매도 수량이 0 이하입니다'), clamped: true };
   }
-  if (ctx.heldQty <= 0) {
+  // 보유를 **못 읽었으면** 팔지 않는다.
+  //
+  // 여기는 이미 막혀 있었다 — `null <= 0` 은 true 라서 아래 가지로 샜다.
+  // 다만 사유가 "보유 수량이 없어 매도할 수 없습니다" 였다. 못 읽은 것을
+  // "없다" 로 적는 그 문장이 `readSpotHeld` 가 애써 구분한 두 상태를 다시
+  // 하나로 만든다. 막는 것은 같고 **적는 것을 고친다.**
+  if (ctx.heldQty == null) {
+    return {
+      intent: HOLD('보유 수량을 읽지 못해 매도하지 않습니다 — 보유 0 이라는 뜻이 아닙니다'),
+      clamped: true,
+    };
+  }
+  const held = ctx.heldQty;
+  if (held <= 0) {
     return { intent: HOLD('보유 수량이 없어 매도할 수 없습니다'), clamped: true };
   }
-  if (want > ctx.heldQty) {
+  if (want > held) {
     return {
-      intent: { ...intent, qty: ctx.heldQty },
+      intent: { ...intent, qty: held },
       clamped: true,
-      note: `보유 수량에 맞춰 ${want} → ${ctx.heldQty}로 줄였습니다 (현물에 공매도는 없습니다)`,
+      note: `보유 수량에 맞춰 ${want} → ${held}로 줄였습니다 (현물에 공매도는 없습니다)`,
     };
   }
   return { intent, clamped: false };
@@ -195,6 +223,18 @@ function cfg<K extends keyof typeof DEFAULTS>(c: SpotStrategyConfig, k: K): numb
 
 const DAY_MS = 86_400_000;
 
+/**
+ * 보유 수량이나 평균 매수가를 **읽는** 전략.
+ *
+ * 이 목록이 실제 코드와 어긋나면 모르는 보유가 다시 0 으로 샌다. 그래서
+ * `scripts/test-spot-holdings-unknown.mjs` 가 열 전략 전부를 돌려
+ * 「보유를 바꾸면 판단이 바뀌는가」로 교차 확인한다 — 소스를 읽어서
+ * 맞추는 것이 아니라 **동작으로** 센다.
+ */
+const NEEDS_HOLDINGS: ReadonlySet<SpotStrategyId> = new Set<SpotStrategyId>([
+  'dip-buy', 'scale-out', 'rebalance', 'hodl', 'grid', 'profit-recover',
+]);
+
 /** 전략 하나를 돌린다. 반환값은 아직 잘리지 않은 '의도'다. */
 export function runSpotStrategy(
   id: SpotStrategyId, ctx: SpotContext, config: SpotStrategyConfig = {},
@@ -205,6 +245,23 @@ export function runSpotStrategy(
   }
   const px = ctx.price;
   const tranche = cfg(config, 'trancheUsd');
+
+  // 보유·평균가를 **못 읽은 것**은 "없다"와 다르다.
+  //
+  // 이 판단을 전략마다 따로 적지 않는다 — 한 곳에서 거른다. 보유를 읽는
+  // 전략은 여섯이고, 나머지 넷(`dca`·`ma-dca`·`rsi-dip`·`breakout`)은
+  // 보유를 보지 않는 적립·신호 전략이라 여기서 막지 않는다.
+  if (NEEDS_HOLDINGS.has(id)) {
+    if (ctx.heldQty == null) {
+      return HOLD('보유 수량을 읽지 못해 판단을 보류합니다 — 보유 0 이라는 뜻이 아닙니다');
+    }
+    if (ctx.avgPriceUnknown) {
+      return HOLD('평균 매수가를 읽지 못해 판단을 보류합니다 — 체결이 없다는 뜻이 아닙니다');
+    }
+  }
+  // 위 관문을 지났으면 보유를 읽는 전략에서는 수다. 보유를 읽지 않는 네
+  // 전략에서는 이 값이 쓰이지 않는다.
+  const heldQty = ctx.heldQty ?? 0;
 
   switch (id) {
     // ── 적립식 매수 ──
@@ -243,13 +300,13 @@ export function runSpotStrategy(
 
     // ── 상승 시 분할매도 ──
     case 'scale-out': {
-      if (ctx.avgPrice == null || ctx.heldQty <= 0) return HOLD('보유가 없어 분할매도할 것이 없습니다');
+      if (ctx.avgPrice == null || heldQty <= 0) return HOLD('보유가 없어 분할매도할 것이 없습니다');
       const gain = ((px - ctx.avgPrice) / ctx.avgPrice) * 100;
       const th = cfg(config, 'thresholdPct');
       if (gain < th) return HOLD(`평균가 대비 +${gain.toFixed(2)}% — 기준 ${th}% 미달`);
       const pct = cfg(config, 'sellPct');
       return {
-        action: 'SELL', qty: ctx.heldQty * (pct / 100),
+        action: 'SELL', qty: heldQty * (pct / 100),
         reason: `+${gain.toFixed(2)}% — 보유의 ${pct}% 분할매도`,
       };
     }
@@ -263,13 +320,13 @@ export function runSpotStrategy(
       }
       const target = cfg(config, 'targetWeightPct');
       const drift = cfg(config, 'driftPct');
-      const cur = ((ctx.heldQty * px) / ctx.portfolioValueUsd) * 100;
+      const cur = ((heldQty * px) / ctx.portfolioValueUsd) * 100;
       const gap = cur - target;
       if (Math.abs(gap) < drift) {
         return HOLD(`현재 비중 ${cur.toFixed(1)}% — 목표 ${target}%와 허용 오차 안`);
       }
       const targetValue = ctx.portfolioValueUsd * (target / 100);
-      const curValue = ctx.heldQty * px;
+      const curValue = heldQty * px;
       if (gap < 0) {
         return {
           action: 'BUY', quoteUsd: targetValue - curValue,
@@ -331,7 +388,7 @@ export function runSpotStrategy(
     case 'hodl': {
       // 한 번 사고 팔지 않는다. 파는 조건이 아예 없다 —
       // 조건을 넣으면 그건 장기 보유가 아니다.
-      if (ctx.heldQty > 0) return HOLD('장기 보유 — 매도하지 않습니다');
+      if (heldQty > 0) return HOLD('장기 보유 — 매도하지 않습니다');
       return { action: 'BUY', quoteUsd: tranche, reason: '장기 보유 최초 매수' };
     }
 
@@ -345,10 +402,10 @@ export function runSpotStrategy(
       if (diff <= -step) {
         return { action: 'BUY', quoteUsd: tranche, reason: `그리드 −${step}% 도달 매수` };
       }
-      if (diff >= step && ctx.heldQty > 0) {
+      if (diff >= step && heldQty > 0) {
         const pct = cfg(config, 'sellPct');
         return {
-          action: 'SELL', qty: ctx.heldQty * (pct / 100),
+          action: 'SELL', qty: heldQty * (pct / 100),
           reason: `그리드 +${step}% 도달 — ${pct}% 매도`,
         };
       }
@@ -357,15 +414,15 @@ export function runSpotStrategy(
 
     // ── 수익금 원금 회수 ──
     case 'profit-recover': {
-      if (ctx.avgPrice == null || ctx.heldQty <= 0) return HOLD('보유가 없습니다');
+      if (ctx.avgPrice == null || heldQty <= 0) return HOLD('보유가 없습니다');
       const gainPct = ((px - ctx.avgPrice) / ctx.avgPrice) * 100;
       const th = cfg(config, 'recoverAtPct');
       if (gainPct < th) return HOLD(`수익률 ${gainPct.toFixed(1)}% — 회수 기준 ${th}% 미달`);
       // 원금(투입액)만큼을 회수한다. 남는 것은 수익분이라 그대로 둔다.
-      const principal = ctx.avgPrice * ctx.heldQty;
+      const principal = ctx.avgPrice * heldQty;
       const qty = principal / px;
       return {
-        action: 'SELL', qty: Math.min(qty, ctx.heldQty),
+        action: 'SELL', qty: Math.min(qty, heldQty),
         reason: `수익률 ${gainPct.toFixed(1)}% — 원금 ${principal.toFixed(2)} USD 회수, 수익분은 보유 유지`,
       };
     }
