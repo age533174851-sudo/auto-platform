@@ -333,7 +333,9 @@ const cappedRows = () => Array.from({ length: 200 }, (_, i) => ({
  created_at:new Date(Date.now() - i*60_000).toISOString(),
 }));
 for(const id of ['dca','ma-dca']) test(`200-row cap cannot confirm ${id} has never bought`,async()=>{
- const fullLedger=[...cappedRows(),BUY_ROW(new Date(Date.now()-DAY).toISOString())];
+ const hidden={...BUY_ROW(new Date(Date.now()-DAY).toISOString()),signal_id:`[s:${id}]sig-hidden`};
+ const fullLedger=[...cappedRows(),hidden];
+ assert.equal(fullLedger[200].signal_id,`[s:${id}]sig-hidden`);
  // Same projection as the actual query .limit(200); the older matching row is hidden.
  LIVE_ORDERS=()=>Promise.resolve({data:fullLedger.slice(0,200),error:null});
  try {const r=await dcaOf('symbol=BTCUSDT&budget=1000&strategy='+id);
