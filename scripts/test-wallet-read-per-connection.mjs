@@ -165,3 +165,41 @@ test('소스 앵커 — readConnectionWallet 호출이 try 안에 있다', () =>
   assert.match(between, /try\s*\{/, '읽기가 try 안에 있어야 한다');
   assert.match(txt.slice(j), /catch\s*\(/, 'catch 가 따라와야 한다');
 });
+
+
+for (const [label, data] of [['null', null], ['undefined', undefined], ['object', {}], ['string', '[]'], ['boolean', false]]) {
+  test(`unreadable connection list ${label} is not confirmed zero accounts`, async () => {
+    const r = await readUserWallets(mkSb(data), 'u1');
+    assert.equal(r.ok, false, 'non-array list cannot establish absence');
+    assert.equal(r.error, 'connection_list_unreadable');
+    assert.equal(r.connections, null);
+    assert.equal(r.connectionIdsByEnv, null, 'expected ledger set remains unknown');
+    assert.deepEqual(r.reads, []);
+    assert.deepEqual(r.envs, [], 'do not emit factual NO_ACCOUNT environments');
+    assert.deepEqual(r.detail, {});
+  });
+}
+
+test('confirmed empty array still establishes no connections', async () => {
+  const r = await readUserWallets(mkSb([]), 'u1');
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.connections, []);
+  assert.deepEqual(r.connectionIdsByEnv, { LIVE: [], TESTNET: [] });
+  assert.ok(r.envs.every(e => e.connections === 0));
+});
+
+test('thrown connection-list read preserves unknown expectation', async () => {
+  const r = await readUserWallets({ from() { throw new Error('synthetic list unavailable'); } }, 'u1');
+  assert.equal(r.ok, false);
+  assert.equal(r.connectionIdsByEnv, null);
+  assert.match(r.error, /synthetic list unavailable/);
+});
+
+test('array together with query error is not accepted as complete', async () => {
+  const sb = { from() { const q = { select() { return q; }, eq() { return q; },
+    then(resolve, reject) { return Promise.resolve({ data: [], error: { message: 'synthetic list error' } }).then(resolve, reject); } }; return q; } };
+  const r = await readUserWallets(sb, 'u1');
+  assert.equal(r.ok, false);
+  assert.equal(r.connectionIdsByEnv, null);
+  assert.equal(r.error, 'synthetic list error');
+});

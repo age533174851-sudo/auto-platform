@@ -54,7 +54,9 @@ export async function readUserWallets(sb: any, userId: string): Promise<WalletRe
       .select('id, exchange_id, label, is_testnet, has_withdrawal, is_active')
       .eq('user_id', userId).eq('is_active', true);
     if (e) throw new Error(e.message);
-    connections = (Array.isArray(data) ? data : []).filter((c: any) =>
+    // Only an array confirms the connection list; missing data is not zero accounts.
+    if (!Array.isArray(data)) throw new Error('connection_list_unreadable');
+    connections = data.filter((c: any) =>
       SUPPORTED.includes(String(c?.exchange_id ?? '').toLowerCase()));
   } catch (e: any) {
     error = String(e?.message || e);
