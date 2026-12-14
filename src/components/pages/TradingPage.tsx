@@ -6,6 +6,7 @@ import type { BotRun, ExecMode, RiskEvent, Signal, SignalState, StratStatus, Str
 import { placeOrder, toTVSymbol, type OrderRequest } from '@/lib/api/client';
 import { notify, type NotifyKind } from '@/lib/notify/center';
 import { paperBuy, getOpenPositions, loadPaperBalance, closePaperPosition, reversePaperPosition, canOpenNewPosition } from '@/lib/autotrade/store';
+import { practiceStressRows } from '@/lib/ui/stressTest';
 import { tradeEnvOf, mayMutatePracticeLedger, practiceBlockReason } from '@/lib/autotrade/practiceEnv';
 // **이 화면의 원화 연습 장부는 정본이 아니다.** 브라우저에만 있고, 과거에
 // TESTNET·LIVE 체결이 섞여 들어가 사후에 가려낼 수 없다. 값은 그대로 두고
@@ -944,7 +945,7 @@ function TradingPage({prices,currency,activeAsset,onOpenPnL,priceRealAt,priceSim
 
       {tab==='risk'&&(
         <Card style={{padding:'14px 16px',marginBottom:12}}>
-          <RiskDashboard positions={positions.map(p=>({assetId:p.asset,nameKr:p.asset,entryPrice:p.avgPrice,qty:p.qty,leverage:1,side:'long'}))} prices={prices}/>
+          <RiskDashboard positions={practiceStressRows(positions)} prices={prices}/>
         </Card>
       )}
 

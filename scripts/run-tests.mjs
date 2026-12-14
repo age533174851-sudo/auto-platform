@@ -440,6 +440,7 @@ import { runPaperPlanTests } from './src/lib/engine/paperPlan.test';
 import { runDailyLossTests } from './src/lib/risk/dailyLoss.test';
 import { runRegimeGateTests } from './src/lib/risk/regimeGate.test';
 import { runRefreshStateTests } from './src/lib/ui/refreshState.test';
+import { runStressTestViewTests } from './src/lib/ui/stressTest.test';
 import { runTrailPlanTests } from './src/lib/engine/trailPlan.test';
 import { runPaperRunnerTests } from './src/lib/engine/paperRunner.test';
 import { runExitRulesTests } from './src/lib/engine/exitRules.test';
@@ -506,7 +507,7 @@ runPracticeEnvTests(); runOrderViewTests(); runNewsSchemaTests(); runAnalyzeOneT
 runCalendarTests(); runEconManualEventTests(); runRetentionTests(); runAdminGateTests(); runCommandTests(); runKeymapTests(); runPreTradeChecklistTests(); runReconcileEvidenceTests();
 runAutoMergeGateTests(); runGateBackfillTests(); runAutoRebaseTests(); runEntryBarSignalsTests(); runPaperRunnerStatusTests(); runWedomScaleInTests(); runWakeAuthTests(); runAttestScheduleTests(); runAttestContinueTests(); runDeployDispatchTests();
 runExecutorHealthTests(); runManualPlanTests(); runCloseQtyTests(); runSpotConnReadTests(); runWatchCloseTests(); runSessionLogVerdictTests(); runLosslessJsonTests(); runGatePlanTests(); runBinanceTpSlFallbackTests(); runFuturesExecTests(); runPromotionMapTests();
-runTradeModeTests(); runPaperPlanTests(); runDailyLossTests(); runRegimeGateTests(); runRefreshStateTests(); runTrailPlanTests(); runPaperRunnerTests(); runAllocationTests();
+runTradeModeTests(); runPaperPlanTests(); runDailyLossTests(); runRegimeGateTests(); runRefreshStateTests(); runStressTestViewTests(); runTrailPlanTests(); runPaperRunnerTests(); runAllocationTests();
 runStoredHoldingsTests(); runStatsTests(); runRoutingTests(); runGateSpotPlanTests(); runLossStreakTests(); runTradeVetoTests(); runCalibrationTests(); runRecordPredictionTests();
 runSubAccountTests(); runExitRulesTests(); runSafetyLogTests(); runFredTests(); runEventGuardTests(); runStopVerifyTests(); runManualOverrideTests(); runGateRecoveryTests();
 runDemoDisclosureTests();
