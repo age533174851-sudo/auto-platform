@@ -85,15 +85,16 @@ export function runPortfolioBacktest(legs: StrategyLeg[], initialCapital = 10000
   }
 
   // 가중치 정규화
-  // 유한한 비음수 가중치도 합계가 넘칠 수 있다. 같은 배분 비율을 유지한
-  // 채 먼저 최댓값으로 나눠 Infinity로 나눠진 모든 비중이 0이 되는 것을 막는다.
-  // 기존 음수·결측 가중치 정책은 여기서 바꾸지 않는다.
-  const rawTotalW = valid.reduce((a, b) => a + b.weightPct, 0);
-  const scale = rawTotalW === Infinity && valid.every(l => Number.isFinite(l.weightPct) && l.weightPct >= 0)
-    ? Math.max(...valid.map(l => l.weightPct)) : 1;
-  const scaledWeights = valid.map(l => l.weightPct / scale);
-  const totalW = scaledWeights.reduce((a, b) => a + b, 0) || 1;
-  const weights = scaledWeights.map(w => w / totalW);
+  const totalW = valid.reduce((a, b) => a + b.weightPct, 0) || 1;
+  let weights = valid.map(l => l.weightPct / totalW);
+  // 유한한 비음수 가중치도 합계가 넘칠 수 있다. 이 경우에만 먼저 축소해
+  // 같은 배분 비율을 보존한다. 기존 음수·결측·0 가중치 처리는 유지한다.
+  if (totalW === Infinity && valid.every(l => Number.isFinite(l.weightPct) && l.weightPct >= 0)) {
+    const scale = Math.max(...valid.map(l => l.weightPct));
+    const scaledWeights = valid.map(l => l.weightPct / scale);
+    const scaledTotal = scaledWeights.reduce((a, b) => a + b, 0);
+    weights = scaledWeights.map(w => w / scaledTotal);
+  }
 
   // 공통 길이 (가장 짧은 곡선 기준)
   const len = Math.min(...valid.map(l => l.equityCurve.length));
