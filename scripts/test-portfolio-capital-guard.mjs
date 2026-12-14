@@ -58,6 +58,53 @@ test('자본 칸을 비우면(=0) 합산 수치를 적지 않는다 — 화면�
   nulls(runPortfolioBacktest(LEGS, safeNumber('', 1_000_000)));
 });
 
+const scaledLegs = (ws, curves = LEGS.map(l => l.equityCurve)) =>
+  LEGS.map((l, i) => ({ ...l, weightPct: ws[i], equityCurve: curves[i] }));
+const samePerformance = (actual, expected) => {
+  assert.equal(actual.capitalOk, true);
+  for (const key of ['totalReturnPct', 'maxDrawdownPct', 'sharpe', 'weightedAvgMdd', 'diversificationBenefit']) {
+    assert.ok(Number.isFinite(actual[key]), key + ' must remain finite');
+    assert.ok(Math.abs(actual[key] - expected[key]) < 1e-9, key + ' is invariant under weight scaling');
+  }
+  assert.equal(actual.combined.length, expected.combined.length);
+  actual.combined.forEach((p, i) => {
+    assert.equal(p.t, expected.combined[i].t);
+    assert.ok(Math.abs(p.equity - expected.combined[i].equity) <= Math.max(1, Math.abs(expected.combined[i].equity)) * 1e-12);
+  });
+  actual.legStats.forEach((s, i) => assert.ok(Math.abs(s.weightPct - expected.legStats[i].weightPct) < 1e-10));
+  assert.deepEqual(actual.correlationMatrix, expected.correlationMatrix);
+};
+
+test('유한한 큰 가중치 두 개의 합산 넘침이 거짓 전액 손실을 만들지 않는다', () => {
+  samePerformance(runPortfolioBacktest(scaledLegs([1e308, 1e308]), 1e6),
+    runPortfolioBacktest(scaledLegs([50, 50]), 1e6));
+});
+test('서로 다른 큰 가중치도 같은 배분 비율의 성과를 보존한다', () => {
+  samePerformance(runPortfolioBacktest(scaledLegs([1e308, 8e307]), 1e6),
+    runPortfolioBacktest(scaledLegs([100, 80]), 1e6));
+});
+test('가중치 합산 넘침 대조는 자본 크기에 의존하지 않는다', () => {
+  samePerformance(runPortfolioBacktest(scaledLegs([1e308, 1e308]), 37),
+    runPortfolioBacktest(scaledLegs([1, 1]), 37));
+});
+test('큰 가중치와 일정한 자산곡선은 확인된 수익률 0을 유지한다', () => {
+  const curves = LEGS.map(() => [{t:1,equity:100},{t:2,equity:100},{t:3,equity:100}]);
+  const r=runPortfolioBacktest(scaledLegs([1e308, 1e308],curves),1000);
+  samePerformance(r,runPortfolioBacktest(scaledLegs([1,1],curves),1000));
+  assert.equal(r.totalReturnPct,0); assert.equal(r.maxDrawdownPct,0);
+});
+test('세 전략의 큰 가중치 합산에도 같은 배분을 보존한다', () => {
+  const legs=[...LEGS,{...LEGS[0],id:'c',name:'전략 C'}];
+  samePerformance(runPortfolioBacktest(legs.map(l=>({...l,weightPct:1e308})),1e6),
+    runPortfolioBacktest(legs.map(l=>({...l,weightPct:1})),1e6));
+});
+test('가중치 0인 전략은 큰 가중치 정규화에서도 자금을 받지 않는다', () => {
+  const legs=[...LEGS,{...LEGS[0],id:'c',name:'전략 C'}];
+  samePerformance(runPortfolioBacktest(legs.map((l,i)=>({...l,weightPct:i===2?0:1e308})),1e6),
+    runPortfolioBacktest(legs.map((l,i)=>({...l,weightPct:i===2?0:1})),1e6));
+});
+
+
 test('자본 0 · 0.0 둘 다 막는다', () => {
   nulls(runPortfolioBacktest(LEGS, 0));
   nulls(runPortfolioBacktest(LEGS, safeNumber('0.0', 1_000_000)));
