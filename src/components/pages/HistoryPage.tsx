@@ -1,6 +1,7 @@
 'use client';
 import { A } from '@/lib/theme/colors';
 import { tradeNote } from '@/lib/journal/tradeNote';
+import { journalPnl, journalAmount, journalStats, entryPnl } from '@/lib/journal/journalPnl';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { T, CURRENCIES, LANGS, I18N, WORLD_MARKETS, MOCK_NEWS, ECON_EVENTS, LOGO_SOURCES } from '@/lib/constants';
 import { cvt, fmt, fmtPct, clamp, tr, gS, sS, uid } from '@/lib/utils';
@@ -42,15 +43,9 @@ function HistoryPage() {
 
   const showTst = (msg: string) => { setToast(msg); setTimeout(()=>setToast(null), 2500); };
 
-  const computePnl = (f: any) => {
-    const entry = parseFloat(f.entryPrice) || 0;
-    const exit  = parseFloat(f.exitPrice)  || 0;
-    const size  = parseFloat(f.size)       || 0;
-    if (!entry || !exit || !size) return { pnl: 0, pnlPct: 0 };
-    const raw = f.side === '매수' ? (exit - entry) * size : (entry - exit) * size;
-    const pct = entry > 0 ? ((exit - entry) / entry * (f.side === '매수' ? 1 : -1) * 100) : 0;
-    return { pnl: Math.round(raw), pnlPct: Math.round(pct * 100) / 100 };
-  };
+  // 진입가·청산가·수량이 다 있어야 계산된다. 없으면 null — 본전(0)이 아니다.
+  // 판정은 `src/lib/journal/journalPnl.ts` 한 곳에 있다.
+  const computePnl = journalPnl;
 
   const openAdd = () => {
     setForm(EMPTY_FORM); setEditId(null); setShowAdd(true);
@@ -71,9 +66,9 @@ function HistoryPage() {
     // 판정은 `src/lib/journal/tradeNote.ts` 한 곳에 있고 시험이 붙어 있다.
     const noted = tradeNote({
       side: form.side,
-      entryPrice: parseFloat(form.entryPrice) || 0,
-      exitPrice:  parseFloat(form.exitPrice)  || 0,
-      size:       parseFloat(form.size)       || 0,
+      entryPrice: journalAmount(form.entryPrice),
+      exitPrice:  journalAmount(form.exitPrice),
+      size:       journalAmount(form.size),
       pnl:        computed.pnl,
       pnlPct:     computed.pnlPct,
     });
@@ -81,9 +76,9 @@ function HistoryPage() {
       id: editId || ('j_' + Date.now().toString(36)),
       sym: form.sym.toUpperCase().trim(),
       side: form.side,
-      entryPrice: parseFloat(form.entryPrice) || 0,
-      exitPrice:  parseFloat(form.exitPrice)  || 0,
-      size:       parseFloat(form.size)       || 0,
+      entryPrice: journalAmount(form.entryPrice),
+      exitPrice:  journalAmount(form.exitPrice),
+      size:       journalAmount(form.size),
       pnl:        computed.pnl,
       pnlPct:     computed.pnlPct,
       date:       form.date || new Date().toISOString().split('T')[0],
@@ -112,10 +107,9 @@ function HistoryPage() {
   };
 
   // Stats
-  const total    = entries.length;
-  const wins     = entries.filter(e => (e.pnl||0) > 0).length;
-  const winRate  = total > 0 ? Math.round(wins / total * 100) : 0;
-  const totalPnl = entries.reduce((s, e) => s + (e.pnl||0), 0);
+  // 손익을 계산하지 못한 일지는 승률의 분모·총 PnL 에서 뺀다. 예전에는
+  // 0 으로 세어 가격 없이 적은 한 건이 승률을 깎았다.
+  const { total, wins, winRate, totalPnl, unknown: pnlUnknown } = journalStats(entries);
 
   return (
     <div>
@@ -179,6 +173,7 @@ function HistoryPage() {
               {/* Auto PnL preview */}
               {form.entryPrice && form.exitPrice && form.size && (()=>{
                 const {pnl, pnlPct} = computePnl(form);
+                if (pnl == null || pnlPct == null) return null;
                 return (
                   <div style={{background:pnl>=0?A(T.grn,'12'):A(T.red,'12'),border:`1px solid ${pnl>=0?T.grn:T.red}30`,borderRadius:8,padding:'7px 10px',marginBottom:10,display:'flex',gap:10}}>
                     <div><div style={{color:T.muted,fontSize:9}}>예상 PnL</div><div style={{color:pnl>=0?T.grn:T.red,fontWeight:700,fontSize:12,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums'}}>{pnl>=0?'+':''}₩{Math.abs(pnl).toLocaleString()}</div></div>
@@ -243,7 +238,7 @@ function HistoryPage() {
 
       {/* Stats */}
       <div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:6,marginBottom:14}}>
-        {[{l:'총 거래',v:`${total}건`},{l:'수익 거래',v:`${wins}건`},{l:'승률',v:`${winRate}%`},{l:'총 PnL',v:totalPnl>=0?`+₩${Math.abs(totalPnl).toLocaleString()}`:`-₩${Math.abs(totalPnl).toLocaleString()}`,c:totalPnl>=0?T.grn:T.red}].map(x=>(
+        {[{l:'총 거래',v:pnlUnknown>0?`${total}건 (손익 미상 ${pnlUnknown})`:`${total}건`},{l:'수익 거래',v:`${wins}건`},{l:'승률',v:winRate==null?'—':`${winRate}%`},{l:'총 PnL',v:totalPnl==null?'—':totalPnl>=0?`+₩${Math.abs(totalPnl).toLocaleString()}`:`-₩${Math.abs(totalPnl).toLocaleString()}`,c:totalPnl==null?T.muted:totalPnl>=0?T.grn:T.red}].map(x=>(
           <Card key={x.l} style={{padding:'10px 8px',textAlign:'center'}}>
             <div style={{color:T.muted,fontSize:9,marginBottom:3}}>{x.l}</div>
             <div style={{color:(x as any).c||T.txt,fontWeight:800,fontSize:13}}>{x.v}</div>
@@ -261,12 +256,14 @@ function HistoryPage() {
         </div>
       ) : (
         entries.map(e => {
-          const pos = (e.pnl||0) >= 0;
+          const ePnl = entryPnl(e);
+          const pos = ePnl != null && ePnl >= 0;
+          const pnlClr = ePnl == null ? T.muted : pos ? T.grn : T.red;
           return (
             <Card key={e.id} style={{padding:'14px 16px',marginBottom:10}}>
               <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',marginBottom:8}}>
                 <div style={{display:'flex',alignItems:'center',gap:8}}>
-                  <Logo id={e.sym||'BTC'} size={30} clr={pos?T.grn:T.red}/>
+                  <Logo id={e.sym||'BTC'} size={30} clr={pnlClr}/>
                   <div>
                     <div style={{color:T.txt,fontWeight:700,fontSize:13}}>{e.sym} {e.side}</div>
                     <div style={{color:T.muted,fontSize:10}}>{e.date}</div>
@@ -274,8 +271,8 @@ function HistoryPage() {
                 </div>
                 <div style={{display:'flex',gap:5,alignItems:'center'}}>
                   <div style={{textAlign:'right'}}>
-                    <div style={{color:pos?T.grn:T.red,fontWeight:800,fontSize:13}}>{pos?'+':''}{e.pnl!=null?`₩${Math.abs(e.pnl).toLocaleString()}`:'—'}</div>
-                    <div style={{color:pos?T.grn:T.red,fontSize:10}}>{e.pnlPct!=null?`${e.pnlPct>=0?'+':''}${e.pnlPct}%`:'—'}</div>
+                    <div style={{color:pnlClr,fontWeight:800,fontSize:13}}>{ePnl!=null?`${pos?'+':'-'}₩${Math.abs(ePnl).toLocaleString()}`:'—'}</div>
+                    <div style={{color:pnlClr,fontSize:10}}>{ePnl!=null&&e.pnlPct!=null?`${e.pnlPct>=0?'+':''}${e.pnlPct}%`:'—'}</div>
                   </div>
                   <div style={{display:'flex',flexDirection:'column',gap:3}}>
                     <button onClick={()=>openEdit(e)} style={{background:T.alt,border:`1px solid ${T.border}`,borderRadius:6,padding:'3px 7px',fontSize:10,cursor:'pointer',color:T.muted}}>편집</button>
