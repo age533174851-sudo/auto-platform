@@ -1,0 +1,194 @@
+// 「AI 레버리지 자동조절」 카드가 **실제 봉으로만** 판단하는지.
+//
+// 왜 이 자리가 위험한가
+// ─────────────────────
+// 카드는 배율·시장등급·국면·ATR·예상 MDD·청산까지 여유를 큼직하게 적는다.
+// 그런데 입력이 `demoPrices(symbol)` 이었다 — 종목 이름의 글자 코드로 만든
+// 사인파다. main 9ba32c72 에서 그 함수를 그대로 돌려 잰 값:
+//
+//   BTC   1.5× · 보통   · 횡보     · ATR 0.7% · 예상MDD -13% · 청산여유 ~66.7%
+//   ETH     1× · 불확실 · 하락 추세 · ATR 1.0% · 예상MDD -10% · 청산여유 ~100%
+//   SOL   1.5× · 보통   · 횡보     · ATR 0.6%
+//   XRP   1.5× · 보통   · 횡보     · ATR 0.7%
+//   DOGE    3× · 좋음   · 상승 추세 · ATR 0.6% · 예상MDD -20% · 청산여유 ~33.3%
+//   BTC·CTB·TCB 는 글자합이 217 로 같다 → 셋 다 1.5× ATR 0.7% 횡보
+//   demoPrices('BTC') 처음 5개: 99.75 98.69 99.00 100.04 99.67
+//     (실제 BTC 는 85,000 대다)
+//
+// 즉 화면의 "시장" 은 **종목 이름의 함수**였고 어디에도 예시 표기가 없었다.
+//
+// 그래서 봉을 받아서 쓰되, **못 받으면 숫자를 적지 않는다.** 빈 배열로
+// 대신하지도 않는다 — 아래 `전제` 시험이 그 이유를 직접 보여준다.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { resolve, join } from 'node:path';
+
+const require = createRequire(import.meta.url);
+const ts = require('typescript');
+const Module = require('module');
+const root = resolve(import.meta.dirname, '..');
+
+const origResolve = Module._resolveFilename;
+Module._resolveFilename = function (req, parent, ...rest) {
+  if (req.startsWith('@/')) req = join(root, 'src', req.slice(2));
+  return origResolve.call(this, req, parent, ...rest);
+};
+for (const ext of ['.ts', '.tsx']) {
+  Module._extensions[ext] = function (mod, filename) {
+    mod._compile(ts.transpileModule(readFileSync(filename, 'utf8'), {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React, esModuleInterop: true,
+      },
+      fileName: filename,
+    }).outputText, filename);
+  };
+}
+const R = (p) => require(resolve(root, 'src', p));
+
+const { closesFromCandles } = R('lib/markets/candleCloses.ts');
+const { computeAdaptiveLeverage } = R('lib/autotrade/adaptiveLeverage.ts');
+const { computeATRPct } = R('lib/autotrade/dynamicSizing.ts');
+
+const PANEL = resolve(root, 'src/components/AdaptiveLeveragePanel.tsx');
+const panelSrc = readFileSync(PANEL, 'utf8');
+
+const bars = (closes) => ({ ok: true, bars: { closes }, symbol: 'BTCUSDT', interval: '1h' });
+const real = Array.from({ length: 300 }, (_, i) => 84000 + Math.round(Math.cos(i / 7) * 900));
+
+// ── 전제: 왜 빈 배열로 대신하면 안 되는가 ────────────────────────────
+test('전제: 빈 봉을 지표에 넣으면 "변동성 안정 ATR 0.0%" 이라는 단정이 나온다', () => {
+  assert.equal(computeATRPct([]), 0, 'computeATRPct([]) 가 0 이 아니면 이 전제가 바뀌었다');
+  const r = computeAdaptiveLeverage({ prices: [], committeeBias: 60, consensus: 80, maxLeverage: 5 });
+  assert.equal(r.atrPct, 0);
+  assert.ok(r.reasons.some(x => x.includes('변동성 안정')),
+    `빈 봉인데 "변동성 안정" 을 적지 않으면 전제가 바뀌었다: ${r.reasons.join(' / ')}`);
+  assert.ok(r.leverage > 0, '빈 봉으로도 배율이 나온다 — 그래서 빈 배열을 넘기면 안 된다');
+});
+
+// ── 정본: 못 읽은 봉은 `null` 이다 ───────────────────────────────────
+test('라우트가 실패를 적어 주면 그 사유를 그대로 옮긴다', () => {
+  const r = closesFromCandles({ ok: false, error: 'bars_unavailable', message: '봉을 받지 못했습니다 (rate limit) — 봉이 없다는 뜻이 아닙니다' });
+  assert.equal(r.closes, null);
+  assert.match(r.reason, /봉을 받지 못했습니다 \(rate limit\)/);
+});
+
+test('사유가 없으면 일반 문구로라도 "못 받았다" 를 적는다', () => {
+  for (const p of [{ ok: false }, { ok: false, message: '   ' }, { ok: 'true' }, { ok: 1 }]) {
+    const r = closesFromCandles(p);
+    assert.equal(r.closes, null, JSON.stringify(p));
+    assert.notEqual(r.reason, '');
+  }
+});
+
+test('응답 자체가 객체가 아니면 모름이다', () => {
+  for (const p of [null, undefined, 'bars', 42, true, []]) {
+    const r = closesFromCandles(p);
+    assert.equal(r.closes, null, JSON.stringify(p ?? String(p)));
+    assert.notEqual(r.reason, '');
+  }
+});
+
+test('ok 인데 bars·closes 가 없으면 "봉 0개" 로 적지 않는다', () => {
+  for (const p of [{ ok: true }, { ok: true, bars: null }, { ok: true, bars: 7 },
+                   { ok: true, bars: {} }, { ok: true, bars: { closes: null } },
+                   { ok: true, bars: { closes: '85000' } }]) {
+    const r = closesFromCandles(p);
+    assert.equal(r.closes, null, JSON.stringify(p));
+    assert.match(r.reason, /봉이 없다는 뜻이 아닙니다/);
+  }
+});
+
+test('종가 한 칸이라도 수가 아니면 그 창 전체를 쓰지 않는다', () => {
+  const broken = [...real];
+  broken[150] = 'abc';
+  const r = closesFromCandles(bars(broken), { min: 40 });
+  assert.equal(r.closes, null, '깨진 칸을 빼고 계산하면 봉 간격이 달라진 창이 된다');
+  assert.match(r.reason, /종가를 읽지 못한 봉이 1개/);
+});
+
+test('0·음수·NaN·Infinity·boolean·16진 글자는 종가가 아니다', () => {
+  for (const bad of [0, -1, NaN, Infinity, -Infinity, true, false, '0x3e8', '', ' ', null, {}, []]) {
+    const one = [...real]; one[0] = bad;
+    const r = closesFromCandles(bars(one), { min: 40 });
+    assert.equal(r.closes, null, `종가 ${JSON.stringify(bad) ?? String(bad)} 를 읽었다`);
+  }
+});
+
+test('봉이 모자라면 모자란 창으로 지표를 내지 않는다', () => {
+  const few = real.slice(0, 39);
+  const r = closesFromCandles(bars(few), { min: 40 });
+  assert.equal(r.closes, null);
+  assert.match(r.reason, /봉이 39개뿐이라/);
+  const ok = closesFromCandles(bars(real.slice(0, 40)), { min: 40 });
+  assert.equal(ok.closes?.length, 40, '경계에서 막으면 안 된다');
+  assert.equal(ok.reason, '');
+});
+
+test('제대로 받은 봉은 그대로 쓴다 — 숫자 글자도 받는다', () => {
+  const r = closesFromCandles(bars(real), { min: 40 });
+  assert.equal(r.reason, '');
+  assert.equal(r.closes.length, real.length);
+  assert.equal(r.closes[0], real[0]);
+  const asText = closesFromCandles(bars(real.map(String)), { min: 40 });
+  assert.equal(asText.reason, '');
+  assert.deepEqual(asText.closes, real);
+});
+
+test('실제 봉이면 배율·ATR 이 그 봉에서 나온다', () => {
+  const r = closesFromCandles(bars(real), { min: 40 });
+  const lev = computeAdaptiveLeverage({ prices: r.closes, committeeBias: 60, consensus: 80, maxLeverage: 5 });
+  assert.ok(Number.isFinite(lev.leverage));
+  assert.ok(Number.isFinite(lev.atrPct));
+  // 봉을 바꾸면 판단도 바뀌어야 한다 — 예전 카드는 바뀌지 않았다
+  const calm = Array.from({ length: 300 }, () => 84000);
+  const levCalm = computeAdaptiveLeverage({ prices: calm, committeeBias: 60, consensus: 80, maxLeverage: 5 });
+  assert.notEqual(lev.atrPct.toFixed(2), levCalm.atrPct.toFixed(2),
+    '다른 봉인데 ATR 이 같으면 봉을 안 보고 있는 것이다');
+});
+
+// ── 배선: 카드가 가격을 지어내지 않는다 ──────────────────────────────
+test('카드 소스에 가격을 만들어 내는 식이 없다', () => {
+  assert.ok(!/function\s+demoPrices/.test(panelSrc), 'demoPrices 가 남아 있다');
+  const code = panelSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/.*$/gm, '$1');
+  assert.ok(!/Math\.sin|Math\.cos|Math\.random/.test(code),
+    '가격을 생성하는 식이 남아 있다');
+  assert.ok(!/charCodeAt/.test(code), '종목 이름으로 수를 만드는 식이 남아 있다');
+});
+
+test('카드가 봉 라우트를 부르고 정본으로 읽는다', () => {
+  assert.ok(panelSrc.includes("from '@/lib/markets/candleCloses'"), '정본을 import 하지 않는다');
+  assert.ok(/\/api\/market\/candles\?symbol=/.test(panelSrc), '봉 라우트를 부르지 않는다');
+  assert.ok(/closesFromCandles\(/.test(panelSrc), '정본을 부르지 않는다');
+  // 못 읽었을 때 숫자를 적지 않는다는 분기가 살아 있어야 한다
+  assert.ok(/result == null \?/.test(panelSrc), '모름 가지가 없다');
+  assert.ok(panelSrc.includes('배율을 계산하지 않았습니다'), '모름 문구가 없다');
+  assert.ok(panelSrc.includes('0배라는 뜻도, 안전하다는 뜻도 아닙니다'),
+    '모름을 0배로 오해하지 말라는 문장이 없다');
+});
+
+test('종목을 바꾸면 이전 종목의 봉을 지운다', () => {
+  // 되돌림은 **불러오기 전에** 일어나야 한다. 없으면 BTC 를 골랐는데 ETH 의
+  // 배율이 잠깐 보이고, 그 사이에 사용자가 읽는다.
+  //
+  // `catch` 안에도 `setPrices(null)` 이 있으므로 "어딘가에 있다" 로는
+  // 못 센다 — **불러오기 전 되돌림 짝**을 그대로 찾는다.
+  assert.match(
+    panelSrc,
+    /setPrices\(null\);\s*\n\s*setPriceReason\('봉을 불러오는 중입니다'\);/,
+    '종목 전환 때 이전 봉을 지우고 "불러오는 중" 으로 되돌리지 않는다');
+});
+
+test('못 읽은 봉을 빈 배열로 접지 않는다', () => {
+  // `read.closes ?? []` 한 글자면 위의 모든 관문이 무력해진다 — 빈 배열은
+  // `null` 이 아니라서 모름 가지를 지나가고, 지표는 0 을 돌려준다.
+  const code = panelSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/.*$/gm, '$1');
+  assert.ok(/setPrices\(read\.closes\);/.test(code),
+    '정본이 돌려준 값을 그대로 넣지 않는다');
+  assert.ok(!/read\.closes\s*(\?\?|\|\|)/.test(code),
+    '못 읽은 봉에 기본값을 붙이고 있다');
+  assert.ok(!/setPrices\(\s*\[\s*\]\s*\)/.test(code),
+    '빈 배열을 봉으로 넣는 자리가 있다');
+});
