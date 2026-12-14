@@ -8,6 +8,9 @@
 import { test, eq, assert } from '../../test/harness';
 import { tradeNote } from './tradeNote';
 import { analyzeTrades } from '../autotrade/retrospect';
+// 같은 일지(`tg_journal_v1`)를 읽는 손익·세금 요약. 등록 파일(`scripts/run-tests.mjs`)을
+// 열린 PR이 잡고 있어 이 묶음에 붙여 돌린다.
+import { runTaxYearTests } from './taxYear.test';
 
 export function runTradeNoteTests() {
   console.log('[매매일지 한 줄 — 입력에서 따라 나온 것만]');
@@ -100,4 +103,6 @@ export function runTradeNoteTests() {
     ]);
     eq(r.avgPnl, 100);
   });
+
+  runTaxYearTests();
 }
