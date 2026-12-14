@@ -108,8 +108,9 @@ export interface ExchangeBalance {
 export function exchangeBalanceTotal(
   free: number | null, locked: number | null,
 ): number | null {
-  if (free == null || locked == null) return null;
-  return free + locked;
+  if (free == null || locked == null || !Number.isFinite(free) || !Number.isFinite(locked)) return null;
+  const total = free + locked;
+  return Number.isFinite(total) ? total : null;
 }
 
 /**

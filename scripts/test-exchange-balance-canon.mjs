@@ -266,3 +266,54 @@ test('화면은 못 읽은 잠금 수량에 숫자를 적지 않는다 (실제 �
   assert.equal(shows({ locked: 34.5 }), 'NUMBER');
   assert.equal(shows({ locked: 0 }), 'HIDDEN', '확인된 0 은 잠금줄을 띄우지 않는다');
 });
+
+
+test('finite positive balance parts with overflowing sum remain unknown', () => {
+  assert.equal(types().exchangeBalanceTotal(1e308, 1e308), null);
+});
+
+test('finite negative balance parts with overflowing sum remain unknown', () => {
+  assert.equal(types().exchangeBalanceTotal(-1e308, -1e308), null);
+});
+
+test('nonfinite balance parts cannot form a known total', () => {
+  for (const invalid of [NaN, Infinity, -Infinity]) {
+    assert.equal(types().exchangeBalanceTotal(invalid, 1), null);
+    assert.equal(types().exchangeBalanceTotal(1, invalid), null);
+  }
+});
+
+test('large representable balance totals and confirmed zero remain known', () => {
+  const total = types().exchangeBalanceTotal;
+  assert.equal(total(1e308, 0), 1e308);
+  assert.equal(total(1e308, -1e308), 0);
+  assert.equal(total(0, 0), 0);
+  assert.equal(total(12.5, 2.5), 15);
+});
+
+test('Upbit keeps the asset row but does not price an overflowing fallback total', async () => {
+  const { rows } = await withResponse([{ currency: 'BTC', balance: '1e308', locked: '1e308', avg_buy_price: '100' }], () => adapter('upbit').getBalancesUpbit('k', 's'));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].free, 1e308);
+  assert.equal(rows[0].locked, 1e308);
+  assert.equal(rows[0].total, null);
+  assert.equal(rows[0].valueKRW, undefined);
+});
+
+test('Bithumb does not invent a total when fallback addition overflows', async () => {
+  const { rows } = await withResponse({ status: '0000', data: { available_krw: '1e308', in_use_krw: '1e308' } }, () => adapter('bithumb').getBalancesBithumb('k', 's'));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].total, null);
+});
+
+test('Bybit does not invent a total when fallback addition overflows', async () => {
+  const { rows } = await withResponse(bybitBody([{ coin: 'BTC', availableToWithdraw: '1e308', locked: '1e308' }]), () => adapter('bybit').getBalancesBybit('k', 's'));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].total, null);
+});
+
+test('OKX does not invent a total when fallback addition overflows', async () => {
+  const { rows } = await withResponse(okxBody([{ ccy: 'BTC', availBal: '1e308', frozenBal: '1e308' }]), () => adapter('okx').getBalancesOKX('k', 's', 'p'));
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].total, null);
+});
