@@ -56,13 +56,70 @@ export async function POST(req: NextRequest) {
     if (!sb) { await answer(cbId, '서버 설정 오류'); return NextResponse.json({ ok: true }); }
 
     if (action === 'pause') {
-      // 신규 진입 차단 (킬스위치 active=true) — 보유 포지션은 유지
+      // ── 신규 진입 차단 (킬스위치 active=true) — 보유 포지션은 유지 ──
+      //
+      // 예전에는 여기서 `{ connection_id, active: true }`를 그대로 upsert
+      // 했다. 세 가지가 동시에 틀려 있었다:
+      //
+      //   · `onConflict: 'connection_id'` — PK는 (user_id, connection_id)이고
+      //     connection_id에는 **비유니크** 인덱스(idx_kill_switch_conn)뿐이라
+      //     PostgreSQL이 42P10으로 거절한다
+      //   · `user_id`를 안 보냈다 — 그 칸은 `not null`이다
+      //   · upsert의 `error`를 확인하지 않았다
+      //
+      // 그래서 **아무것도 저장되지 않은 채** "⏸ 일시정지됨 — 신규 진입이
+      // 차단됩니다"가 갔다. 텔레그램 버튼은 급할 때 누르는 것이다. 그 문구를
+      // 믿고 손을 떼면 봇은 그대로 새 포지션을 연다. 아래 closeconfirm 분기는
+      // 같은 결함을 이미 고쳐 뒀는데 이 분기만 남아 있었다.
+      //
+      // 저장은 killSwitch 정본(loadKillSwitch·saveKillSwitch)과 레벨
+      // 정본(PAUSE_ENTRIES)을 그대로 쓴다 — 같은 판단을 두 벌로 두지 않는다.
       if (!connectionId) { await answer(cbId, '연결 정보 없음'); return NextResponse.json({ ok: true }); }
-      await sb.from('kill_switch_state').upsert(
-        { connection_id: connectionId, active: true, trigger_reason: '텔레그램 일시정지', updated_at: new Date().toISOString() },
-        { onConflict: 'connection_id' }
-      );
-      log.warn('telegram', '일시정지 실행', { connectionId });
+
+      const pauseFailed = async (why: string) => {
+        log.error('telegram', `일시정지 실패: ${why}`, { connectionId });
+        await answer(cbId, `⚠️ 일시정지하지 못했습니다 — ${why}`);
+        await tgApi('sendMessage', {
+          chat_id: cb.message?.chat?.id,
+          text: `⚠️ <b>일시정지 실패</b>\n${why}\n<b>신규 진입은 아직 차단되지 않았습니다.</b> 앱에서 다시 시도하세요.`,
+          parse_mode: 'HTML',
+        });
+      };
+
+      const { data: pauseConn, error: pauseConnErr } =
+        await sb.from('exchange_connections').select('user_id').eq('id', connectionId).maybeSingle();
+      if (pauseConnErr || !pauseConn?.user_id) {
+        await pauseFailed('연결 소유자를 확인하지 못했습니다');
+        return NextResponse.json({ ok: true });
+      }
+
+      const { loadKillSwitch, saveKillSwitch } = await import('@/lib/risk/killSwitch');
+      const { levelOf, actionModeOf } = await import('@/lib/risk/emergencyLevel');
+      const pauseSpec = levelOf('PAUSE_ENTRIES');
+
+      // 읽지 못하면 **쓰지 않는다.** 여기서 그냥 저장하면 사용자가 설정해 둔
+      // 손실 한도가 기본값으로 덮인다 — 못 읽은 것을 기본값으로 적지 않는다.
+      const ks = await loadKillSwitch(sb, pauseConn.user_id, connectionId);
+      if (ks.noTable) {
+        await pauseFailed('킬스위치 상태를 읽지 못했습니다');
+        return NextResponse.json({ ok: true });
+      }
+
+      ks.active = true;
+      ks.triggeredAt = Date.now();
+      ks.triggerReason = '텔레그램 일시정지';
+      ks.effectiveActionMode = actionModeOf(pauseSpec);
+      // 이 발동은 줄이거나 닫을 것이 없다(closePct 0). `null`로 두면 읽는
+      // 쪽이 "끝났는지 모른다"로 보고 **리셋을 영원히 막는다.**
+      ks.targetedPending = (pauseSpec?.closePct ?? 0) > 0;
+
+      const pauseSaved = await saveKillSwitch(sb, pauseConn.user_id, connectionId, ks);
+      if (!pauseSaved) {
+        await pauseFailed('킬스위치 상태를 저장하지 못했습니다');
+        return NextResponse.json({ ok: true });
+      }
+
+      log.warn('telegram', '일시정지 저장 확인', { connectionId });
       await answer(cbId, '⏸ 일시정지됨 — 신규 진입이 차단됩니다');
       await tgApi('sendMessage', { chat_id: cb.message?.chat?.id, text: '⏸ <b>일시정지</b>\n신규 진입이 차단되었습니다. 보유 포지션은 유지됩니다.', parse_mode: 'HTML' });
     } else if (action === 'closeall') {
