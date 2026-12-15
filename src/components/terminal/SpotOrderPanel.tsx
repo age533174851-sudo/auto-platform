@@ -31,6 +31,7 @@ import { useBinanceStream } from '@/lib/hooks/useBinanceStream';
 import { usePaperTarget } from '@/lib/trading/usePaperTarget';
 import { targetRequestFields } from '@/lib/trading/paperTarget';
 import { capability, checkIntent } from '@/lib/markets/marketType';
+import { readSpotOrder } from '@/lib/markets/spotOrderInput';
 
 interface SpotHolding {
   qty: number;
@@ -119,10 +120,15 @@ export const SpotOrderPanel = memo(function SpotOrderPanel({
     return () => { alive = false; clearInterval(t); };
   }, [auth, connId, symbol.id, paper, paperAcct.acct]);
 
-  const px = Number(price) || mid || 0;
-  const amt = Number(amount) || 0;
-  const qtyToSend = unit === 'QUOTE' ? (px > 0 ? amt / px : 0) : amt;
-  const costUsd = unit === 'QUOTE' ? amt : amt * px;
+  // **적은 글자를 수로 읽는 일은 서버와 같은 정본이 한다.** 전에는
+  // `Number(price) || mid` 였고, 그래서 지정가 'abc' 가 현재가 지정가
+  // 주문이 되고 '0x10' 이 16 이 되어 본문에 들어갔다 — 본문에 이미
+  // 평범한 숫자가 있으면 서버 관문은 막을 것이 없다.
+  const read = readSpotOrder({ orderType, unit, amountRaw: amount, priceRaw: price, mid });
+  const px = read.px ?? 0;
+  const amt = read.amt ?? 0;
+  const qtyToSend = read.qty ?? 0;
+  const costUsd = read.costUsd ?? 0;
 
   // 주문 후 예상 보유량 — 현물에서 가장 알고 싶은 값이다
   const projectedQty = held == null ? null
@@ -162,7 +168,7 @@ export const SpotOrderPanel = memo(function SpotOrderPanel({
       setMsg({ ok: false, text: '모의 현물 매도는 포지션 탭에서 청산으로 처리하세요 — 현물은 가진 것만 팝니다' });
       return;
     }
-    if (amt <= 0) { setMsg({ ok: false, text: side === 'BUY' && unit === 'QUOTE' ? '금액을 입력하세요' : '수량을 입력하세요' }); return; }
+    if (read.blockReason) { setMsg({ ok: false, text: read.blockReason }); return; }
 
     // 보내기 전에 같은 규칙으로 한 번 더 본다. 서버도 검사하지만,
     // 여기서 막으면 사용자가 즉시 이유를 안다.
