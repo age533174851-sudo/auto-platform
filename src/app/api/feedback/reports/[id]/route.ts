@@ -108,10 +108,23 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
 
   // 사용자가 답장했으면 "추가 정보 요청" 상태는 더 이상 맞지 않다.
   // **상태를 되돌리지는 않는다** — 진행 중인 수정을 접수로 내리면 안 된다.
+  //
+  // ★ 그 문장이 코드와 달랐다. `ticket.status` 는 `own()` 이 읽어 둔
+  //   **스냅샷**이고, 아래 쓰기는 `id` · `user_id` 로만 걸렀다. 그래서
+  //   읽은 뒤 직원이 상태를 옮기면 그 변경을 낡은 스냅샷으로 덮었다:
+  //
+  //     own() 이 NEEDS_INFO 를 읽음
+  //       → 직원이 RESOLVED 로 변경
+  //       → 답장 INSERT 완료
+  //       → 이 UPDATE 가 REVIEWING 으로 **되돌린다**
+  //
+  //   `IN_PROGRESS` · `VERIFYING` · `ON_HOLD` 도 같이 덮였다. 그래서
+  //   조건을 쓰기 자체에 건다 — **지금도 NEEDS_INFO 일 때만** 옮긴다.
+  //   정상 전이는 그대로다(아직 NEEDS_INFO 면 0행이 아니다).
   if (ticket.status === 'NEEDS_INFO') {
     await sb.from('feedback_reports')
       .update({ status: 'REVIEWING', updated_at: new Date().toISOString() })
-      .eq('id', ticket.id).eq('user_id', uid);
+      .eq('id', ticket.id).eq('user_id', uid).eq('status', 'NEEDS_INFO');
   } else {
     await sb.from('feedback_reports')
       .update({ updated_at: new Date().toISOString() })
