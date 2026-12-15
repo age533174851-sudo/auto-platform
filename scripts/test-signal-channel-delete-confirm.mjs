@@ -213,3 +213,15 @@ test('★ 배선 — 화면이 409 를 받아 개수를 넣어 되묻는다', ()
   assert.match(src, /confirm\(/,
     '화면이 사용자에게 묻지 않는다');
 });
+
+// Invalid cardinalities cannot authorize irreversible history deletion.
+for (const count of [-1, -0.5, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+  test(`잘못된 이력 개수 ${count}는 확인 유무와 관계없이 삭제를 허용하지 않는다`, async () => {
+    for (const confirmDeleteHistory of [false, true]) {
+      const r = await post({ action: 'remove_channel', id: 'ch1', confirmDeleteHistory }, { signalCount: count });
+      assert.equal(removed(r), 0, `count=${count}, confirmed=${confirmDeleteHistory}`);
+      assert.equal(r.status, 503, JSON.stringify(r.json));
+      assert.equal(r.json.error, 'history_count_unreadable');
+    }
+  });
+}

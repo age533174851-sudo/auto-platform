@@ -165,7 +165,7 @@ export async function POST(req: NextRequest) {
           message: `함께 지워질 발언 이력을 세지 못해 삭제하지 않았습니다 — ${countErr.message}`,
         }, { status: 503 });
       }
-      if (typeof count !== 'number' || !Number.isFinite(count)) {
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
         return NextResponse.json({
           ok: false, error: 'history_count_unreadable',
           message: '함께 지워질 발언 이력이 몇 건인지 읽지 못해 삭제하지 않았습니다 — 0건이라는 뜻이 아닙니다',
