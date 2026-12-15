@@ -77,13 +77,16 @@ STUBS.set('@/lib/exchanges/binance', {
   getSpotTrades: async () => TRADES(),
 });
 
+const validConnection = () => ({
+  data: { api_key: 'k', api_secret_enc: 'e', has_withdrawal: false, is_testnet: true },
+  error: null,
+});
+let CONNECTION = validConnection;
 const chain = {
   select: () => chain, eq: () => chain, in: () => chain, order: () => chain,
   limit: () => Promise.resolve({ data: [], error: null }),
   // 연결 조회: 출금권한 없는 정상 연결
-  maybeSingle: () => Promise.resolve({
-    data: { api_key: 'k', api_secret_enc: 'e', has_withdrawal: false, is_testnet: true },
-  }),
+  maybeSingle: () => Promise.resolve().then(() => CONNECTION()),
 };
 STUBS.set('@/lib/supabase/server', {
   resolveUserId: async () => 'u-test',
@@ -292,4 +295,52 @@ test('라우트: 체결 목록을 못 읽으면 `dip-buy`·`grid` 가 "첫 진�
     assert.equal(r.action, 'HOLD', `${id} → ${r.action} "${r.reason}"`);
     assert.match(r.reason, /평균 매수가를 읽지 못해/, `${id}: ${r.reason}`);
   }
+});
+
+// 연결을 요청했지만 확인하지 못한 상태는 연결 없는 미리보기가 아니다.
+for (const [label, connection] of [
+  ['missing connection', () => ({ data: null, error: null })],
+  ['connection query error', () => ({ data: null, error: { message: 'unavailable' } })],
+  ['partial data with error', () => ({ ...validConnection(), error: { message: 'partial' } })],
+  ['withdrawal-enabled connection', () => ({
+    data: { ...validConnection().data, has_withdrawal: true }, error: null,
+  })],
+  ['connection query throws', () => { throw new Error('unavailable'); }],
+]) {
+  test(`route: ${label} cannot become a zero-holdings preview`, async () => {
+    CONNECTION = connection;
+    let balanceCalls = 0, tradeCalls = 0;
+    BALANCES = () => { balanceCalls++; return []; };
+    TRADES = () => { tradeCalls++; return []; };
+    try {
+      const res = await call('symbol=BTCUSDT&connectionId=c1');
+      assert.equal(res.status, 200);
+      assert.equal(bodyOf(res).heldQty, null);
+      assert.equal(bodyOf(res).holdingsReadable, false);
+      for (const id of NEEDS) {
+        const r = pick(res, id);
+        assert.equal(r.action, 'HOLD', `${label}: ${id} ${JSON.stringify(r)}`);
+        assert.match(r.reason, /보유 수량을 읽지 못해/);
+      }
+      assert.match(bodyOf(res).heldUnknownReason, /연결|조회/);
+      assert.match(bodyOf(res).heldUnknownReason, /0 이라는 뜻이 아닙니다/);
+      assert.equal(balanceCalls, 0, 'unconfirmed connection must not query balances');
+      assert.equal(tradeCalls, 0, 'unconfirmed connection must not query fills');
+    } finally {
+      CONNECTION = validConnection;
+      BALANCES = () => [];
+      TRADES = () => [];
+    }
+  });
+}
+
+test('route: confirmed empty holdings keep the original first-buy preview', async () => {
+  CONNECTION = validConnection;
+  BALANCES = () => [];
+  TRADES = () => [];
+  const res = await call('symbol=BTCUSDT&connectionId=c1');
+  assert.equal(bodyOf(res).heldQty, 0);
+  assert.equal(bodyOf(res).holdingsReadable, true);
+  assert.equal(bodyOf(res).heldUnknownReason, '');
+  assert.equal(pick(res, 'hodl').action, 'BUY');
 });

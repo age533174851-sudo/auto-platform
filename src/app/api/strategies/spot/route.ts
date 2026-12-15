@@ -113,8 +113,7 @@ export async function GET(req: NextRequest) {
   const [price, closes] = await Promise.all([fetchSpotPrice(symbol), fetchCloses(symbol)]);
 
   // ── 보유·평균가 ──
-  // 못 읽으면 0/null로 두되, 그 사실을 응답에 남긴다. 전략은 어차피
-  // 모르는 값에서는 보류한다.
+  // 연결을 요청했으면 조회가 확인되기 전까지 보유는 모른다.
   /**
    * 지금 보유 수량. **읽으려다 못 읽었으면 `null`**(0 이 아니다).
    *
@@ -123,9 +122,9 @@ export async function GET(req: NextRequest) {
    * 뜻만 쓴다. 두 가지를 한 칸으로 적으면 미리보기가 쓸모없어지거나
    * (전부 보류) 모르는 것이 0 으로 샌다.
    */
-  let heldQty: number | null = 0;
+  let heldQty: number | null = connectionId ? null : 0;
   /** 평균가를 **읽으려다** 못 읽었다 (연결을 안 고른 것과 다르다) */
-  let avgPriceUnknown = false;
+  let avgPriceUnknown = !!connectionId;
   let avgPrice: number | null = null;
   /** 못 읽은 체결 줄 수. **목록을 못 읽었으면 `null`**(0 이 아니다) */
   let tradesUnreadable: number | null = null;
@@ -133,15 +132,19 @@ export async function GET(req: NextRequest) {
   let portfolioValueUsd: number | null = null;
   let holdingsReadable = false;
   /** 보유를 못 읽은 이유. 화면이 '0' 으로 오해하지 않게 적는다 */
-  let heldUnknownReason = '';
+  let heldUnknownReason = connectionId
+    ? '현물 연결을 확인하지 못해 보유를 조회하지 않았습니다 — 보유 0 이라는 뜻이 아닙니다'
+    : '';
   /** 총 평가액을 못 낸 이유 */
   let portfolioUnknownReason = '';
 
   if (connectionId) {
     try {
-      const { data: conn } = await (sb.from('exchange_connections') as any)
+      const { data: conn, error } = await (sb.from('exchange_connections') as any)
         .select('api_key, api_secret_enc, encrypted_secret, has_withdrawal, is_testnet')
         .eq('id', connectionId).eq('user_id', uid).maybeSingle();
+      // 오류와 함께 온 부분 응답으로 거래소를 조회하지 않는다.
+      if (error) throw new Error('spot_connection_unavailable');
       if (conn && !conn.has_withdrawal) {
         const { decryptSecret } = await import('@/lib/exchanges/crypto');
         const bn = await import('@/lib/exchanges/binance');
