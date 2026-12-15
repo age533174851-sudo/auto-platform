@@ -45,6 +45,11 @@ export const DEMO_PANELS = [
   // 「샤프지수 1.82 · MDD −12.4% · 승률 67% · 수익팩터 2.1」 이 전부 소스
   // 리터럴이고 고지가 없었다. 사용자는 이것을 **자기 계좌의 성과**로 읽는다.
   'src/components/pages/AnalyticsPage.tsx',
+  // `SubscriptionPage` 가 이 가족의 마지막이다 — 「현재 플랜 Pro · 만료
+  // 2025-12-31 · 가입일 2025-01-15」 이 상수에서 나오는데, 기존의 「실제
+  // 결제 기능은 준비 중입니다」 는 결제에 대한 말이라 플랜이 지어낸 것임을
+  // 알리지 못했다.
+  'src/components/pages/SubscriptionPage.tsx',
 ] as const;
 
 /**

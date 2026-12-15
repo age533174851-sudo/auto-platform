@@ -221,30 +221,15 @@ const BADGE_INFO: Record<BadgeType,{label:string;color:string;icon:string}> = {
 };
 
 // ── Mock data ─────────────────────────────────────────────────
-const MOCK_CURRENT_USER: UserSubscription = {
-  userId: 'usr_me',
-  planType: 'pro',
-  status: 'active',
-  expiresAt: '2025-12-31',
-  grantedBy: null,
-  createdAt: '2025-01-15',
-  badges: ['early_bird'],
-};
 
-const MOCK_USERS_ADMIN: (UserSubscription & {email:string;name:string})[] = [
-  {userId:'usr_1',email:'kim@test.com',name:'김민준',planType:'lifetime',status:'active',expiresAt:null,grantedBy:'admin',createdAt:'2024-12-01',badges:['lifetime','vip']},
-  {userId:'usr_2',email:'lee@test.com',name:'이서연',planType:'founder',status:'active',expiresAt:null,grantedBy:'admin',createdAt:'2024-11-15',badges:['founder','vip']},
-  {userId:'usr_3',email:'park@test.com',name:'박지호',planType:'pro',status:'active',expiresAt:'2025-08-30',grantedBy:null,createdAt:'2025-02-01',badges:[]},
-  {userId:'usr_4',email:'choi@test.com',name:'최유진',planType:'free',status:'active',expiresAt:null,grantedBy:null,createdAt:'2025-03-10',badges:['early_bird']},
-  {userId:'usr_5',email:'jung@test.com',name:'정수민',planType:'premium',status:'active',expiresAt:'2025-07-31',grantedBy:null,createdAt:'2025-01-20',badges:['supporter']},
-];
 
-const MOCK_INVITE_CODES: InviteCode[] = [
-  {id:'ic1',code:'TRAIGO-FOUNDER-2025',planType:'founder',usesMax:10,usesCount:2,createdBy:'admin',createdAt:'2024-11-01',expiresAt:null,note:'창업멤버 코드',active:true},
-  {id:'ic2',code:'LIFETIME-VIP-AAA',planType:'lifetime',usesMax:1,usesCount:0,createdBy:'admin',createdAt:'2025-01-10',expiresAt:'2025-12-31',note:'개인 발급',active:true},
-  {id:'ic3',code:'PRO-FRIEND-XYZ',planType:'pro',usesMax:null,usesCount:14,createdBy:'admin',createdAt:'2025-02-01',expiresAt:null,note:'친구 초대 - 무제한',active:true},
-  {id:'ic4',code:'BETA-TESTER-001',planType:'pro',usesMax:50,usesCount:50,createdBy:'admin',createdAt:'2024-10-01',expiresAt:'2025-01-01',note:'베타 테스터용 (만료)',active:false},
-];
+
+// 여기 있던 `MOCK_CURRENT_USER`·`MOCK_USERS_ADMIN`·`MOCK_INVITE_CODES` 를
+// 지웠다. **정의만 있고 이 파일 어디에서도 쓰이지 않았고**(각 1회 = 선언뿐),
+// `SubscriptionPage` 의 같은 이름 상수와 **바이트까지 같은 사본**이었다
+// (셋 다 `diff` 0줄로 확인). 아직 갈라지지는 않았지만, 같은 값이 두 곳에
+// 있으면 언젠가 한쪽만 고쳐진다 — 쓰이지 않는 쪽을 지우는 것이 맞다.
+// 살아 있는 쪽은 `SubscriptionPage` 다.
 
 /* ── Badge component ── */
 
