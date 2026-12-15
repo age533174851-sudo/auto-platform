@@ -58,10 +58,13 @@ const HOOK = resolve(root, 'src/components/hooks/useSymbolCloses.ts');
 const hookSrc = readFileSync(HOOK, 'utf8');
 const SIZING = resolve(root, 'src/components/DynamicSizingPanel.tsx');
 const sizingSrc = readFileSync(SIZING, 'utf8');
+const ALLOC = resolve(root, 'src/components/AllocationPanel.tsx');
+const allocSrc = readFileSync(ALLOC, 'utf8');
 /** 봉을 읽는 판정이 **한 곳** 이어야 하는 카드들 */
 const WIRED_PANELS = [
   ['AdaptiveLeveragePanel', panelSrc],
   ['DynamicSizingPanel', sizingSrc],
+  ['AllocationPanel', allocSrc],
 ];
 const stripped = (src) =>
   src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/.*$/gm, '$1');
@@ -180,7 +183,7 @@ for (const [name, src] of WIRED_PANELS) {
 
   test(`${name}: 못 읽었으면 숫자를 적지 않는 가지가 있다`, () => {
     const code = stripped(src);
-    assert.match(code, /(result|plan) == null \?/, '모름 가지가 없다');
+    assert.match(code, /(result|plan|alloc) == null( \|\| committee == null)? \?/, '모름 가지가 없다');
     assert.match(src, /계산하지 않았습니다/, '모름 문구가 없다');
     assert.match(src, /뜻도 아닙니다/, '모름을 0 으로 오해하지 말라는 문장이 없다');
     assert.ok(/priceReason/.test(code), '못 읽은 이유를 적지 않는다');
