@@ -170,17 +170,19 @@ export const SpotOrderPanel = memo(function SpotOrderPanel({
     }
     if (read.blockReason) { setMsg({ ok: false, text: read.blockReason }); return; }
 
+    const byQuote = side === 'BUY' && orderType === 'MARKET' && unit === 'QUOTE';
     // 보내기 전에 같은 규칙으로 한 번 더 본다. 서버도 검사하지만,
     // 여기서 막으면 사용자가 즉시 이유를 안다.
+    // 금액을 직접 보내는 거래소 주문 외에는 실제 보낼 수량을 검사한다.
+    // PAPER 환산 실패·underflow의 0을 1로 검사하면 본문에는 0이 나간다.
     const pre = checkIntent({
-      market: 'SPOT', side, quantity: qtyToSend || 1,
+      market: 'SPOT', side, quantity: byQuote && !paper ? (qtyToSend || 1) : qtyToSend,
       heldQty: side === 'SELL' ? (held?.qty ?? null) : undefined,
     });
     if (!pre.ok) { setMsg({ ok: false, text: pre.reason! }); return; }
 
     setBusy(true);
     try {
-      const byQuote = side === 'BUY' && orderType === 'MARKET' && unit === 'QUOTE';
       // 모의는 다른 주소로 간다. 같은 주소에 플래그만 얹으면 언젠가 그
       // 플래그가 빠진 채 실계좌로 나간다.
       const r = paper

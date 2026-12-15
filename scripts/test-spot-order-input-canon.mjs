@@ -125,3 +125,98 @@ test('★ 화면이 정본을 쓰고, Number() 사본으로 되돌아가지 않�
   assert.doesNotMatch(src, /Number\(\s*amount\s*\)/, '수량을 Number() 로 읽는다');
   assert.match(src, /blockReason/, 'submit 이 정본의 차단 이유를 보지 않는다');
 });
+
+// 실제 컴포넌트의 submit을 호출한다. 상태/조회 훅과 fetch만 합성이다.
+// effect·브라우저·서버·거래소는 실행하지 않으며 응답은 고정 실패다.
+async function submitSpotFixture(i) {
+  const posts = [], messages = [];
+  const state = ['BUY', 'MARKET', i.unit ?? 'QUOTE', '', i.amount, false, null, 1000, null];
+  let cursor = 0;
+  const react = {
+    memo: f => f, useEffect: () => {},
+    useState: () => {
+      const index = cursor++;
+      return [state[index], value => { state[index] = value; if (index === 6) messages.push(value); }];
+    },
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+  };
+  const deps = {
+    react,
+    '@/lib/http/errorText': { errorTextOf: () => '합성 응답 실패' },
+    './theme': { C: {}, FS: {}, NUM: {}, input: {}, fmtPrice: String,
+      pnlColor: () => '', primaryBtn: () => ({}), ghostBtn: () => ({}) },
+    './TerminalContext': { useTerminal: () => ({
+      symbol: { id: 'BTCUSDT' }, auth: 'synthetic-only', mode: {},
+      connections: [{ id: 'synthetic', exchange_id: 'binance' }],
+      tradeMode: i.paper ? 'PAPER' : 'TESTNET', modeResolution: { ok: true, connId: 'synthetic' },
+    }) },
+    './AccountLine': { AccountLine: () => null },
+    '@/lib/markets/tradeMode': { marketSupportsExchange: () => ({ ok: true }) },
+    './PaperWallet': { usePaperAccount: () => ({ acct: { balance: 1000 } }) },
+    '@/lib/hooks/useBinanceStream': { useBinanceStream: () => ({ lastPrice: i.mid }) },
+    '@/lib/trading/usePaperTarget': { usePaperTarget: () => [{ kind: 'DEFAULT' }] },
+    '@/lib/trading/paperTarget': { targetRequestFields: () => ({}) },
+    '@/lib/markets/marketType': load(resolve(ROOT, 'src/lib/markets/marketType.ts')),
+    '@/lib/markets/spotOrderInput': S(),
+  };
+  const js = ts.transpileModule(readFileSync(resolve(ROOT, PANEL), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.React, esModuleInterop: true },
+  }).outputText;
+  const mod = { exports: {} };
+  const mockFetch = async (url, options) => {
+    posts.push({ url, body: JSON.parse(options.body) });
+    return { ok: false, status: 400, json: async () => ({ ok: false }) };
+  };
+  new Function('require', 'module', 'exports', 'fetch', js)(name => {
+    assert.ok(Object.hasOwn(deps, name), `합성하지 않은 의존성 ${name}`);
+    return deps[name];
+  }, mod, mod.exports, mockFetch);
+  const buttons = [];
+  const visit = value => {
+    if (Array.isArray(value)) { value.forEach(visit); return; }
+    if (!value || typeof value !== 'object') return;
+    if (value.type === 'button') buttons.push(value);
+    (value.children ?? []).forEach(visit);
+  };
+  visit(mod.exports.SpotOrderPanel({}));
+  const submit = buttons.find(b => b.children.includes('BTC 매수'));
+  assert.ok(submit, '실제 매수 버튼');
+  await submit.props.onClick();
+  return { posts, messages };
+}
+
+for (const [name, amount, mid] of [
+  ['시세를 못 받은 금액 환산', '100', null],
+  ['양수 입력의 환산 underflow', '5e-324', 50000],
+  ['양수 입력의 환산 overflow', '1e308', 1e-308],
+]) {
+  test(`실제 submit: PAPER ${name}은 1개 검사로 대신하지 않고 전송 전에 막는다`, async () => {
+    const r = await submitSpotFixture({ paper: true, amount, mid });
+    assert.equal(r.posts.length, 0, JSON.stringify(r.posts));
+    assert.equal(r.messages.at(-1)?.ok, false);
+    assert.match(r.messages.at(-1)?.text, /수량/);
+  });
+}
+
+test('실제 submit: 정상 PAPER 금액은 환산한 수량 그대로 별도 주소로 보낸다', async () => {
+  const r = await submitSpotFixture({ paper: true, amount: '100', mid: 50000 });
+  assert.deepEqual(r.posts, [{ url: '/api/paper/order', body: {
+    market: 'SPOT', symbol: 'BTCUSDT', side: 'LONG', quantity: 0.002, leverage: 1,
+  } }]);
+});
+
+test('실제 submit: PAPER 수량 입력은 시세가 없어도 입력한 수량을 유지한다', async () => {
+  const r = await submitSpotFixture({ paper: true, unit: 'BASE', amount: '2', mid: null });
+  assert.equal(r.posts.length, 1);
+  assert.equal(r.posts[0].url, '/api/paper/order');
+  assert.equal(r.posts[0].body.quantity, 2);
+});
+
+test('실제 submit: 거래소 시장가 금액은 시세가 없어도 quoteOrderQty를 유지한다', async () => {
+  const r = await submitSpotFixture({ paper: false, amount: '100', mid: null });
+  assert.deepEqual(r.posts, [{ url: '/api/binance/spot/order', body: {
+    connectionId: 'synthetic', confirmToken: 'SPOT_ORDER_CONFIRMED', symbol: 'BTCUSDT',
+    side: 'BUY', type: 'MARKET', quoteOrderQty: 100,
+  } }]);
+});
