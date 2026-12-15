@@ -206,7 +206,8 @@ export async function placeOrderGate(
     // 그러면 `filled_amount`·`filled_base_amount` 같은 **base 체결 증거만**
     // 수량이 된다. 정본을 복제하거나 고치지 않는다 — 요청 문맥을 아는 쪽은
     // 호출부인 여기뿐이고, 공유 정본(`gateSpotPlan.ts`)은 #1060이 잡고 있다.
-    const quoteSized = opts.type === 'MARKET' && opts.side === 'BUY' && opts.amount != null;
+    // Gate MARKET BUY는 quantity fallback도 quote 금액이다. 필드 이름으로 단위가 바뀌지 않는다.
+    const quoteSized = opts.type === 'MARKET' && opts.side === 'BUY';
     const fill = quoteSized ? gateSpotFillOf({ ...d, amount: null, left: null }) : gateSpotFillOf(d);
     const filled = fill.filledQty;
 

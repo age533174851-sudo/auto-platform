@@ -179,17 +179,16 @@ test('시장가 **매도**는 amount 가 코인 수량이다 — 바뀌지 않�
   assert.equal(r.price, 85000);
 });
 
-test('요청에 금액이 없는 시장가 매수는 금액 주문이 아니다 — 수량으로 읽는다', async () => {
-  // `amount`를 안 보내고 `quantity`로 보낸 시장가 매수는 base 수량 주문이다
-  // (위 `body.amount` 분기가 그렇게 보낸다). 여기까지 null 로 만들면
-  // 멀쩡히 읽은 수량을 모른다고 적게 된다.
+test('quantity로 전달해도 시장가 매수의 amount는 결제통화다', async () => {
+  // Gate MARKET BUY의 body.amount는 요청 필드 이름과 무관하게 quote 단위다.
   reply({ id: '905', currency_pair: 'BTC_USDT', side: 'buy', status: 'closed',
           amount: '0.4', left: '0', filled_total: '34000', avg_deal_price: '85000' });
   const r = await placeOrderGate('k', 's', {
     symbol: 'BTC/USDT', side: 'BUY', type: 'MARKET', quantity: 0.4,
   }, true);
-  assert.equal(r.qty, 0.4);
-  assert.equal(r.price, 85000);
+  assert.equal(r.qty, null);
+  assert.equal(r.price, null);
+  assert.match(r.message, /체결 수량을 응답에서 읽지 못했습니다/);
 });
 
 // 아래 둘은 **경계**다. 호출부가 `amount`를 함께 넘겨도, 금액 주문이 되는
@@ -233,4 +232,33 @@ test('소스 앵커 — 계약이 null 을 허용한다', () => {
   const block = txt.slice(i, i + 1600);
   assert.match(block, /qty\?:\s*number \| null/, '체결 수량은 모를 수 있다');
   assert.match(block, /price\?:\s*number \| null/, '체결가도 모를 수 있다');
+});
+
+
+test('시장가 매수 quantity fallback은 응답에 유형·방향이 없어도 금액을 수량으로 읽지 않는다', async () => {
+  reply({id:'synth-fallback',currency_pair:'BTC_USDT',status:'closed',amount:'25500',left:'0',filled_total:'25500'});
+  const r=await placeOrderGate('k','s',{symbol:'BTC/USDT',side:'BUY',type:'MARKET',quantity:25500},true);
+  assert.equal(r.qty,null); assert.equal(r.price,null);
+  assert.match(r.message,/읽지 못했습니다/);
+});
+test('amount null의 quantity fallback도 시장가 매수 금액이다', async () => {
+  reply({id:'synth-null',currency_pair:'BTC_USDT',type:'market',side:'buy',status:'closed',amount:'0.4',left:'0',filled_total:'0.4'});
+  const r=await placeOrderGate('k','s',{symbol:'BTC/USDT',side:'BUY',type:'MARKET',quantity:0.4,amount:null},true);
+  assert.equal(r.qty,null); assert.equal(r.price,null);
+});
+test('quantity fallback에서도 명시된 base 체결 수량은 보존한다', async () => {
+  reply({id:'synth-base',currency_pair:'BTC_USDT',status:'closed',amount:'25500',left:'0',filled_base_amount:'0.3',filled_total:'25500'});
+  const r=await placeOrderGate('k','s',{symbol:'BTC/USDT',side:'BUY',type:'MARKET',quantity:25500},true);
+  assert.equal(r.qty,0.3); assert.equal(r.price,85000);
+});
+test('quantity fallback에서도 명시된 base 미체결 0은 보존한다', async () => {
+  reply({id:'synth-zero',currency_pair:'BTC_USDT',status:'open',amount:'0.4',left:'0.4',filled_amount:'0'});
+  const r=await placeOrderGate('k','s',{symbol:'BTC/USDT',side:'BUY',type:'MARKET',quantity:0.4},true);
+  assert.equal(r.qty,0); assert.equal(r.price,null); assert.match(r.message,/아직 체결되지 않았습니다/);
+});
+
+for (const withContext of [true,false]) test('기존 검토 회귀 — amount 시장가 매수 응답 문맥 '+withContext,async()=>{
+ const d={id:'synth-prior',currency_pair:'BTC_USDT',status:'closed',amount:'25500',left:'0',filled_total:'25500'};
+ if(withContext){d.type='market';d.side='buy';}
+ reply(d);const r=await marketBuy();assert.equal(r.qty,null);assert.equal(r.price,null);assert.match(r.message,/읽지 못했습니다/);
 });
