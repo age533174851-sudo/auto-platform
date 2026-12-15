@@ -31,7 +31,12 @@ export type GuardFault =
    * 지금 가격을 못 읽었다. **경고이지 청산 사유가 아니다** —
    * 모르는 것을 "청산가 도달"로 읽으면 멀쩡한 포지션을 닫는다.
    */
-  | 'MARK_PRICE_UNKNOWN';
+  | 'MARK_PRICE_UNKNOWN'
+  /**
+   * 진입가를 못 읽었다. **경고이지 청산 사유가 아니다** — 0으로 눕히면
+   * 초기 거리가 청산가 전체가 되어 정상 포지션이 "청산 근접"이 된다.
+   */
+  | 'ENTRY_PRICE_UNKNOWN';
 
 export interface GuardFinding {
   code: GuardFault;
@@ -49,7 +54,15 @@ export interface GuardVerdict {
 export interface PositionSnapshot {
   symbol: string;
   side: 'LONG' | 'SHORT';
-  entryPrice: number;
+  /**
+   * 진입가. **못 읽었으면 null이다** (0·음수·NaN도 "모른다"로 읽는다).
+   *
+   * 호출부(exit-monitor)가 못 읽은 값을 0으로 넘기면 초기 거리가
+   * `|0 - 청산가|` = 청산가 전체가 된다. 그러면 정상 100배 포지션의
+   * 남은 거리 비율이 0.5% 남짓으로 계산되어 LIQUIDATION_PROXIMITY →
+   * CLOSE가 된다 — 아래 markPrice와 같은 함정이다.
+   */
+  entryPrice: number | null;
   /**
    * 지금 가격. **못 읽었으면 null이다.**
    *
@@ -153,10 +166,32 @@ export function checkPositionGuard(
     });
   }
 
-  const initialDist = Math.abs(pos.entryPrice - pos.liquidationPrice);
+  // **진입가를 모르면 "초기 거리의 몇 %"를 계산하지 않는다.** 0으로
+  // 눕히면 초기 거리가 청산가 전체가 되어 정상 포지션이 "청산 근접"으로
+  // 닫힌다. 다만 청산가를 **이미 지났는지**는 진입가 없이도 안다 —
+  // 그것은 그대로 잡는다.
+  const entry = Number(pos.entryPrice);
+  const entryKnown = pos.entryPrice != null && Number.isFinite(entry) && entry > 0;
+
+  if (!entryKnown) {
+    faults.push({
+      code: 'ENTRY_PRICE_UNKNOWN', severity: 'warn',
+      detail: '진입가를 읽지 못해 청산까지 남은 거리의 비율을 확인하지 못했습니다 — '
+        + '모르는 것을 "청산가 근접"으로 읽지 않습니다',
+    });
+  }
+
+  const initialDist = entryKnown ? Math.abs(entry - pos.liquidationPrice) : NaN;
   const remainingDist = isLong ? mark - pos.liquidationPrice : pos.liquidationPrice - mark;
 
-  if (markKnown && initialDist > 0 && pos.liquidationPrice > 0) {
+  if (markKnown && !entryKnown && pos.liquidationPrice > 0 && remainingDist <= 0) {
+    faults.push({
+      code: 'LIQUIDATION_PROXIMITY', severity: 'critical',
+      detail: `Mark Price가 청산가를 지났습니다 (${mark} vs ${pos.liquidationPrice})`,
+    });
+  }
+
+  if (markKnown && entryKnown && initialDist > 0 && pos.liquidationPrice > 0) {
     const ratio = remainingDist / initialDist;
     if (ratio <= 0) {
       faults.push({

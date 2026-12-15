@@ -51,6 +51,40 @@ export function runPositionGuardTests() {
     eq(v.action, 'CLOSE');
   });
 
+  console.log('[사고 점검 — 못 읽은 진입가를 청산 근접으로 읽지 않는다]');
+
+  // exit-monitor는 `snap.entryPrice ?? 0`을 넘긴다. 진입가 0이면
+  // 초기 거리 = |0 - 청산가| = 청산가 전체가 되어, 정상 포지션의
+  // 남은 거리 비율이 0.5% 남짓으로 계산된다 → LIQUIDATION_PROXIMITY → CLOSE.
+  test('진입가를 못 읽으면(0·null·NaN) 정상 LONG을 닫지 않는다', () => {
+    for (const bad of [0, null, undefined, NaN, -1] as any[]) {
+      const v = checkPositionGuard(base({ entryPrice: bad }));
+      assert(v.action !== 'CLOSE', `entryPrice=${bad}로 정상 LONG을 닫았다 — ${v.reason}`);
+      assert(v.faults.some(f => f.code === 'ENTRY_PRICE_UNKNOWN'), `entryPrice=${bad}: 못 읽었다는 사실이 안 남았다`);
+      eq(v.faults.find(f => f.code === 'ENTRY_PRICE_UNKNOWN')!.severity, 'warn');
+    }
+  });
+
+  test('진입가를 못 읽으면 정상 SHORT도 닫지 않는다', () => {
+    const v = checkPositionGuard(base({ side: 'SHORT', entryPrice: 0, liquidationPrice: 100_500 }));
+    assert(v.action !== 'CLOSE', `진입가 0으로 정상 SHORT을 닫았다 — ${v.reason}`);
+  });
+
+  test('진입가를 못 읽어도 청산가를 이미 지난 것은 그대로 닫는다', () => {
+    // 지났는지는 진입가 없이도 안다 — 지금 가격과 청산가만으로.
+    const long = checkPositionGuard(base({ entryPrice: 0, markPrice: 99_400 }));
+    eq(long.action, 'CLOSE', 'LONG 청산가 통과를 놓쳤다');
+    const short = checkPositionGuard(base({ side: 'SHORT', entryPrice: null as any,
+      liquidationPrice: 100_500, markPrice: 100_600 }));
+    eq(short.action, 'CLOSE', 'SHORT 청산가 통과를 놓쳤다');
+  });
+
+  test('진입가를 못 읽어도 다른 사고는 그대로 잡는다', () => {
+    const v = checkPositionGuard(base({ entryPrice: 0, marginType: 'cross' }));
+    eq(v.action, 'CLOSE');
+    assert(v.faults.some(f => f.code === 'MARGIN_MODE_CHANGED'), v.faults.map(f => f.code).join(','));
+  });
+
   console.log('[포지션 보호 — 방향으로는 닫지 않는다]');
 
   test('이상 없으면 아무것도 하지 않는다', () => {
