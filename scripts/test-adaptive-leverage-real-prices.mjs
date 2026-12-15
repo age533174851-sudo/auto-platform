@@ -60,12 +60,25 @@ const SIZING = resolve(root, 'src/components/DynamicSizingPanel.tsx');
 const sizingSrc = readFileSync(SIZING, 'utf8');
 const ALLOC = resolve(root, 'src/components/AllocationPanel.tsx');
 const allocSrc = readFileSync(ALLOC, 'utf8');
+const CMTE = resolve(root, 'src/components/CommitteePanel.tsx');
+const cmteSrc = readFileSync(CMTE, 'utf8');
 /** 봉을 읽는 판정이 **한 곳** 이어야 하는 카드들 */
 const WIRED_PANELS = [
   ['AdaptiveLeveragePanel', panelSrc],
   ['DynamicSizingPanel', sizingSrc],
   ['AllocationPanel', allocSrc],
+  ['CommitteePanel', cmteSrc],
 ];
+
+/**
+ * **같은 가족이 아닌 카드.** `ChandelierPanel` 도 `Math.sin` 으로 가격을
+ * 만들지만, 그 입력은 종목 이름이 아니라 **사용자가 버튼으로 고른 시나리오**
+ * (`+30% 추세`·`+80% 추세`·`+120% 추세`)다. 종목 선택기도 `symbols` prop 도
+ * 없다. 고른 가정이 화면에 그대로 적혀 있으므로 지어낸 것을 측정값처럼
+ * 적는 자리가 아니다 — r373 에서 내가 이 카드까지 같은 가족으로 센 것은
+ * 범위를 넓게 잡은 것이었고, 여기서 바로잡는다.
+ */
+const SCENARIO_CARD = resolve(root, 'src/components/ChandelierPanel.tsx');
 const stripped = (src) =>
   src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"])\/\/.*$/gm, '$1');
 
@@ -183,8 +196,10 @@ for (const [name, src] of WIRED_PANELS) {
 
   test(`${name}: 못 읽었으면 숫자를 적지 않는 가지가 있다`, () => {
     const code = stripped(src);
-    assert.match(code, /(result|plan|alloc) == null( \|\| committee == null)? \?/, '모름 가지가 없다');
-    assert.match(src, /계산하지 않았습니다/, '모름 문구가 없다');
+    assert.match(code, /(result|plan|alloc) == null( \|\| (committee|dm) == null)? \?/, '모름 가지가 없다');
+    // 카드마다 적는 말이 다르다(계산하지 않았습니다 · 소집하지 않았습니다).
+    // 공통인 것은 **하지 않았다고 적는다**는 점이다.
+    assert.match(src, /하지 않았습니다/, '모름 문구가 없다');
     assert.match(src, /뜻도 아닙니다/, '모름을 0 으로 오해하지 말라는 문장이 없다');
     assert.ok(/priceReason/.test(code), '못 읽은 이유를 적지 않는다');
   });
@@ -229,4 +244,15 @@ test('공용 훅: 못 읽은 봉을 빈 배열로 접지 않는다', () => {
   for (const [name, src] of WIRED_PANELS) {
     assert.ok(!/\?\?\s*\[\s*\]/.test(stripped(src)), `${name} 이 빈 배열 기본값을 붙인다`);
   }
+});
+
+test('경계 — 시나리오 카드는 같은 가족이 아니다 (종목 이름으로 가격을 만들지 않는다)', () => {
+  // 이 경계가 없으면 "Math.sin 이 있으면 결함" 이라는 너무 넓은 규칙이
+  // 굳어져, 사용자가 고른 가정을 보여 주는 카드까지 「모름」 으로 바꾸게 된다.
+  const src = readFileSync(SCENARIO_CARD, 'utf8');
+  const code = stripped(src);
+  assert.ok(!/charCodeAt/.test(code), '종목 이름으로 수를 만들고 있다 — 같은 가족이다');
+  assert.ok(!/symbols/.test(code), '종목 선택기가 있다 — 같은 가족이다');
+  assert.ok(/SCENARIOS/.test(code), '고른 시나리오가 화면에 없다');
+  assert.ok(/\+30% 추세|\+80% 추세/.test(src), '시나리오 라벨이 화면에 적혀 있지 않다');
 });
