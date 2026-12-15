@@ -18,6 +18,13 @@ import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
 function AnalyticsPage({prices,currency}:{prices:Asset[];currency:string}) {
   const [tab,setTab]=useState<'analytics'|'sync'|'export'>('analytics');
 
+  // **이 탭의 수는 전부 코드에 적힌 고정 예시다.** 리스크 점수 72, 샤프지수
+  // 1.82, MDD −12.4%, 승률 67%, 섹터 배분 35/25/20/10/10% — 어느 것도 사용자
+  // 거래에서 계산한 값이 아니다. 실행해서 확인했고, 고지가 한 줄도 없었다.
+  //
+  // 지어낸 수를 **지우는 것**이 맞지만 체결 이력에서 샤프·MDD·승률을 실제로
+  // 계산하는 경로를 붙이는 것은 기능 결정이다. 그 전까지는 이 저장소의 기존
+  // 규칙(`src/lib/ui/demoDisclosure.test.ts`)대로 **데모라고 말한다.**
   const riskScore=72;
   const sectorAlloc=[
     {name:'반도체',pct:35,color:'#3B82F6'},
@@ -39,9 +46,14 @@ function AnalyticsPage({prices,currency}:{prices:Asset[];currency:string}) {
 
       {tab==='analytics'&&(
         <div>
+          <div style={{color:'#F59E0B',fontSize:10.5,fontWeight:800,marginBottom:10,lineHeight:1.45}}>
+            데모 — 아래 리스크 점수·성과 지표·섹터 배분·상관관계는 모두 **코드에 적힌 고정 예시**입니다.
+            내 거래 이력에서 계산한 값이 아닙니다.
+          </div>
           {/* Risk Score */}
           <Card style={{padding:'14px 16px',marginBottom:12,border:`1px solid ${riskScore>70?T.grn:riskScore>40?T.ylw:T.red}30`}}>
-            <div style={{color:T.txt,fontWeight:700,marginBottom:10}}>종합 리스크 점수</div>
+            <div style={{color:T.txt,fontWeight:700,marginBottom:2}}>종합 리스크 점수</div>
+            <div style={{color:'#F59E0B',fontSize:9,fontWeight:700,marginBottom:10}}>데모 점수 — 내 계좌를 채점한 값이 아닙니다</div>
             <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:8}}>
               <div style={{color:riskScore>70?T.grn:riskScore>40?T.ylw:T.red,fontSize:32,fontWeight:900,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums'}}>{riskScore}</div>
               <div style={{textAlign:'right'}}>
@@ -56,7 +68,8 @@ function AnalyticsPage({prices,currency}:{prices:Asset[];currency:string}) {
 
           {/* Sector allocation */}
           <Card style={{padding:'14px 16px',marginBottom:12}}>
-            <div style={{color:T.txt,fontWeight:700,marginBottom:10}}>🏭 섹터 배분</div>
+            <div style={{color:T.txt,fontWeight:700,marginBottom:2}}>🏭 섹터 배분</div>
+            <div style={{color:'#F59E0B',fontSize:9,fontWeight:700,marginBottom:10}}>데모 배분 — 보유 자산을 집계한 값이 아닙니다</div>
             {(Array.isArray(sectorAlloc)?sectorAlloc:[]).map(s=>(
               <div key={s.name} style={{marginBottom:8}}>
                 <div style={{display:'flex',justifyContent:'space-between',marginBottom:3}}>
@@ -72,7 +85,10 @@ function AnalyticsPage({prices,currency}:{prices:Asset[];currency:string}) {
 
           {/* Performance metrics */}
           <Card style={{padding:'14px 16px',marginBottom:12}}>
-            <div style={{color:T.txt,fontWeight:700,marginBottom:10}}>성과 지표</div>
+            <div style={{color:T.txt,fontWeight:700,marginBottom:2}}>성과 지표</div>
+            <div style={{color:'#F59E0B',fontSize:9,fontWeight:700,marginBottom:10,lineHeight:1.45}}>
+              데모 수치 — 체결 이력에서 계산하지 않았습니다. 「승률 67%」 는 내 승률이 아닙니다.
+            </div>
             <div style={{display:'grid',gridTemplateColumns:'repeat(2,1fr)',gap:8}}>
               {[
                 {l:'샤프지수',v:'1.82',c:T.grn,sub:'위험대비 수익'},

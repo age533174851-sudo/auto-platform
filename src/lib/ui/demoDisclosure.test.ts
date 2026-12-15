@@ -41,6 +41,10 @@ export const DEMO_PANELS = [
   // 화면을 보지 못했다 — 실행해 보니 총자산 ₩93,335,000 · 청산가
   // ₩70,400,000 · 「Binance 출금 권한 없음」 을 고지 한 줄 없이 적고 있었다.
   'src/components/pages/HedgeOSPage.tsx',
+  // `AnalyticsPage` 도 같은 모양이었다 — 「종합 리스크 점수 72 · 건강」,
+  // 「샤프지수 1.82 · MDD −12.4% · 승률 67% · 수익팩터 2.1」 이 전부 소스
+  // 리터럴이고 고지가 없었다. 사용자는 이것을 **자기 계좌의 성과**로 읽는다.
+  'src/components/pages/AnalyticsPage.tsx',
 ] as const;
 
 /**
