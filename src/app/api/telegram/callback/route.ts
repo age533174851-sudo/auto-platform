@@ -105,6 +105,13 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ ok: true });
       }
 
+      // 이미 진행 중인 발동의 조합·미완료 기록을 새 일시정지로 덮지 않는다.
+      if (ks.active) {
+        log.warn('telegram', '기존 발동 유지', { connectionId });
+        await answer(cbId, '⏸ 이미 발동된 상태입니다 — 기존 작업을 유지합니다');
+        return NextResponse.json({ ok: true });
+      }
+
       ks.active = true;
       ks.triggeredAt = Date.now();
       ks.triggerReason = '텔레그램 일시정지';

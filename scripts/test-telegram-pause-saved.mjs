@@ -201,3 +201,15 @@ test('일시정지는 포지션을 닫지 않는다 — 보유는 유지한다',
   const up = r.upserts.find((u) => u.table === 'kill_switch_state');
   assert.equal(up.row.effective_action_mode, 'A', 'A(신규차단) 외의 동작이 섞였다');
 });
+
+// A second pause cannot complete or replace an incident already in progress.
+for (const [mode, pending] of [['ABC', true], ['ABC', null], ['ABCD', true], ['A', false]]) {
+  test(`기존 active 발동 ${mode}/${pending}는 다시 일시정지해도 저장하지 않는다`, async () => {
+    const r = await pressPause({ ks: { data: { ...SAVED_ROW, active: true,
+      effective_action_mode: mode, targeted_pending: pending,
+      triggered_at: '2026-12-15T12:00:00Z', trigger_reason: 'existing incident' }, error: null } });
+    assert.equal(r.upserts.length, 0, '기존 발동의 조합/미완료 상태를 덮는 저장을 보냈다');
+    assert.match(r.answer, /이미/);
+    assert.match(r.answer, /유지/);
+  });
+}
