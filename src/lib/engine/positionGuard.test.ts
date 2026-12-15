@@ -85,6 +85,42 @@ export function runPositionGuardTests() {
     assert(v.faults.some(f => f.code === 'MARGIN_MODE_CHANGED'), v.faults.map(f => f.code).join(','));
   });
 
+  // 청산가 도달 여부는 초기 거리로 나누지 않아도 판정할 수 있다.
+  // 진입가와 청산가가 같으면 initialDist=0이지만 현재가 증거는 그대로다.
+  for (const side of ['LONG', 'SHORT'] as const) {
+    for (const crossed of [false, true]) {
+      test(`${side}: 초기 거리가 0이어도 청산가 ${crossed ? '통과' : '도달'}를 놓치지 않는다`, () => {
+        const markPrice = 100_000 + (crossed ? (side === 'LONG' ? -1 : 1) : 0);
+        const v = checkPositionGuard(base({ side, entryPrice: 100_000,
+          liquidationPrice: 100_000, markPrice }));
+        eq(v.action, 'CLOSE', `${side} mark=${markPrice}: ${v.reason}`);
+        eq(v.faults.filter(f => f.code === 'LIQUIDATION_PROXIMITY').length, 1,
+          '같은 청산가 도달을 중복으로 적었다');
+      });
+    }
+  }
+
+  test('초기 거리가 0이어도 청산가를 지나지 않았다면 기존 판정을 유지한다', () => {
+    for (const side of ['LONG', 'SHORT'] as const) {
+      const v = checkPositionGuard(base({ side, entryPrice: 100_000,
+        liquidationPrice: 100_000, markPrice: side === 'LONG' ? 100_001 : 99_999 }));
+      eq(v.action, 'NONE');
+      eq(v.faults.length, 0);
+    }
+  });
+
+  test('초기 거리가 0이어도 현재가를 모르면 청산가 도달을 단정하지 않는다', () => {
+    for (const side of ['LONG', 'SHORT'] as const) {
+      for (const markPrice of [null, NaN, 0]) {
+        const v = checkPositionGuard(base({ side, entryPrice: 100_000,
+          liquidationPrice: 100_000, markPrice }));
+        eq(v.action, 'ALERT');
+        assert(v.faults.some(f => f.code === 'MARK_PRICE_UNKNOWN'));
+        assert(!v.faults.some(f => f.code === 'LIQUIDATION_PROXIMITY'));
+      }
+    }
+  });
+
   console.log('[포지션 보호 — 방향으로는 닫지 않는다]');
 
   test('이상 없으면 아무것도 하지 않는다', () => {

@@ -184,7 +184,8 @@ export function checkPositionGuard(
   const initialDist = entryKnown ? Math.abs(entry - pos.liquidationPrice) : NaN;
   const remainingDist = isLong ? mark - pos.liquidationPrice : pos.liquidationPrice - mark;
 
-  if (markKnown && !entryKnown && pos.liquidationPrice > 0 && remainingDist <= 0) {
+  // 초기 거리가 0이어도 현재가의 청산가 도달 여부는 판정할 수 있다.
+  if (markKnown && (!entryKnown || initialDist === 0) && pos.liquidationPrice > 0 && remainingDist <= 0) {
     faults.push({
       code: 'LIQUIDATION_PROXIMITY', severity: 'critical',
       detail: `Mark Price가 청산가를 지났습니다 (${mark} vs ${pos.liquidationPrice})`,
