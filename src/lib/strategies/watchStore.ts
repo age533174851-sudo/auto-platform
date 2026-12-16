@@ -175,11 +175,13 @@ export type WatchSaveResult = { ok: true } | { ok: false; message: string };
 export async function updateWatchStop(
   sb: any, id: string, stopPrice: number, payload: WatchPayload,
 ): Promise<WatchSaveResult> {
-  const { error } = await sb.from('signals').update({
+  const { error, count } = await sb.from('signals').update({
     stop_loss: stopPrice,
     raw_payload: { ...payload, lastCheckedAt: Date.now() },
-  }).eq('id', id);
+  }, { count: 'exact' }).eq('id', id);
   if (error) return { ok: false, message: `손절선 저장 실패: ${error.message}` };
+  // 오류 없음만으로는 삭제·필터링된 감시의 0행 갱신을 구분하지 못한다.
+  if (count !== 1) return { ok: false, message: '손절선 저장 결과를 확인하지 못했습니다' };
   return { ok: true };
 }
 
@@ -193,10 +195,11 @@ export async function updateWatchStop(
 export async function touchWatch(
   sb: any, id: string, payload: WatchPayload,
 ): Promise<WatchSaveResult> {
-  const { error } = await sb.from('signals').update({
+  const { error, count } = await sb.from('signals').update({
     raw_payload: { ...payload, lastCheckedAt: Date.now() },
-  }).eq('id', id);
+  }, { count: 'exact' }).eq('id', id);
   if (error) return { ok: false, message: `확인 시각 저장 실패: ${error.message}` };
+  if (count !== 1) return { ok: false, message: '확인 시각 저장 결과를 확인하지 못했습니다' };
   return { ok: true };
 }
 

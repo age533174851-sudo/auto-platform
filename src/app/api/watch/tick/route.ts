@@ -84,10 +84,9 @@ async function runTick(sb: any, userId?: string) {
 
       // **옮겼다고 적기 전에 저장됐는지 본다.**
       //
-      // 트레일링 상태는 전부 DB 행에 있다. 저장이 거부되면 다음 주기가
-      // 옛 손절선을 다시 읽으므로 **보호 수준은 올라가지 않았다** — 그
-      // 상태에서 `moved`를 세고 `MOVE`를 적으면, 가격이 올랐다 되돌아와
-      // 팔렸어야 할 때 팔리지 않은 이유가 응답 어디에도 남지 않는다.
+      // 트레일링 상태는 전부 DB 행에 있다. 저장이 거부되거나 갱신된 행을
+      // 확인하지 못했으면 `moved`를 세지 않는다. 결과가 불명확할 때는
+      // 실제 저장 여부도 단정하지 않고 다음 주기에 저장된 값을 다시 읽는다.
       // 바로 아래 `fire`가 "못 닫은 것을 닫았다고 넘기지 않는" 것과 같다.
       let stopSave: { ok: boolean; message?: string } = { ok: true };
       if (u.moved) {
@@ -106,8 +105,8 @@ async function runTick(sb: any, userId?: string) {
           ...(stopSave.ok ? {} : {
             stopSaveError: stopSave.message,
             // 숫자만 보면 "왜 안 올랐는지"를 다음 사람이 처음부터 조사한다.
-            stopSaveNote: '손절선이 저장되지 않아 다음 주기가 옛 값을 다시 읽습니다'
-              + ' — 보호 수준은 올라가지 않았습니다',
+            stopSaveNote: '손절선 저장을 확인하지 못했습니다'
+              + ' — 다음 주기에 저장된 손절선을 다시 확인합니다',
             attemptedStop: u.state.stopPrice,
           }),
         });

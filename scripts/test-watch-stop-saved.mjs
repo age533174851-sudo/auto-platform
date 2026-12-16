@@ -67,19 +67,20 @@ function makeLoader(overrides = {}) {
 const DB_ERR = { code: '42501', message: 'permission denied for table signals' };
 
 /** 감시 한 줄을 들고 있는 가짜 DB. `acceptWrites=false` 면 update 를 거부한다 */
-function fakeSb(row, acceptWrites) {
+function fakeSb(row, acceptWrites, options = {}) {
+  const writeCount = Object.hasOwn(options, 'writeCount') ? options.writeCount : 1;
   const st = { ...row };
   const seen = [];
-  const build = (op, patch) => {
+  const build = (op, patch, writeOptions) => {
     const self = {
-      select: () => build(op, patch),
-      update: (p) => { seen.push({ op: 'update', patch: p }); return build('update', p); },
+      select: () => build(op, patch, writeOptions),
+      update: (p, opts) => { seen.push({ op: 'update', patch: p, options: opts }); return build('update', p, opts); },
       insert: (p) => { seen.push({ op: 'insert', patch: p }); return build('insert', p); },
       delete: () => build('delete', patch),
-      eq: () => build(op, patch),
-      is: () => build(op, patch),
-      lt: () => build(op, patch),
-      limit: () => build(op, patch),
+      eq: () => build(op, patch, writeOptions),
+      is: () => build(op, patch, writeOptions),
+      lt: () => build(op, patch, writeOptions),
+      limit: () => build(op, patch, writeOptions),
       single: async () => settle(),
       maybeSingle: async () => settle(),
       then: (res, rej) => Promise.resolve(settle()).then(res, rej),
@@ -87,8 +88,9 @@ function fakeSb(row, acceptWrites) {
     function settle() {
       if (op === 'update' || op === 'insert' || op === 'delete') {
         if (!acceptWrites) return { data: null, error: DB_ERR };
-        Object.assign(st, patch || {});
-        return { data: { id: st.id }, error: null };
+        if (writeCount !== 0) Object.assign(st, patch || {});
+        return { data: writeCount === 0 ? null : { id: st.id }, error: null,
+          count: writeOptions?.count === 'exact' ? writeCount : null };
       }
       return { data: [st], error: null };
     }
@@ -109,15 +111,16 @@ function watchRow(stop, highWater) {
 }
 
 /** 가격을 고정해서 라우트를 끝까지 돌린다 */
-async function runRoute(row, acceptWrites, price) {
-  const { sb, state, writes } = fakeSb(row, acceptWrites);
+async function runRoute(row, acceptWrites, price, options = {}) {
+  const { sb, state, writes } = fakeSb(row, acceptWrites, options);
+  let orders = 0;
   const load = makeLoader({
     '@/lib/supabase/server': {
       getSupabaseAdmin: () => sb,
       resolveUserId: async () => null,
     },
     '@/lib/exchanges/spotOrderExecutor': {
-      placeSpotOrder: async () => ({ ok: true, message: '체결' }),
+      placeSpotOrder: async () => { orders++; return { ok: true, message: '합성 응답' }; },
     },
   });
   const prevFetch = globalThis.fetch;
@@ -132,7 +135,7 @@ async function runRoute(row, acceptWrites, price) {
     const res = await route.GET({
       headers: { get: (k) => (k === 'x-admin-secret' ? 'test-secret-for-tick' : null) },
     });
-    return { body: res.__json, status: res.status, state, writes };
+    return { body: res.__json, status: res.status, state, writes, orders };
   } finally {
     globalThis.fetch = prevFetch;
     if (prevSecret === undefined) delete process.env.ADMIN_SECRET;
@@ -185,7 +188,7 @@ test('저장이 거부되면 응답이 MOVE 가 아니라 STOP_NOT_SAVED 다', a
   const e = body.results[0];
   assert.equal(e.action, 'STOP_NOT_SAVED');
   assert.match(e.stopSaveError, /손절선 저장 실패/);
-  assert.match(e.stopSaveNote, /보호 수준은 올라가지 않았습니다/);
+  assert.match(e.stopSaveNote, /보호 수준은 올라가지 않았습니다|저장을 확인하지 못했습니다/);
   assert.equal(e.attemptedStop, 104.5);
 });
 
@@ -224,7 +227,7 @@ test('createWatch 와 같은 모양으로 실패를 돌려준다', () => {
   const upd = /export async function updateWatchStop[\s\S]*?\n}/.exec(src)[0];
   const tch = /export async function touchWatch[\s\S]*?\n}/.exec(src)[0];
   for (const [name, body] of [['updateWatchStop', upd], ['touchWatch', tch]]) {
-    assert.ok(/const \{ error \} = await sb/.test(body), `${name} 이 error 를 받지 않는다`);
+    assert.ok(/const \{[^}]*\berror\b[^}]*\} = await sb/.test(body), `${name} 이 error 를 받지 않는다`);
     assert.ok(/if \(error\) return \{ ok: false/.test(body), `${name} 이 ok:false 를 돌려주지 않는다`);
   }
 });
@@ -235,4 +238,48 @@ test('라우트가 저장 결과를 보고 action 을 정한다', () => {
     'action 이 저장 결과를 보지 않는다');
   assert.ok(/if \(stopSave\.ok\) moved\+\+;/.test(r),
     'moved 가 저장 결과를 보지 않는다');
+});
+
+test('updateWatchStop: 오류 없는 0행 갱신도 저장 성공이 아니다', async () => {
+  const store = makeLoader()('src/lib/strategies/watchStore.ts');
+  const { sb, state, writes } = fakeSb(watchRow(95, 100), true, { writeCount: 0 });
+  const r = await store.updateWatchStop(sb, 'w1', 104.5, { highWater: 110 });
+  assert.equal(r.ok, false);
+  assert.equal(state.stop_loss, 95);
+  assert.equal(writes[0].options?.count, 'exact');
+});
+
+test('touchWatch: 오류 없는 0행 갱신은 확인 시각 저장 성공이 아니다', async () => {
+  const store = makeLoader()('src/lib/strategies/watchStore.ts');
+  const { sb } = fakeSb(watchRow(95, 100), true, { writeCount: 0 });
+  assert.equal((await store.touchWatch(sb, 'w1', { highWater: 100 })).ok, false);
+});
+
+for (const [label, writeCount] of [['null', null], ['누락', undefined], ['복수', 2], ['문자열', '1'], ['NaN', NaN]]) {
+  test(`저장된 1행을 확인하지 못한 ${label} count는 두 저장 함수 모두 성공이 아니다`, async () => {
+    const store = makeLoader()('src/lib/strategies/watchStore.ts');
+    const { sb } = fakeSb(watchRow(95, 100), true, { writeCount });
+    assert.equal((await store.updateWatchStop(sb, 'w1', 104.5, { highWater: 110 })).ok, false);
+    assert.equal((await store.touchWatch(sb, 'w1', { highWater: 100 })).ok, false);
+  });
+}
+
+test('실제 tick: 0행 갱신은 moved가 아니며 저장 실패 사유와 옛 값을 남긴다', async () => {
+  const { body, state, orders } = await runRoute(watchRow(95, 100), true, 110, { writeCount: 0 });
+  assert.equal(body.moved, 0);
+  assert.equal(body.stopNotSaved, 1);
+  assert.equal(body.results[0].action, 'STOP_NOT_SAVED');
+  assert.equal(state.stop_loss, 95);
+  assert.equal(orders, 0);
+});
+
+test('실제 tick: 쓰기가 적용됐어도 count가 불명이면 보호 수준이 그대로라고 단정하지 않는다', async () => {
+  const { body, state, orders } = await runRoute(watchRow(95, 100), true, 110, { writeCount: null });
+  assert.equal(state.stop_loss, 104.5, '합성 DB는 쓰기를 적용했지만 count 증거는 못 준다');
+  assert.equal(body.moved, 0);
+  assert.equal(body.stopNotSaved, 1);
+  assert.equal(body.results[0].action, 'STOP_NOT_SAVED');
+  assert.match(body.results[0].stopSaveNote, /저장을 확인하지 못했습니다/);
+  assert.doesNotMatch(body.results[0].stopSaveNote, /보호 수준은 올라가지 않았습니다/);
+  assert.equal(orders, 0);
 });
