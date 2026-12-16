@@ -35,6 +35,8 @@
 // 자리가 수수료만 남기고 사라진다. 어긋난 것은 보호 주문이지 포지션이 아니다.
 
 /** 무엇을 해야 하는가 */
+import { positionAmountOrNull } from './closeEvidence';
+
 export type RepairKind =
   /** 맞다. 할 일 없음 */
   | 'NONE'
@@ -120,11 +122,20 @@ export interface RepairPlan {
   safeToAutomate: boolean;
 }
 
-const numOrNull = (v: any): number | null => {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-};
+/**
+ * 수량·가격을 수로 읽는 일은 **정본 하나**가 한다.
+ *
+ * 전에는 이 파일이 `Number(v)`로 직접 읽었다. 그래서 `' '`·`'\t'`·`[]`가
+ * **0**이 되고, 0은 「포지션 없음」이라 아래 2번 가지로 내려가 **살아 있는
+ * 포지션의 유일한 손절을 `safeToAutomate: true`로 취소**했다 (실행으로
+ * 확인). 1번 가지의 주석이 경고한 바로 그 일을, 가드가 아니라 **읽는
+ * 함수가** 통과시키고 있었다. `'0x5'`는 0.5를 5로 읽어 손절을 취소하고
+ * 5짜리로 다시 걸었다.
+ *
+ * 상대 경로다 — 이 파일은 worker 빌드에도 들어갈 수 있고 worker 의
+ * tsconfig 는 `@/` 별칭을 모른다.
+ */
+const numOrNull = positionAmountOrNull;
 
 /** 수량 비교는 상대 오차로. 거래소마다 자릿수가 다르다 (orderCycle과 같은 기준) */
 function qtyClose(a: number, b: number): boolean {

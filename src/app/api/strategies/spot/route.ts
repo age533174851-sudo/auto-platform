@@ -90,8 +90,9 @@ export async function GET(req: NextRequest) {
   // `/api/strategies/combined` 이 쿼리로 온 `exposure`·`leverage`·`holdDays`
   // 를 이미 `positionAmountOrNull` 로 읽고 `invalid_query_number` 로 400 을
   // 낸다. 그 함수의 주석이 적어 둔 이유가 그것이다 — "같은 판정을 두 벌로
-  // 만들지 않도록 이 한 곳을 쓰게 한다." (`ui/display`의 `numOrNull` 은
-  // `'0x32'`를 50, `' '`를 0 으로 읽어 이 경계에는 더 느슨하다.)
+  // 만들지 않도록 이 한 곳을 쓰게 한다." (`ui/display`의 `numOrNull` 도
+  // 이제 같은 정본을 부른다 — 예전에는 `'0x32'`를 50, `' '`를 0 으로 읽어
+  // 이 경계에 더 느슨했다.)
   const budgetParam = req.nextUrl.searchParams.get('budget');
   const budgetUsd = (budgetParam == null || budgetParam === '')
     ? DEFAULT_BUDGET_USD

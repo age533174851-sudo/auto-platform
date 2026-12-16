@@ -132,13 +132,21 @@ test('정본 positionAmountOrNull 이 그 글자들을 모름으로 돌려준다
   assert.equal(positionAmountOrNull('1e3'), 1000, '지수 표기는 수다');
 });
 
-test('16진수·2진수 표기는 예산으로 받지 않는다 (느슨한 정본과의 차이)', () => {
-  // `Number('0x32')`는 50이다. `ui/display`의 `numOrNull`은 그 50을 돌려주고,
-  // 처음 이 관문을 그 함수로 썼을 때는 `0x32`가 예산 50으로 통과했다.
-  // 형제 라우트가 쓰는 정본은 십진 정규식이라 거른다 — 사용자가 예산 칸에
-  // 16진수를 적었다고 보지 않는다.
+test('16진수·2진수 표기는 예산으로 받지 않는다 (화면 정본도 이제 같다)', () => {
+  // `Number('0x32')`는 50이다. 처음 이 관문을 `ui/display`의 `numOrNull` 로
+  // 썼을 때는 `0x32` 가 예산 50 으로 통과했다. 그래서 이 라우트는 형제
+  // 라우트가 쓰는 십진 정본으로 옮겼다 — 사용자가 예산 칸에 16진수를
+  // 적었다고 보지 않는다.
+  //
+  // **그 뒤 `numOrNull` 도 같은 정본을 부르게 고쳤다.** 이 줄이 "느슨한
+  // 쪽의 동작이 바뀌었다" 로 빨강이 되어 그 변화를 알려 준 것이고, 그것이
+  // 이 시험이 하려던 일이다. 기대를 **느슨한 쪽이 아니라 엄격한 쪽으로**
+  // 옮긴다 — 차이를 지운 것이 아니라 차이가 없어졌다.
   const loose = require(resolve(root, 'src/lib/ui/display.ts'));
-  assert.equal(loose.numOrNull('0x32'), 50, '느슨한 쪽의 동작이 바뀌었다');
+  assert.equal(loose.numOrNull('0x32'), null, '화면 정본이 다시 느슨해졌다');
+  assert.equal(loose.numOrNull('0x32'), positionAmountOrNull('0x32'),
+    '두 정본이 갈렸다 — 같은 질문에 답이 둘이면 언젠가 갈린다');
+  assert.equal(loose.numOrNull('0b11'), positionAmountOrNull('0b11'), '두 정본이 갈렸다');
   assert.equal(positionAmountOrNull('0x32'), null);
   assert.equal(positionAmountOrNull('0b11'), null);
 });

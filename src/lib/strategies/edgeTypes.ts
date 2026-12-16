@@ -20,6 +20,8 @@
 // `AssumedEdge`를 넣으면 **컴파일이 실패한다.**
 
 /** 사람이 넣은 가정. **연구용이고, 증거가 아니다** */
+import { positionAmountOrNull } from '../engine/closeEvidence';
+
 export type AssumedEdge = number & { readonly __edge: 'ASSUMED' };
 
 /** 실제 결과에서 잰 값. 비용을 뺀 뒤의 것이다 */
@@ -75,11 +77,12 @@ export function measuredEdgeOf(i: MeasuredEdgeInput | null | undefined): Measure
   // **`Number(null)`은 0이다.** 그냥 Number()로 감싸면 "못 읽음"이
   // "0건"으로 읽히고, 0건은 NOT_ENOUGH_SAMPLE이라는 **다른 사실**이 된다.
   // 이 저장소가 가장 자주 고친 고장이 정확히 그것이라 여기서 갈라 둔다.
-  const numOrNull = (v: any): number | null => {
-    if (v == null || v === '') return null;
-    const n = Number(v);
-    return Number.isFinite(n) ? n : null;
-  };
+  // 읽는 일은 **정본 하나**가 한다. 전에는 여기서 `Number(v)`로 읽어서
+  // `'0x1f4'`·`[500]` 이 **거래 500건**이 되고, 그 지어낸 표본으로
+  // `code: 'MEASURED'` · 화면 **「측정된 승률 60.0%」**를 적었다 (실행으로
+  // 확인). 위 주석이 막겠다고 한 것이 바로 그것이다. `' '`·`[]` 는
+  // **「거래 0건」**이라는 또 다른 사실이 됐고, `true` 는 **1건**이었다.
+  const numOrNull = positionAmountOrNull;
   const trades = numOrNull(i?.trades);
   const wins = numOrNull(i?.wins);
   const exp = numOrNull(i?.expectancyAfterCost);

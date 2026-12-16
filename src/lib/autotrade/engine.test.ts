@@ -529,12 +529,26 @@ export function runAutotradeEngineTests() {
     eq(snap.downStreak, 0);
   });
 
-  test('★ 값을 안 적으면 3봉이 기본이고, 숫자가 아니면 지어내지 않는다', () => {
+  test('★ 값을 안 적으면 3봉이 기본이고, 적었는데 수가 아니면 멈춘다', () => {
     const closes = [...mono(10).slice().reverse(), 94, 95, 96, 97];   // 3봉 연속 상승
     const snap = buildSnapshot(closes, vols(closes.length));
     eq(snap.upStreak, 3);
     eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up' }), snap).verdict, 'PASS');
-    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 'abc' as any }), snap).verdict, 'PASS');
+    // **적었는데 수로 못 읽은 것은 안 적은 것이 아니다.**
+    //
+    // 이 줄은 예전에 `'abc'` 도 `PASS` 를 기대했다 — 기본 3봉으로 판정해서
+    // 통과한 것이다. 그런데 이 시험의 제목이 막으려던 "지어내지 않는다"가
+    // 바로 그것이다: 사용자가 몇 봉을 원했는지 모르는데 3봉으로 판정하면
+    // **적지 않은 근거로 진입이 열린다.**
+    //
+    // 기준값을 읽는 분기는 이 파일에 8곳이고, 나머지 7곳(RSI·MACD·
+    // Stochastic·ATR 둘·Volume·PriceChange 비교)은 못 읽은 값을
+    // `UNSUPPORTED` 로 멈춘다. 연속봉만 통과시키면 같은 질문에 답이 둘이
+    // 된다 — `CLAUDE.md` 의 "경로가 둘인데 한쪽만 고침"이다.
+    //
+    // 기대를 **느슨한 쪽이 아니라 엄격한 쪽으로** 옮겼다. 안 적은 것
+    // (미전달·빈 문자열·null)은 위 줄처럼 그대로 기본 3봉이다.
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 'abc' as any }), snap).verdict, 'UNSUPPORTED');
     // 0 이나 음수는 "1봉 이상"으로 올려 잡는다 — 조건 없는 통과를 만들지 않는다
     eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 0 }), snap).expected, '1봉 이상 연속 상승');
   });
