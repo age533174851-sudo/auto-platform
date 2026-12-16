@@ -186,6 +186,18 @@ export function runLeverageSyncTests() {
     }
   });
 
+  // `Number([])`·`Number(false)`·`Number('\t')`는 0이다. 0은 이 함수에서
+  // 「Gate가 확인해 준 교차」라 1배 격리가 **거래소에 쓰인다** — 위 시험이
+  // 막으려는 바로 그 쓰기가, 칸이 비지 않고 **깨진** 모양이면 열려 있었다.
+  // `'0x64'`는 100으로, `true`는 1로 읽혀 지어낸 배율이 쓰였다.
+  test('★ 배율 칸이 수도 십진 글자도 아니면 교차(0)로도 배율로도 읽지 않는다', () => {
+    for (const bad of [[], [0], ['0'], false, true, {}, '\t', ' \n ', '0x64', '0b1', '0o7', 'Infinity']) {
+      const r = gateIsolateLeverage({ leverage: bad });
+      eq(r.ok, false, `leverage=${JSON.stringify(bad)}`);
+      eq(r.leverage, null, `leverage=${JSON.stringify(bad)}`);
+    }
+  });
+
   test('지금 격리 배율을 그대로 다시 건다 (100배는 100배)', () => {
     const r = gateIsolateLeverage({ leverage: '100' });
     eq(r.ok, true);
