@@ -30,6 +30,9 @@
 // 그 조합이 성립하지 않는 것이다. 이 파일은 '의도한 배율이 실제로
 // 걸렸는가'만 답한다.
 
+// 상대 경로다 — 이 파일은 worker 빌드에도 들어갈 수 있다(`protectionRepair`와 같은 이유).
+import { positionAmountOrNull } from './closeEvidence';
+
 export type LeverageSyncCode =
   /** 이미 의도한 값이었다 */
   | 'ALREADY_MATCHED'
@@ -212,8 +215,12 @@ export function gateIsolateLeverage(
   if (raw == null || (typeof raw === 'string' && raw.trim() === '')) {
     return unknown('응답에서 찾지 못했습니다');
   }
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) return unknown(`해석하지 못했습니다 (${String(raw)})`);
+  // **`Number(raw)`로 읽지 않는다.** `Number([])`·`Number(false)`·`Number('\t')`는
+  // 0이고, 0은 바로 아래에서 「확인된 교차」가 되어 1배가 거래소에 쓰인다 —
+  // 이 함수가 막으려는 그 쓰기다. `'0x64'`는 100, `true`는 1이 됐다.
+  // 수 또는 십진 글자만 읽는 정본 하나를 쓴다.
+  const n = positionAmountOrNull(raw);
+  if (n == null || n < 0) return unknown(`해석하지 못했습니다 (${JSON.stringify(raw) ?? String(raw)})`);
   // 0은 '모름'이 아니라 Gate가 확인해 준 교차다.
   if (n === 0) {
     return { ok: true, leverage: 1, reason: '교차(leverage=0)였습니다 — 1배 격리로 돌립니다' };
