@@ -323,13 +323,14 @@ test('손실 금액을 안 보내면 기존처럼 승패만 적는다', async ()
   assert.equal(safety.getConsecutiveLoss(uid), 1);
 });
 
-test('이 라우트의 세 자리가 같은 정본 하나를 쓴다', async () => {
+test('이 라우트의 네 자리가 같은 정본 하나를 쓴다', async () => {
   const src = readFileSync(resolve(ROOT, ROUTE), 'utf8');
   const code = src.split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
-  // POST 의 수 읽기 두 자리 + GET `?action=audit` 의 개수 한 자리 = 3.
+  // POST 의 수 읽기 두 자리 + GET `?action=audit` 의 개수 한 자리
+  // + POST `action=set-cooldown` 의 쿨다운 분 한 자리 = 4.
   // **수가 늘어난 것은 관문이 늘어난 것이다.** 줄면 그 자리가 정본을 떠난 것이고,
   // 그때는 이 수를 내리지 말고 떠난 자리를 되돌린다.
-  assert.equal((code.match(/positionAmountOrNull\(/g) || []).length, 3);
+  assert.equal((code.match(/positionAmountOrNull\(/g) || []).length, 4);
   assert.ok(code.includes('const usesLoss = !isWin;'), '손실 금액을 소비 분기에 묶는다');
 });
 
