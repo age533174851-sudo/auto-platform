@@ -165,7 +165,7 @@ const TABLE: Record<ProductId, Record<CapabilityAxis, Capability>> = {
 
   // ── 현물 주식 — 축마다 답이 다른 대표 사례 ──
   SPOT_STOCK: {
-    MARKET_DATA: cap('SUPPORTED', 'src/app/api/stocks/route.ts:70',
+    MARKET_DATA: cap('SUPPORTED', 'src/app/api/stocks/route.ts:72',
       'finnhub → eodhd 순으로 실제 시세를 읽습니다'),
     EXECUTION: cap('SUPPORTED', 'src/app/api/stock/order/route.ts:57',
       '한국투자증권(KIS) 연결로만 주문이 나갑니다'),
