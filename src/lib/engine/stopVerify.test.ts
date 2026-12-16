@@ -6,7 +6,8 @@ export function runStopVerifyTests() {
 
   const WANT = { symbol: 'BTCUSDT', side: 'SELL' as const, stopPrice: 100 };
   const stop = (o: Partial<OpenOrderLike> = {}): OpenOrderLike => ({
-    symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: 100, orderId: 7, ...o,
+    symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: 100, orderId: 7,
+    closePosition: true, reduceOnly: false, ...o,
   });
 
   // ── 있음 ────────────────────────────────────────────────
@@ -141,6 +142,54 @@ export function runStopVerifyTests() {
     eq(verifyStopAttached([stop({ stopPrice: 100 })], WANT, -5).status, 'attached');
   });
 
+  // ── 청산 전용이 아닌 STOP은 손절이 아니다 (#494) ──────────
+  //
+  // 같은 종목·같은 닫는 방향·같은 발동가의 STOP_MARKET이라도
+  // reduceOnly·closePosition이 둘 다 false면 그것은 **신규 진입 예약**이다.
+  // 발동하면 롱을 닫고 같은 수량만큼 숏을 연다. 손절로 세면 없는 방어선이
+  // 생기고, 진입 되읽기(7-b)가 손절 없는 포지션을 통과시킨다.
+  // 같은 판정이 `protectiveReadback.binanceProtectiveKind`에 이미 있다 —
+  // 이 경로만 그것을 안 하고 있었다.
+  console.log('[손절 되읽기 — 청산 전용 표시가 없는 STOP은 손절이 아니다]');
+
+  test('reduceOnly·closePosition 둘 다 false인 STOP은 attached가 아니다', () => {
+    const r = verifyStopAttached([stop({ reduceOnly: false, closePosition: false })], WANT);
+    eq(r.status, 'missing');
+    eq(r.orderId, null);
+  });
+
+  test('진입 예약 STOP 옆에 진짜 손절이 있으면 진짜 손절을 고른다', () => {
+    const r = verifyStopAttached([
+      stop({ reduceOnly: false, closePosition: false, orderId: 1 }),
+      stop({ reduceOnly: true, closePosition: false, orderId: 2 }),
+    ], WANT);
+    eq(r.status, 'attached');
+    eq(r.orderId, '2');
+  });
+
+  test('reduceOnly=true 수량형 손절은 attached다', () => {
+    eq(verifyStopAttached([stop({ reduceOnly: true, closePosition: false })], WANT).status, 'attached');
+  });
+
+  test('closePosition을 못 읽었으면 없음이 아니라 확인 불가다', () => {
+    // 매퍼는 `!!o.closePosition`으로 false를 만들고 `closePositionKnown:false`를
+    // 같이 준다. 그 false는 읽은 값이 아니다 — 없음으로 보면 포지션을
+    // 되돌리고, 있음으로 보면 보호를 지어낸다.
+    const r1 = verifyStopAttached(
+      [stop({ reduceOnly: false, closePosition: false, closePositionKnown: false })], WANT);
+    eq(r1.status, 'unknown');
+    const r2 = verifyStopAttached([stop({ reduceOnly: undefined, closePosition: undefined })], WANT);
+    eq(r2.status, 'unknown');
+    eq(shouldUnwind(r2), false, '확인 불가로는 되돌리지 않는다');
+  });
+
+  test('findAnyStop도 같은 규칙이다 — 판정을 두 벌 두지 않는다', () => {
+    const LONG_ = { symbol: 'BTCUSDT', positionSide: 'LONG' as const };
+    eq(findAnyStop([stop({ reduceOnly: false, closePosition: false })], LONG_).status, 'missing');
+    eq(findAnyStop([stop({ reduceOnly: true, closePosition: false })], LONG_).status, 'attached');
+    eq(findAnyStop([stop({ reduceOnly: null, closePosition: null })], LONG_).status, 'unknown');
+  });
+
   // ── 화면이 묻는 질문: 이 포지션, 손절 있나 ──────────────
   //
   // 실제로 테스트넷에 5배 포지션이 열렸는데 거래소에는 Open Orders(0)이었다.
@@ -192,7 +241,7 @@ export function runStopVerifyTests() {
     // 실제로 났던 사고: Gate가 수량을 절대값으로 보내 숏이 롱으로 읽혔고,
     // 숏의 손절(BUY)을 롱의 손절(SELL)로 찾다가 못 찾았다. 화면에는
     // "손절 없음"이 떴다 — **조회 실패를 부재로 말한 것이다.**
-    const orders = [{ symbol: 'BTCUSDT', side: 'BUY', type: 'STOP_MARKET', stopPrice: 65352.5 }];
+    const orders = [{ symbol: 'BTCUSDT', side: 'BUY', type: 'STOP_MARKET', stopPrice: 65352.5, closePosition: true }];
     const r = findAnyStop(orders, { symbol: 'BTCUSDT', positionSide: 'LONG', sideKnown: false });
     eq(r.status, 'unknown');
     assert(r.reason.includes('방향'));
@@ -210,28 +259,28 @@ export function runStopVerifyTests() {
   });
 
   test('sideKnown을 안 주면 예전처럼 동작한다', () => {
-    const orders = [{ symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: 60000 }];
+    const orders = [{ symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: 60000, closePosition: true }];
     eq(findAnyStop(orders, { symbol: 'BTCUSDT', positionSide: 'LONG' }).status, 'attached');
   });
 
   console.log('[손절 조회 — 있음과 쓸모 있음은 다르다]');
 
   test('롱의 손절이 현재가 위면 통과시키되 적어 둔다', () => {
-    const orders = [{ symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: 70000 }];
+    const orders = [{ symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: 70000, closePosition: true }];
     const r = findAnyStop(orders, { symbol: 'BTCUSDT', positionSide: 'LONG', refPrice: 64000 });
     eq(r.status, 'attached', '주문은 실재한다 — 없음으로 보면 안 된다');
     assert(r.warning != null, '걸자마자 발동한다는 사실을 들고 나간다');
   });
 
   test('제자리에 걸린 손절은 경고하지 않는다', () => {
-    const orders = [{ symbol: 'BTCUSDT', side: 'BUY', type: 'STOP_MARKET', stopPrice: 65352.5 }];
+    const orders = [{ symbol: 'BTCUSDT', side: 'BUY', type: 'STOP_MARKET', stopPrice: 65352.5, closePosition: true }];
     const r = findAnyStop(orders, { symbol: 'BTCUSDT', positionSide: 'SHORT', refPrice: 64071 });
     eq(r.status, 'attached');
     eq(r.warning, null);
   });
 
   test('현재가를 모르면 방향 검증을 건너뛴다', () => {
-    const orders = [{ symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: 70000 }];
+    const orders = [{ symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: 70000, closePosition: true }];
     eq(findAnyStop(orders, { symbol: 'BTCUSDT', positionSide: 'LONG' }).warning, null);
   });
 }
