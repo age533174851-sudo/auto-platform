@@ -4,6 +4,7 @@
 import type { ExecutionLog } from './types';
 import { mayMutatePracticeLedger, practiceBlocked } from './practiceEnv';
 import type { TradeEnv } from './practiceEnv';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 // **이 파일은 브라우저 로컬 연습 장부다. 정본 모의 장부가 아니다.**
 //
@@ -321,13 +322,42 @@ export function canOpenNewPosition(seed = 10_000_000): { allowed: boolean; reaso
     return { allowed: false, reason: `총 노출 한도 도달 (${Math.round(exposure / seed * 100)}% / ${limits.maxExposurePct}%)` };
   }
   // 3. 하루 최대 손실 (오늘 실현손실)
+  //
+  // **읽지 못한 오늘 손익을 통과로 적지 않는다.**
+  //
+  // 예전에는 `+(localStorage.getItem('tg_day_pnl') || '0')` 이었다. 단항 `+`는
+  // 읽지 못한 것과 0을 구분하지 않는다 — 실행으로 잰 값이다:
+  //
+  //   +'abc'  → NaN    → `NaN < -500000` 은 **false** → 관문이 열린다
+  //   +'NaN'  → NaN    → 같다. 그리고 이것이 **이 파일이 직접 쓰는 값**이다:
+  //                      아래 `recordDailyPnL` 이 `String(dayPnL)` 로 적으므로
+  //                      손익 한 번이 NaN 이면 저장값이 그대로 `"NaN"` 이 되고,
+  //                      그 뒤로는 NaN += pnl 이 다시 NaN 이라 **영영 안 걸린다**
+  //   +'0x10' → 16     → 손실이 이익으로 읽혀 역시 안 걸린다
+  //   +''     → 0      → `|| '0'` 이 먼저 집어삼킨다
+  //
+  // 그래서 날짜 칸이 오늘인데 손익을 **읽지 못하면 막는다.** 오늘 얼마를
+  // 잃었는지 모르는 채로 "한도 안이다"라고 적을 수는 없다 —
+  // **확인하지 못한 것은 통과가 아니다.**
+  //
+  // 날짜 칸이 오늘이 아니면 오늘 기록이 없는 것이고, 그때 통과는 맞다.
   const today = new Date().toDateString();
   let dayKey = '';
   try { dayKey = localStorage.getItem('tg_day_pnl_date') || ''; } catch {}
-  let dayPnL = 0;
-  try { dayPnL = +(localStorage.getItem('tg_day_pnl') || '0'); } catch {}
-  if (dayKey === today && dayPnL < -seed * (limits.maxDailyLossPct / 100)) {
-    return { allowed: false, reason: `하루 최대 손실 한도 도달 (${limits.maxDailyLossPct}%) — 내일까지 신규 진입 중단` };
+  if (dayKey === today) {
+    let dayRaw: string | null = null;
+    let readFailed = false;
+    try { dayRaw = localStorage.getItem('tg_day_pnl'); } catch { readFailed = true; }
+    const dayPnL = readFailed ? null : positionAmountOrNull(dayRaw);
+    if (dayPnL === null) {
+      return {
+        allowed: false,
+        reason: '오늘 실현손익을 읽지 못했습니다 — 하루 최대 손실 한도를 확인할 수 없어 신규 진입을 막습니다',
+      };
+    }
+    if (dayPnL < -seed * (limits.maxDailyLossPct / 100)) {
+      return { allowed: false, reason: `하루 최대 손실 한도 도달 (${limits.maxDailyLossPct}%) — 내일까지 신규 진입 중단` };
+    }
   }
   // 4. 급락 서킷브레이커
   const circuit = getCircuitState();
@@ -352,11 +382,26 @@ export function canOpenNewPosition(seed = 10_000_000): { allowed: boolean; reaso
 export function recordDailyPnL(env: TradeEnv | 'UNKNOWN', pnl: number) {
   if (!mayMutatePracticeLedger(env)) return;
   if (typeof window === 'undefined') return;
+  // **수가 아닌 손익으로 장부를 덮지 않는다.**
+  //
+  // `String(NaN)` 은 `"NaN"` 이다. 한 번 적히면 다음 읽기가 다시 NaN 이 되고
+  // `NaN += pnl` 도 NaN 이라 **그 뒤 손익이 영영 쌓이지 않는다.** 그래서
+  // 읽을 수 없는 손익은 적지 않고, 직전 누계를 그대로 둔다.
+  if (positionAmountOrNull(pnl) === null) return;
   const today = new Date().toDateString();
   try {
     const dayKey = window.localStorage.getItem(DAY_PNL_DATE_KEY) || '';
-    let dayPnL = dayKey === today ? +(window.localStorage.getItem(DAY_PNL_KEY) || '0') : 0;
-    dayPnL += pnl;
+    // 어제까지의 누계는 0에서 다시 시작한다. 오늘 칸인데 읽지 못하면
+    // **0으로 적지 않는다** — 읽지 못한 것을 0으로 덮으면 오늘 잃은 것이
+    // 장부에서 사라진다. 그 경우엔 쓰지 않고 그대로 둔다(관문이 막는다).
+    let base = 0;
+    if (dayKey === today) {
+      const prev = positionAmountOrNull(window.localStorage.getItem(DAY_PNL_KEY));
+      if (prev === null) return;
+      base = prev;
+    }
+    const dayPnL = base + pnl;
+    if (!Number.isFinite(dayPnL)) return;
     window.localStorage.setItem(DAY_PNL_DATE_KEY, today);
     window.localStorage.setItem(DAY_PNL_KEY, String(dayPnL));
   } catch {}
