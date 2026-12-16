@@ -143,12 +143,39 @@ test('날짜 칸이 아예 없으면 통과한다', () => {
 });
 
 // ══ ⑤ 쓰기: 수가 아닌 손익으로 장부를 덮지 않는다 ══
+test('날짜 조회 예외는 새 날짜가 아니다 — 손실 한도를 확인하지 못하면 막는다', () => {
+  reset({ dayKey: TODAY(), dayPnl: '-9000000' });
+  const getItem = localStorage.getItem;
+  localStorage.getItem = (key) => {
+    if (key === DATE_K) throw new Error('synthetic storage read failure');
+    return getItem(key);
+  };
+  try {
+    const result = S.canOpenNewPosition(SEED);
+    assert.equal(result.allowed, false);
+    assert.match(result.reason, /날짜를 읽지 못했습니다/);
+    assert.equal(store.get(PNL_K), '-9000000');
+  } finally { localStorage.getItem = getItem; }
+});
+
 test('NaN 손익은 적지 않는다 — "NaN" 이 저장되면 그 뒤가 전부 NaN 이 된다', () => {
   reset();
   S.recordDailyPnL('MOCK', -100000);
   assert.equal(store.get(PNL_K), '-100000');
   S.recordDailyPnL('MOCK', NaN);
   assert.equal(store.get(PNL_K), '-100000', 'NaN 이 누계를 덮었다');
+});
+test('기존 MOCK 청산은 오늘 손익을 기록하고 다음 신규 진입 관문에 반영된다', () => {
+  reset();
+  store.set('tg_paper_balance_v1', JSON.stringify({
+    krw: SEED, positions: { btc: { qty: 100, avgPrice: 20000, side: 'LONG' } }, totalPnL: 0,
+  }));
+  const closed = S.closePaperPosition('MOCK', 'btc', 10000);
+  assert.equal(closed.ok, true);
+  assert.equal(closed.pnl, -1000000);
+  assert.equal(store.get(PNL_K), '-1000000');
+  assert.equal(store.get(DATE_K), TODAY());
+  assert.equal(S.canOpenNewPosition(SEED).allowed, false);
 });
 test('Infinity 손익도 적지 않는다', () => {
   reset();

@@ -343,7 +343,9 @@ export function canOpenNewPosition(seed = 10_000_000): { allowed: boolean; reaso
   // 날짜 칸이 오늘이 아니면 오늘 기록이 없는 것이고, 그때 통과는 맞다.
   const today = new Date().toDateString();
   let dayKey = '';
-  try { dayKey = localStorage.getItem('tg_day_pnl_date') || ''; } catch {}
+  try { dayKey = localStorage.getItem('tg_day_pnl_date') || ''; } catch {
+    return { allowed: false, reason: '오늘 실현손익의 날짜를 읽지 못했습니다 — 하루 최대 손실 한도를 확인할 수 없어 신규 진입을 막습니다' };
+  }
   if (dayKey === today) {
     let dayRaw: string | null = null;
     let readFailed = false;
