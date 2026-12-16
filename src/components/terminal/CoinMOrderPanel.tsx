@@ -21,6 +21,7 @@ import { C, FS, NUM, chip, ghostBtn, primaryBtn, input, fmtPrice, pnlColor } fro
 import { useTerminal } from './TerminalContext';
 import { AccountLine } from './AccountLine';
 import { marketSupportsExchange } from '@/lib/markets/tradeMode';
+import { coinMAmountInput, coinMAmountMessage } from '@/lib/markets/coinM';
 import {
   isCoinMSymbol, baseAssetOf, resolveContractSize, notionalToContracts,
   contractsToCoin, requiredMarginCoin, inverseLiquidationPrice,
@@ -95,7 +96,12 @@ export const CoinMOrderPanel = memo(function CoinMOrderPanel({ dense }: { dense?
     return () => { alive = false; };
   }, [cmSymbol]);
 
-  const amt = Number(amount) || 0;
+  // **수를 읽는 일은 서버와 같은 정본이 한다.** 전에는
+  // `Number(amount) || 0` 이었고, 그래서 `'0x10'` 이 16계약이 되어
+  // 본문에 들어갔다 — 서버의 `positionAmountOrNull` 관문은 그 글자를
+  // 막지만, 본문에 이미 평범한 숫자가 있으면 막을 것이 없다 (실행 확인).
+  const amtRead = coinMAmountInput(amount);
+  const amt = amtRead.kind === 'OK' ? amtRead.value : 0;
   const conv = contractUsd != null && unit === 'USD' && amt > 0
     ? notionalToContracts(amt, contractUsd) : null;
   const contracts = unit === 'CONTRACTS' ? Math.floor(amt) : (conv?.contracts ?? 0);
@@ -136,6 +142,10 @@ export const CoinMOrderPanel = memo(function CoinMOrderPanel({ dense }: { dense?
       const chosen = (connections || []).find((c: any) => c.id === connId);
       const sup = marketSupportsExchange((chosen as any)?.exchange_id, 'COINM');
       if (!sup.ok) { setMsg({ ok: false, text: sup.reason }); return; }
+    }
+    // 못 읽은 것을 「0계약」으로 적지 않는다 — 다른 사실이다.
+    if (amtRead.kind !== 'OK' && amtRead.kind !== 'BLANK') {
+      setMsg({ ok: false, text: coinMAmountMessage(amtRead, unit) }); return;
     }
     if (contracts <= 0) { setMsg({ ok: false, text: '계약 수가 0입니다' }); return; }
     if (stopPrice == null) {
@@ -306,6 +316,15 @@ export const CoinMOrderPanel = memo(function CoinMOrderPanel({ dense }: { dense?
               ? `${Math.abs((liq - markPrice) / markPrice * 100).toFixed(2)}%`
               : '—'} 거리입니다. 실제 청산은 이보다 더 가깝습니다.
           </div>
+        </div>
+      )}
+
+      {amtRead.kind !== 'OK' && amtRead.kind !== 'BLANK' && (
+        <div style={{
+          padding: '8px 10px', borderRadius: 7, background: C.warnBg,
+          color: C.warn, fontSize: FS.micro, lineHeight: 1.5,
+        }}>
+          {coinMAmountMessage(amtRead, unit)}
         </div>
       )}
 

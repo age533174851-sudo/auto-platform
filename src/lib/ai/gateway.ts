@@ -86,6 +86,26 @@ export function decideTier(input: EscalationInput): EscalationResult {
 }
 
 // ── 할당량 판정 ──────────────────────────────────────
+
+/**
+ * `ai_usage.credits` 칸 하나를 읽는다. **못 읽으면 `null`** — 0 으로 바꾸지 않는다.
+ *
+ * `Number(null)` · `Number('')` · `Number([])` 가 모두 0 이라 그냥 더하면
+ * 깨진 칸이 "안 썼다"가 되고, `checkQuota` 가 그만큼 한도를 더 남은 것으로
+ * 읽는다. `0` 자체는 확인된 값이므로 받는다 (캐시 적중이 `credits: 0` 이다).
+ *
+ * **칸을 읽는 판정은 여기가 정본이다.** `/api/ai/keys` 도 `runtime.ts` 도
+ * 이것을 쓴다 — 같은 판단을 두 곳에 두면 언젠가 갈린다.
+ */
+export function creditOf(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) && v >= 0 ? v : null;
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (t === '') return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
 export interface QuotaCheck {
   allowed: boolean;
   effectiveTier: AiTier;        // 한도 때문에 낮춰진 실제 계층

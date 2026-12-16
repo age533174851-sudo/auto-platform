@@ -529,12 +529,26 @@ export function runAutotradeEngineTests() {
     eq(snap.downStreak, 0);
   });
 
-  test('★ 값을 안 적으면 3봉이 기본이고, 숫자가 아니면 지어내지 않는다', () => {
+  test('★ 값을 안 적으면 3봉이 기본이고, 적었는데 수가 아니면 멈춘다', () => {
     const closes = [...mono(10).slice().reverse(), 94, 95, 96, 97];   // 3봉 연속 상승
     const snap = buildSnapshot(closes, vols(closes.length));
     eq(snap.upStreak, 3);
     eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up' }), snap).verdict, 'PASS');
-    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 'abc' as any }), snap).verdict, 'PASS');
+    // **적었는데 수로 못 읽은 것은 안 적은 것이 아니다.**
+    //
+    // 이 줄은 예전에 `'abc'` 도 `PASS` 를 기대했다 — 기본 3봉으로 판정해서
+    // 통과한 것이다. 그런데 이 시험의 제목이 막으려던 "지어내지 않는다"가
+    // 바로 그것이다: 사용자가 몇 봉을 원했는지 모르는데 3봉으로 판정하면
+    // **적지 않은 근거로 진입이 열린다.**
+    //
+    // 기준값을 읽는 분기는 이 파일에 8곳이고, 나머지 7곳(RSI·MACD·
+    // Stochastic·ATR 둘·Volume·PriceChange 비교)은 못 읽은 값을
+    // `UNSUPPORTED` 로 멈춘다. 연속봉만 통과시키면 같은 질문에 답이 둘이
+    // 된다 — `CLAUDE.md` 의 "경로가 둘인데 한쪽만 고침"이다.
+    //
+    // 기대를 **느슨한 쪽이 아니라 엄격한 쪽으로** 옮겼다. 안 적은 것
+    // (미전달·빈 문자열·null)은 위 줄처럼 그대로 기본 3봉이다.
+    eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 'abc' as any }), snap).verdict, 'UNSUPPORTED');
     // 0 이나 음수는 "1봉 이상"으로 올려 잡는다 — 조건 없는 통과를 만들지 않는다
     eq(evaluateCondition(cond({ indicator: 'PriceChange', operator: 'streak_up', value: 0 }), snap).expected, '1봉 이상 연속 상승');
   });
@@ -864,6 +878,104 @@ export function runAutotradeEngineTests() {
         eq(a.verdict, b.verdict, `${indicator} ${op}`);
         eq(a.pass, b.pass, `${indicator} ${op}`);
       }
+    }
+  });
+
+
+  // ══ ⑧ 교차 지표가 같은 말을 같은 뜻으로 읽는다 ══
+  //
+  // 이 저장소는 교차에 **두 가지 어휘**를 쓴다. 빌더 드롭다운이 연산자
+  // 15개를 지표 12개에 전부 열어 주므로 둘 다 실제로 저장된다:
+  //
+  //   `golden_cross` / `dead_cross`     — 교차 전용 어휘
+  //   `cross_above`  / `cross_below`    — 일반 교차 어휘
+  //
+  // 기준 SHA `ccd1ea37` 에서 180쌍을 전수 돌려 보면 MACD·Stochastic·
+  // Ichimoku 는 **둘을 같은 뜻으로** 읽는다. 그런데 이름 자체가 교차인
+  // `MA_Cross` 만 `cross_above`·`cross_below` 를 UNSUPPORTED 로 돌려준다 —
+  // 즉 사용자가 그 조합을 고르면 **영원히 걸리지 않는다.**
+  //
+  // 어휘를 새로 만드는 것이 아니다. 이 파일의 다른 분기가 이미 쓰는
+  // 동의어를, 빠진 한 분기에도 같게 적용하는 것이다.
+
+  test('★ 교차 지표 네 개가 cross_above/cross_below 를 골든/데드와 같게 읽는다', () => {
+    const closes = rising();
+    const snap = buildSnapshot(closes, vols(), hiOf(closes), loOf(closes));
+    // 첫 실패에서 멈추면 어느 지표가 갈렸는지 하나만 보인다 — 전부 모은다.
+    const bad: string[] = [];
+    for (const indicator of ['MA_Cross', 'MACD', 'Stochastic', 'Ichimoku'] as const) {
+      for (const [general, cross] of [
+        ['cross_above', 'golden_cross'], ['cross_below', 'dead_cross'],
+      ] as const) {
+        const a = evaluateCondition(cond({ indicator, operator: general as any }), snap);
+        const b = evaluateCondition(cond({ indicator, operator: cross as any }), snap);
+        if (a.verdict !== b.verdict) {
+          bad.push(`${indicator}: ${general} -> ${a.verdict} / ${cross} -> ${b.verdict}`);
+        }
+        if (a.pass !== b.pass) {
+          bad.push(`${indicator}: ${general} pass ${a.pass} / ${cross} pass ${b.pass}`);
+        }
+        // 고른 자리(`signal` 칸)로 넣어도 같아야 한다 — `chosenOperator` 정본
+        const viaSignal = evaluateCondition(cond({ indicator, signal: general }), snap);
+        if (viaSignal.verdict !== b.verdict) {
+          bad.push(`${indicator}: signal 칸 ${general} -> ${viaSignal.verdict} / ${cross} -> ${b.verdict}`);
+        }
+      }
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
+  test('MA 교차의 두 어휘가 상승·하락 및 저장 칸과 관계없이 같은 PAPER 계획을 만든다', () => {
+    for (const closes of [rising(200), falling(200)]) {
+      const bars = closes.map((close, i) => ({
+        openTime: 1_700_000_000_000 + i * 60_000,
+        open: close, high: close * 1.01, low: close * 0.99, close, volume: 1000,
+      }));
+      const snap = buildSnapshot(closes, bars.map(b => b.volume));
+      const golden = snap.ema20! > snap.ema60!;
+      const run = (condition: StrategyCondition, action: 'buy' | 'sell') => {
+        const configured = readBotUserStrategy({ userStrategy: {
+          name: 'MA 교차 저장 경로 회귀', action, conditions: [condition], stopLossPct: 2,
+        } });
+        eq(configured.bad, null);
+        return planEntry({
+          symbol: 'BTCUSDT', regimeStatus: 'ok', regimeReason: '', trend: 'uptrend',
+          view: null, bars, markPrice: bars[bars.length - 1].close,
+          availableUsd: 1000, openCount: 0, signal: 'user-strategy',
+          userStrategy: configured.spec, nowMs: bars[bars.length - 1].openTime + 60_000,
+          cfg: { ...DEFAULT_RUNNER, takeProfitPct: 0 },
+        });
+      };
+      for (const action of ['buy', 'sell'] as const) {
+        for (const [general, canonical, matches] of [
+          ['cross_above', 'golden_cross', golden],
+          ['cross_below', 'dead_cross', !golden],
+        ] as const) {
+          const expected = run(cond({ indicator: 'MA_Cross', signal: canonical }), action);
+          eq(expected.kind, matches ? 'OPEN' : 'NONE');
+          for (const field of ['operator', 'signal'] as const) {
+            const actual = run(cond({ indicator: 'MA_Cross', [field]: general }), action);
+            eq(JSON.stringify(actual), JSON.stringify(expected), `${action}/${general}/${field}`);
+            if (actual.kind === 'OPEN') eq(actual.side, action === 'buy' ? 'LONG' : 'SHORT');
+          }
+        }
+      }
+    }
+  });
+
+  test('교차 어휘를 더해도 "안 골랐다" 관문은 그대로다', () => {
+    const snap = buildSnapshot(rising(), vols());
+    // 연산자를 **아예 안 고른** 것은 여전히 UNSUPPORTED 다. 동의어를
+    // 더한 것이 기본값을 지어내는 쪽으로 번지지 않았다는 확인이다.
+    for (const bare of [{}, { signal: '' }, { operator: '' as any }]) {
+      const r = evaluateCondition(cond({ indicator: 'MA_Cross', ...bare }), snap);
+      eq(r.verdict, 'UNSUPPORTED', JSON.stringify(bare));
+      assert(!!r.note && r.note.includes('골든'), r.note || '(note 없음)');
+    }
+    // 교차와 무관한 연산자는 여전히 미지원이다 (전부 받아 주지 않았다)
+    for (const op of ['streak_up', 'volume_surge', 'volatility_spike', 'breakout_above'] as const) {
+      eq(evaluateCondition(cond({ indicator: 'MA_Cross', operator: op as any }), snap).verdict,
+        'UNSUPPORTED', op);
     }
   });
 

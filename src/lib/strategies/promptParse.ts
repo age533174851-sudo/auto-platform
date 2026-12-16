@@ -49,6 +49,11 @@ import {
   type StrategyTimeframe,
 } from './types';
 
+// 기준값을 수로 읽는 판단은 이 파일에 짓지 않는다 — 그 자리는 하나다.
+// **상대 경로로 부른다.** `scripts/test-strategy-prompt-parse.mjs` 는 이
+// 모듈을 웹팩 없이 그 자리에서 컴파일해 돌린다.
+import { conditionThreshold } from './conditionValue';
+
 export const TIMEFRAMES = Object.keys(TIMEFRAME_LABEL) as StrategyTimeframe[];
 export const INDICATORS = Object.keys(INDICATOR_LABEL) as IndicatorName[];
 export const OPERATORS  = Object.keys(OPERATOR_LABEL)  as Operator[];
@@ -402,8 +407,12 @@ export function reconcileParsed(raw: unknown, prompt: string): ParseResult {
     }
     const cond: StrategyCondition = { indicator: cc.indicator as IndicatorName };
     if (op != null) cond.operator = op as Operator;
-    if (typeof cc.value === 'string') cond.value = cc.value;
-    else if (typeof cc.value === 'number' && Number.isFinite(cc.value)) cond.value = cc.value;
+    // 글자로 온 수도 **수로** 넣는다. 예전에는 문자열을 그대로 두었고,
+    // 평가기는 `typeof value === 'number'` 만 쓰므로 모델이 준 `"70"` 이
+    // 조용히 버려져 `RSI >= 70` 조건이 기본값 30 으로 돌았다 — 경고도
+    // 없었다. 못 읽은 값은 비우고 그것을 경고에 적는다.
+    const threshold = conditionThreshold(cc.value);
+    if (threshold != null) cond.value = threshold;
     else if (cc.value != null) warnings.push(`모델이 준 ${String(cc.indicator)} 기준값 "${String(cc.value)}"을 읽을 수 없어 비웠습니다`);
     const period = finitePositive(cc.period);
     if (period != null) cond.period = period;

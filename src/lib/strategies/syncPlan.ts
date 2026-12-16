@@ -179,8 +179,14 @@ export function syncPlan(input: SyncInput | null | undefined): SyncPlan {
 
   for (const [id, pair] of byId) {
     const l = pair.l, r = pair.r;
-    const lt = ms(l?.updatedAt ?? l?.updated_at);
-    const rt = ms(r?.updatedAt ?? r?.updated_at);
+    // ★ **자리로 넣은 0 을 시각으로 읽지 않는다.** `fromRow` 는 못 읽은
+    //   시각을 `0` 으로 두고 `updatedAtReadable: false` 를 같이 남긴다
+    //   (칸의 타입이 `number` 라서 모양을 못 바꾼다). 그 깃발을 여기서
+    //   보지 않으면 `ms(0)` 이 `0` 이라는 **사실**로 통과해서,
+    //   "마지막 동기화 이후 바뀐 적 없음"으로 읽히고 한쪽이 조용히 이긴다.
+    //   `listVerdict` 는 이 깃발을 이미 본다 — 판정기도 봐야 한다.
+    const lt = updatedAtUnreadable(l) ? null : ms(l?.updatedAt ?? l?.updated_at);
+    const rt = updatedAtUnreadable(r) ? null : ms(r?.updatedAt ?? r?.updated_at);
     const name = String(l?.name ?? r?.name ?? id);
     const base = { id, name, localUpdatedAt: lt, remoteUpdatedAt: rt };
 
@@ -374,4 +380,134 @@ export function fromRow(row: any): UserStrategy | null {
 export function updatedAtUnreadable(s: any): boolean {
   if (s?.updatedAtReadable === false) return true;
   return ms(s?.updatedAt ?? s?.updated_at) === null;
+}
+
+// ── 서버 줄 ↔ 브라우저 전략 (정본 하나) ───────────────────
+
+/**
+ * `ms` 가 읽은 밀리초를 DB 에 적을 수 있는 문자열로.
+ *
+ * **`new Date(t).toISOString()` 은 범위를 벗어나면 던진다.** `ms` 는
+ * 유한하기만 하면 통과시키므로 `1e300` 이 여기까지 온다. 실측:
+ *
+ *   8.64e15     → '+275760-09-13T00:00:00.000Z'
+ *   8.64e15 + 1 → **RangeError**
+ *   1e300       → **RangeError**
+ *
+ * 던지면 그 줄 하나 때문에 **batch 전체가 500** 이 된다. 그래서 던지지
+ * 않고 `null` 로 답한다 — 부르는 쪽이 "못 적는다"를 보고 거절한다.
+ */
+function isoOf(t: number | null): string | null {
+  if (t === null || !Number.isFinite(t) || Math.abs(t) > 8.64e15) return null;
+  try { return new Date(t).toISOString(); } catch { return null; }
+}
+
+/**
+ * 서버 줄 하나를 **동기화 라우트가 돌려주는 모양**으로.
+ *
+ * ★ **왜 이 함수가 여기 있는가 — 같은 판정이 두 곳에 있었다.**
+ *
+ * `api/strategies/sync/route.ts` 가 제 사본 `rowToStrategy` 를 들고 있었고,
+ * 그 사본만 시각을 이렇게 읽었다:
+ *
+ *     updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : Date.now()
+ *
+ * 2026-12-09 실측 (라우트 모듈을 그대로 돌린 값):
+ *
+ *   updated_at: undefined · null · '' · NaN  → **updatedAt = 지금**
+ *   updated_at: true                         → updatedAt = 1
+ *   updated_at: '   ' · 'not-a-date' · '2026-13-45' · {} · [] · Infinity
+ *                                            → updatedAt = NaN → JSON 으로 **null**
+ *   그리고 `updatedAtReadable` 깃발은 **11/11 전부 없었다**
+ *
+ * 첫 줄이 가장 비싸다. **"지금"은 언제나 마지막 동기화보다 뒤이므로**
+ * `syncPlan` 이 그 줄을 `remoteChanged` 로 읽고 `DOWNLOAD` 를 고른다 —
+ * 시각을 못 읽은 서버 줄이 **이 브라우저의 수정을 조용히 덮는다.**
+ * 충돌로도 안 뜬다. 그리고 깃발이 없으니 `updatedAtUnreadable` 도
+ * 못 잡아서 `listVerdict` 의 "수정 시각을 읽지 못한 전략 N개" 경고가
+ * 뜨지 않는다.
+ *
+ * 그래서 사본을 고치지 않고 **없앤다.** 판정은 `fromRow` 하나다.
+ */
+export function rowToStrategy(row: any): StrategyWithTimeRead | null {
+  const canon = fromRow(row);
+  if (!canon) return null;
+  const r = row as Record<string, any>;
+  return {
+    ...canon,
+    id: canon.id,
+    name: canon.name,
+    asset: String(r.asset ?? ''),
+    market: r.market || 'crypto',
+    timeframe: r.timeframe || '1h',
+    mode: r.mode || 'paper',
+    action: r.action || 'buy',
+    conditions: Array.isArray(r.conditions) ? r.conditions : [],
+    order: r.order_spec || { type: 'market', amount: 0, currency: 'KRW' },
+    risk: r.risk || { takeProfitPct: 0, stopLossPct: 0 },
+    enabled: canon.enabled,
+    source: r.source || 'manual',
+    prompt: r.prompt || undefined,
+    // 시각·깃발은 `fromRow` 가 정한 것을 그대로 쓴다
+  } as StrategyWithTimeRead;
+}
+
+/**
+ * 브라우저 전략 하나를 **DB 줄 모양**으로.
+ *
+ * ★ **못 읽은 시각으로는 줄을 만들지 않는다.** 라우트의 사본은 이랬다:
+ *
+ *     updated_at: new Date(s.updatedAt).toISOString()
+ *
+ * 2026-12-09 실측 (라우트 모듈을 그대로 돌린 값):
+ *
+ *   updatedAt: undefined · 'not-a-date' · {} · NaN → **RangeError 로 던진다.**
+ *     `push` 는 try 로 감싸지 않아서, 전략 **하나** 때문에 최대 50개
+ *     batch 전체가 설명 없는 500 이 된다
+ *   updatedAt: null → **'1970-01-01T00:00:00.000Z' 가 DB 에 적힌다.**
+ *     한 번 그렇게 적히면 그 전략은 이후 **모든 충돌에서 진다**
+ *
+ * 둘 다 "모르는 것을 그럴듯한 값으로 적는" 쪽이다. 여기서는 **적지 않고
+ * 이유를 돌려준다** — 조용히 빼면 사용자는 저장된 줄 안다.
+ */
+export function toRow(s: any, uid: string): { row: Record<string, unknown> } | { bad: string } {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) {
+    return { bad: '전략의 모양이 올바르지 않습니다' };
+  }
+  const id = String(s.id ?? '');
+  if (!id) return { bad: 'id 가 없는 전략이 있습니다' };
+  const who = String(s.name ?? id);
+
+  const createdAt = isoOf(ms(s.createdAt ?? s.created_at));
+  const updatedAt = isoOf(ms(s.updatedAt ?? s.updated_at));
+  if (createdAt === null || updatedAt === null) {
+    const which = [createdAt === null ? '생성' : null, updatedAt === null ? '수정' : null]
+      .filter(Boolean).join('·');
+    return { bad: `'${who}' 의 ${which} 시각을 읽지 못했습니다` };
+  }
+
+  return {
+    row: {
+      id,
+      user_id: uid,
+      name: s.name,
+      asset: s.asset,
+      market: s.market,
+      timeframe: s.timeframe,
+      mode: s.mode,
+      action: s.action,
+      conditions: s.conditions,
+      order_spec: s.order,
+      risk: s.risk,
+      // ★ 읽기와 달리 **쓰기는 느슨한 쪽을 그대로 둔다.** `fromRow` 가
+      //   `=== true` 인 것은 "안 켠 전략이 돌면 안 된다"는 쪽이고, 여기서
+      //   `=== true` 로 조이면 `'true'`·`1` 로 저장된 켜진 봇을 DB 에
+      //   **false 로 적어 꺼 버린다.** 사용자가 켠 것을 내가 끄지 않는다.
+      enabled: !!s.enabled,
+      source: s.source || 'manual',
+      prompt: s.prompt || null,
+      created_at: createdAt,
+      updated_at: updatedAt,
+    },
+  };
 }

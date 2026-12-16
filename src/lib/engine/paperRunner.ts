@@ -203,6 +203,15 @@ export interface OwnLeverageCap {
   unreadable: boolean;
   /** 봇 배율이 전략 상한을 넘는가. 상한을 모르면 `null` */
   exceeds: boolean | null;
+  /**
+   * 증거금 상한에 **실제로 쓸** 배율 = `min(봇 배율, 전략 상한)`.
+   *
+   * 전략 상한이 봇 배율보다 **높으면 올리지 않는다** — 그러면 운영이
+   * 정한 설정이 전략 한 줄로 느슨해진다. 봇 배율을 못 읽으면 `null`
+   * 이고, 호출부는 지금까지 쓰던 값을 그대로 쓴다(0 으로 떨어뜨리지
+   * 않는다 — 수량 0 은 "위험이 없다"가 아니라 "주문이 없다"다).
+   */
+  effective: number | null;
   /** 사유에 덧붙일 문장. 덧붙일 것이 없으면 빈 문자열 */
   note: string;
 }
@@ -211,7 +220,10 @@ export function ownLeverageCap(
   spec: UserStrategySignalSpec | null | undefined,
   botLeverage: unknown,
 ): OwnLeverageCap {
-  const none: OwnLeverageCap = { declared: null, unreadable: false, exceeds: null, note: '' };
+  const bot = posNum(botLeverage);
+  const none: OwnLeverageCap = {
+    declared: null, unreadable: false, exceeds: null, effective: bot, note: '',
+  };
   if (spec == null || typeof spec !== 'object') return none;
 
   const raw = (spec as Record<string, unknown>).maxLeverage
@@ -220,24 +232,28 @@ export function ownLeverageCap(
   if (raw === undefined || raw === null) return none;
 
   const declared = posNum(raw);
-  const bot = posNum(botLeverage);
   if (declared == null) {
-    return { declared: null, unreadable: true, exceeds: null,
+    // 쓰레기가 적혀 있다. **그 값으로 묶지 않는다** — 못 읽은 상한을
+    // 0·무한으로 바꿔 쓰면 사용자가 적은 것과 다른 상한이 된다.
+    // 그래서 봇 배율을 그대로 쓰고, 지켰다고 적지 않는다.
+    return { declared: null, unreadable: true, exceeds: null, effective: bot,
       note: bot == null
         ? ' · 전략에 적은 최대 배율을 읽지 못했습니다 — 상한을 지켰다고 적지 않습니다'
         : ` · 전략에 적은 최대 배율을 읽지 못했습니다 — 봇 배율 ${bot}배로 돕니다.`
           + ' 상한을 지켰다고 적지 않습니다' };
   }
   if (bot == null) {
-    return { declared, unreadable: false, exceeds: null,
+    return { declared, unreadable: false, exceeds: null, effective: null,
       note: ` · 봇 배율을 읽지 못해 전략 상한 ${declared}배와 맞는지 확인하지 못했습니다` };
   }
   if (bot > declared) {
-    return { declared, unreadable: false, exceeds: true,
-      note: ` · ⚠ 전략에 적은 최대 ${declared}배보다 봇 배율 ${bot}배가 높습니다`
-          + ' — 이 회차는 봇 배율로 돕니다' };
+    // **사용자가 적은 상한을 지킨다.** 봇 배율이 더 높아도 그 상한으로 묶는다.
+    return { declared, unreadable: false, exceeds: true, effective: declared,
+      note: ` · 전략에 적은 최대 ${declared}배로 증거금을 묶었습니다`
+          + ` (봇 배율 ${bot}배보다 낮습니다)` };
   }
-  return { declared, unreadable: false, exceeds: false, note: '' };
+  // 전략 상한이 봇 배율과 같거나 더 높다 — 올리지 않고 봇 배율을 쓴다.
+  return { declared, unreadable: false, exceeds: false, effective: bot, note: '' };
 }
 
 /** 배율로 쓸 수 있는 양수인가. `Number('')`·`Number([])` 가 0 이라 직접 본다 */
@@ -291,7 +307,13 @@ export function planEntry(i: EntryInput): RunnerAction {
   let qty = riskUsd / stopDist;
 
   // 증거금 상한도 지킨다. 위험 기준 수량이 잔고로 감당 못 할 만큼 크면 줄인다.
-  const maxQtyByMargin = (Number(avail) * cfg.leverage) / price;
+  //
+  // 배율은 **사용자가 적은 상한과 봇 설정 중 더 엄격한 쪽**이다
+  // (`ownLeverageCap`). 전에는 봇 설정만 써서, 「최대 2배」로 만든
+  // 전략이 봇 배율 5배로 돌아도 사용자는 그 사실을 알 수 없었다.
+  const cap = ownLeverageCap(i.userStrategy, cfg.leverage);
+  const marginLeverage = cap.effective ?? cfg.leverage;
+  const maxQtyByMargin = (Number(avail) * marginLeverage) / price;
   if (qty > maxQtyByMargin) qty = maxQtyByMargin;
 
   qty = Number(qty.toFixed(6));
@@ -315,7 +337,7 @@ export function planEntry(i: EntryInput): RunnerAction {
     ...(sig.signalDay != null ? { signalDay: sig.signalDay } : {}),
     reason: `${sig.reason} (위험 ${cfg.riskPctPerTrade}% · 손절 ${sig.stopPrice == null
       ? cfg.stopPct : +(stopDist / price * 100).toFixed(2)}%)`
-      + ownLeverageCap(i.userStrategy, cfg.leverage).note,
+      + cap.note,
   };
 }
 

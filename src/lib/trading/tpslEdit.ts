@@ -20,6 +20,8 @@
 //   · 양의 유한수                               → 그 값으로
 //   · **그 밖의 모든 것**                       → **거부한다.** 무시하지 않는다
 
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
+
 /** 화면 입력 한 칸 → 본문에 실을 값 */
 type ClientField =
   | { kind: 'KEEP' }
@@ -29,9 +31,10 @@ type ClientField =
 function clientFieldOf(raw: string | null | undefined): ClientField {
   const s = String(raw ?? '').trim();
   if (s === '') return { kind: 'KEEP' };
-  const n = Number(s);
-  // `Number('1e999')`는 Infinity다. JSON에서 그것도 null이 된다.
-  if (Number.isFinite(n) && n > 0) return { kind: 'SET', price: n };
+  // Validate before JSON erases the original spelling. The server cannot
+  // reject '0x10' once the client has converted it to the ordinary number 16.
+  const n = tpslPriceOrNull(s);
+  if (n !== null) return { kind: 'SET', price: n };
   return { kind: 'INVALID', raw: s };
 }
 
@@ -99,8 +102,11 @@ export function readTpslEditValue(v: unknown): TpslEditValue {
   if (v === null || v === '') return { kind: 'CLEAR' };
   // `Number(true) === 1` · `Number([]) === 0` — 숫자·문자 말고는 받지 않는다.
   if (typeof v !== 'number' && typeof v !== 'string') return { kind: 'INVALID' };
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? { kind: 'SET', price: n } : { kind: 'INVALID' };
+  // 수로 읽는 일은 **아래 `tpslPriceOrNull` 한 곳**이 한다. 이 자리에
+  // `Number(v)` 를 따로 쓰고 있었고, 그래서 아래 함수와 같은 규칙이라고
+  // 적어 둔 것이 실제로는 두 벌이었다.
+  const price = tpslPriceOrNull(v);
+  return price !== null ? { kind: 'SET', price } : { kind: 'INVALID' };
 }
 
 // ══════════════ 방향을 무엇에 대고 보는가 ══════════════
@@ -122,12 +128,27 @@ export function readTpslEditValue(v: unknown): TpslEditValue {
 // 본문 칸에 쓰는 것과 **같은 규칙**을 여기서도 쓴다 — 규칙이 칸마다 다르면
 // 언젠가 갈린다.
 
-/** 가격 칸 하나. 양의 유한수만. 참/거짓·빈칸·문자는 `null` */
+/**
+ * 가격 칸 하나. **양의 유한수만.** 참/거짓·빈칸·문자는 `null`.
+ *
+ * 수로 읽는 규칙은 `positionAmountOrNull` **정본 하나**를 쓴다. 예전에는
+ * 이 자리가 `Number(v)` 였고, `Number` 는 진법 표기를 수로 돌려준다.
+ * 그래서 같은 「가격」질문에 이 파일과 `barPrice`(`trading/candleSeries.ts`)
+ * 가 다르게 답했다 — main 9568d19a 에서 `/api/paper/modify` 를 직접 돌려
+ * 잰 값 (LONG · 진입가 100):
+ *
+ *   `stopLoss: '16'`      → 200 · 저장된 stop_loss 16   ← 사용자가 적은 값
+ *   `stopLoss: '0x10'`    → 200 · 저장된 stop_loss 16   ← 적지 않은 값이 손절가가 된다
+ *   `stopLoss: '0b10000'` → 200 · 저장된 stop_loss 16
+ *   `stopLoss: '0o20'`    → 200 · 저장된 stop_loss 16
+ *   (같은 `'0x10'` 을 `barPrice` 는 `null` 로 거부한다)
+ *
+ * 정상 입력은 그대로다 — `16` · `'16'` · `'16.5'` · `'1.6e1'` · `' 16 '`.
+ * 0 과 음수도 그대로 거절한다: 가격이 아니라 못 읽은 것이다.
+ */
 export function tpslPriceOrNull(v: unknown): number | null {
-  if (typeof v !== 'number' && typeof v !== 'string') return null;
-  if (typeof v === 'string' && v.trim() === '') return null;
-  const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? n : null;
+  const n = positionAmountOrNull(v);
+  return n !== null && n > 0 ? n : null;
 }
 
 export type TpslReference =

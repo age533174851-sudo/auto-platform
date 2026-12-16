@@ -22,6 +22,7 @@ import {
 } from '@/lib/markets/coinM';
 import { tagSignalId } from '@/lib/markets/marketType';
 import { tagStrategy } from '@/lib/strategies/ledger';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -56,8 +57,52 @@ export async function POST(req: NextRequest) {
 
   const side = String(body.side || '').toUpperCase() as 'BUY' | 'SELL';
   const type = String(body.type || 'MARKET').toUpperCase() as 'MARKET' | 'LIMIT';
-  const leverage = Number(body.leverage ?? 1);
-  const price = body.price != null ? Number(body.price) : null;
+  // 본문 수는 **정본 하나**로 읽는다(`positionAmountOrNull`). `Number()`는
+  // boolean과 한 칸 배열을 수로 바꾸므로, 수가 아닌 것이 **값으로 둔갑해서**
+  // 관문을 지나간다. 이 라우트에서 실제로 돌려 본 결과(계약 1 = 100 USD):
+  //
+  //   contracts: true  → 1계약 실주문    ·  contracts: [5]    → 5계약
+  //   contracts: '1e3' → 1000계약        ·  notionalUsd: [10000] → 100계약
+  //   leverage: true   → **거래소 배율이 1x로 설정됨**
+  //   leverage: [50]   → 50x            ·  leverage: '1e2'   → 100x
+  //   stopLossPct: true→ 손절 1%(49500) ·  stopPrice: true    → 손절가 $1
+  //   LIMIT price: true→ 지정가 $1      ·  LIMIT price 미전달 → 가격 없는 LIMIT
+  //
+  // `'abc'`는 원래도 막혔다 — NaN은 아래 검사들이 잡는다. 막지 못한 것은
+  // **수로 바뀌어 버리는 값들**뿐이다. 배율을 1로 대신 넣는 것은 조용히
+  // 낮추는 것이고, 그건 사용자가 고른 배율이 아니다.
+  const leverage = body.leverage != null ? positionAmountOrNull(body.leverage) : 1;
+  if (leverage == null) {
+    return NextResponse.json({
+      error: 'leverage_unreadable',
+      message: '레버리지를 수로 읽지 못했습니다 — 1배로 대신 설정하지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+  // **이 주문이 실제로 쓰는 칸만 본다.**
+  //
+  // `price`는 지정가에서만 거래소로 나간다(아래 `placeCoinMOrder`는
+  // `type === 'LIMIT' ? price : undefined`를 넘긴다). 시장가에 낡은 가격이
+  // 같이 실려 와도 **그것 때문에 유효한 주문을 막지 않는다.**
+  //
+  // 처음 이 관문을 넣을 때는 시장가의 `price: true`도 거절했다. 쓰지도 않는
+  // 칸으로 멀쩡한 주문을 막는 것이고, 같은 모양을 이 저장소에서 두 번
+  // 고쳤다(#1029 현물 실행기 · #1030 현물 라우트 명목가). 그리고 그 관문은
+  // 자기 안에서도 갈려 있었다 — 시장가의 `price: 0`은 통과했다.
+  const usesPrice = type === 'LIMIT';
+  const price = usesPrice && body.price != null ? positionAmountOrNull(body.price) : null;
+  if (usesPrice && body.price != null && price == null) {
+    return NextResponse.json({
+      error: 'price_unreadable',
+      message: '지정가를 수로 읽지 못했습니다 — 1로 대신 내지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+  // 지정가인데 가격이 없으면 가격 없는 LIMIT이 거래소로 나간다.
+  if (usesPrice && !(price != null && price > 0)) {
+    return NextResponse.json({
+      error: 'price_required',
+      message: '지정가 주문인데 가격이 없습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
 
   // ── 연결 ──
   const { data: conn } = await (sb.from('exchange_connections') as any)
@@ -111,9 +156,25 @@ export async function POST(req: NextRequest) {
   let conversionNote: string | null = null;
 
   if (body.contracts != null) {
-    contracts = Number(body.contracts);
+    const n = positionAmountOrNull(body.contracts);
+    if (n == null) {
+      return NextResponse.json({
+        error: 'contracts_unreadable',
+        message: '계약 수를 수로 읽지 못했습니다 — 1계약으로 대신 내지 않습니다',
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+    contracts = n;
   } else if (body.notionalUsd != null) {
-    const c = notionalToContracts(Number(body.notionalUsd), spec.contractUsd);
+    const nUsd = positionAmountOrNull(body.notionalUsd);
+    // 못 읽은 것을 1 USD로 넘기면 "1 USD로는 한 계약도 살 수 없습니다"라는
+    // **지어낸 사유**가 나간다. 사용자는 1 USD를 보낸 적이 없다.
+    if (nUsd == null) {
+      return NextResponse.json({
+        error: 'notional_unreadable',
+        message: '명목가를 수로 읽지 못했습니다 — 금액을 지어내지 않습니다',
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+    const c = notionalToContracts(nUsd, spec.contractUsd);
     if (!c.ok) {
       return NextResponse.json({ error: 'notional_too_small', message: c.reason }, { status: 400 });
     }
@@ -149,9 +210,25 @@ export async function POST(req: NextRequest) {
   // (코인 수량이 아니다) — 마크가에서 계산한다. 마크가를 모르면 손절가를
   // 만들지 않는다. 추측한 기준가로 손절을 적으면 실제와 다른 값이 걸린다.
   const markPrice = await dapi.getCoinMMarkPrice(symbol, testnet);
-  const slPct = Number(body.stopLossPct);
+  // 보냈는데 못 읽은 퍼센트로 손절을 만들지 않는다 — `true`가 1%가 되면
+  // 사용자가 적지 않은 손절 폭이 걸린다.
+  //
+  // 퍼센트도 **쓰는 때만** 본다: 아래 `stopPrice` 계산은 `body.stopPrice`가
+  // 있으면 그것을 쓰고 퍼센트를 읽지 않는다. 가격을 직접 준 주문을 낡은
+  // 퍼센트 때문에 막지 않는다.
+  const usesPct = body.stopPrice == null;
+  const slPct = usesPct && body.stopLossPct != null
+    ? (positionAmountOrNull(body.stopLossPct) ?? NaN) : NaN;
+  if (usesPct && body.stopLossPct != null && !Number.isFinite(slPct)) {
+    return NextResponse.json({
+      error: 'stop_pct_unreadable',
+      message: '손절 퍼센트를 수로 읽지 못했습니다 — 1%로 대신 걸지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+  // 손절가도 같다. 못 읽으면 null로 두고, 아래 coinMStopPlan이 거부한다 —
+  // $1 손절은 **영원히 발동하지 않는 손절**이고 화면에는 '손절 걸림'으로 보인다.
   const stopPrice = body.stopPrice != null
-    ? Number(body.stopPrice)
+    ? positionAmountOrNull(body.stopPrice)
     : (markPrice != null && Number.isFinite(slPct) && slPct > 0
         ? (side === 'BUY' ? markPrice * (1 - slPct / 100) : markPrice * (1 + slPct / 100))
         : null);

@@ -59,8 +59,15 @@ export default function AutoTradeEngine() {
         if (!guard.pass) {
           // 한도 도달이면 전략 모두 비활성화
           if (guard.shouldDisable) {
-            await autoDisableAllStrategies(guard.reason || '리스크 한도 도달');
-            // 비활성화 로그
+            const stopped = await autoDisableAllStrategies(guard.reason || '리스크 한도 도달');
+            const stopFailed = stopped.listReadFailed || stopped.failed.length > 0
+              || stopped.disabled !== stopped.attempted;
+            // 브라우저 알림 권한과 무관하게 실제 저장 결과를 남긴다.
+            const stopReason = stopFailed
+              ? `자동매매 정지 미완료: ${stopped.note || `${stopped.disabled}/${stopped.attempted}개 비활성화 확인`}`
+              : stopped.attempted > 0
+                ? `자동매매 전체 정지: ${guard.reason}`
+                : `리스크 한도로 신규 진입 차단: ${guard.reason}`;
             saveLog({
               id:           `log-${Date.now()}-guard`,
               strategyId:   'risk-guard',
@@ -68,14 +75,14 @@ export default function AutoTradeEngine() {
               asset:        '-',
               timeframe:    '-' as any,
               action:       'buy',
-              status:       'blocked',
+              status:       stopFailed ? 'error' : 'blocked',
               at:           Date.now(),
               mode:         'paper',
               conditionsAll:  0,
               conditionsPass: 0,
               conditionDetails: [],
               indicators:    {},
-              reason:        `자동매매 전체 정지: ${guard.reason}`,
+              reason:        stopReason,
             });
           }
           // 쿨다운이면 그냥 이번 tick 스킵 (다음 tick에서 다시 시도)

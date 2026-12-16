@@ -15,6 +15,7 @@ import {
   providerAvailability, availabilityMessage, READINESS_LABEL,
 } from './routing';
 import { priceOf } from './pricing';
+import { gateAiRequest, getUsedCredits } from './runtime';
 
 const envOf = (o: Record<string, string>) => (k: string) => o[k];
 
@@ -174,5 +175,77 @@ export function runRoutingTests() {
     const a = providerAvailability(resolveRoute('openai', env), false);
     eq(a.directBlocksRelay, false);
     eq(a.note, '');
+  });
+
+  // ── AI 비용 관문: 사용량을 못 읽은 날 ──
+  // 못 읽은 사용량을 0으로 적으면 할당량이 비어 보여 그대로 호출된다.
+  // 모르는 것은 통과가 아니다 — 부르지 않는다.
+  const usageSb = (data: any, error: any = null) => ({
+    from: () => ({
+      select: () => ({ eq: () => ({ eq: () => ({ eq: () => ({ data, error }) }) }) }),
+      insert: async () => ({}),
+      upsert: async () => ({}),
+    }),
+    rpc: async () => ({}),
+  });
+  // L2_PREMIUM 으로 올라가야 할당량 경로에 닿는다 (L0 는 즉시 반환한다)
+  const PREMIUM_CTX = { userId: 'u1', plan: 'free' as const, subject: 'BTC', escalation: { kind: 'news', newsImportance: 95 } as any };
+
+  test('★ 사용량 조회가 error 면 합계를 0 이 아니라 null 로 돌려준다', async () => {
+    eq(await getUsedCredits(usageSb(null, { message: 'boom' }), 'u1'), null);
+  });
+
+  test('★ 깨진 credits 칸이 한 줄이라도 있으면 합계는 null', async () => {
+    const junk = ['abc', '', ' ', null, undefined, NaN, Infinity, -1, true, {}, []];
+    for (const v of junk) {
+      eq(await getUsedCredits(usageSb([{ credits: v }]), 'u1'), null, `${JSON.stringify(v)} 를 숫자로 읽었다`);
+    }
+    // 정상 줄과 섞여 있어도 합계를 단정하지 않는다
+    eq(await getUsedCredits(usageSb([{ credits: 3 }, { credits: 'abc' }]), 'u1'), null);
+  });
+
+  test('읽을 수 있으면 지금까지처럼 합계를 낸다', async () => {
+    eq(await getUsedCredits(usageSb([]), 'u1'), 0);
+    eq(await getUsedCredits(usageSb([{ credits: 1 }, { credits: 2 }]), 'u1'), 3);
+    eq(await getUsedCredits(usageSb([{ credits: '2' }]), 'u1'), 2);
+    eq(await getUsedCredits(usageSb([{ credits: 0 }]), 'u1'), 0);
+  });
+
+  test('목록이 배열이 아니거나 조회가 터지면 null', async () => {
+    eq(await getUsedCredits(usageSb(null), 'u1'), null);
+    eq(await getUsedCredits(usageSb({ credits: 1 } as any), 'u1'), null);
+    const boom = { from: () => { throw new Error('boom'); }, rpc: async () => ({}) };
+    eq(await getUsedCredits(boom as any, 'u1'), null);
+  });
+
+  test('★ 사용량을 못 읽으면 AI 를 부르지 않는다 (fail-closed)', async () => {
+    const d = await gateAiRequest(usageSb(null, { message: 'boom' }), PREMIUM_CTX);
+    eq(d.proceed, false, 'proceed 가 true 면 모르는 채로 돈을 쓴다');
+    // -1 은 이 저장소에서 「무제한」이다 — 모르는 것을 무제한으로 적지 않는다
+    eq(d.creditsRemaining, null);
+    assert(String(d.reason).includes('확인하지 못'), `사유: ${d.reason}`);
+    assert(!String(d.userMessage || '').includes('잔여'), `안내에 잔여를 적었다: ${d.userMessage}`);
+  });
+
+  test('★ 깨진 칸 하나로도 막힌다', async () => {
+    const d = await gateAiRequest(usageSb([{ credits: 'abc' }]), PREMIUM_CTX);
+    eq(d.proceed, false);
+    eq(d.creditsRemaining, null);
+  });
+
+  test('읽을 수 있는 날의 동작은 바뀌지 않는다', async () => {
+    const d = await gateAiRequest(usageSb([{ credits: 1 }]), PREMIUM_CTX);
+    eq(d.proceed, true);
+    eq(typeof d.creditsRemaining, 'number');
+    assert(!String(d.reason).includes('확인하지 못'), `사유: ${d.reason}`);
+  });
+
+  test('AI 를 아예 안 부르는 회차는 사용량을 조회하지도 않는다', async () => {
+    let touched = false;
+    const spy = { from: () => { touched = true; throw new Error('조회하면 안 된다'); }, rpc: async () => ({}) };
+    const d = await gateAiRequest(spy as any, { ...PREMIUM_CTX, escalation: { kind: 'news', newsImportance: 10 } as any });
+    eq(d.tier, 'L0_RULES');
+    eq(d.proceed, false);
+    eq(touched, false);
   });
 }

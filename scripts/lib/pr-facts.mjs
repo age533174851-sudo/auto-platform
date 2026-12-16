@@ -30,6 +30,8 @@
 // 미해결 리뷰를 무시하고 통과시킨다. 판정기는 null을 받으면 막는다 —
 // 그게 맞는 결과다 (`CLAUDE.md`: UNKNOWN을 0으로 적지 않는다).
 
+import { workflowRunFacts } from './workflow-run-facts.mjs';
+
 /**
  * 리뷰 스레드 응답 → 미해결 개수. **모르면 null.**
  *
@@ -154,9 +156,31 @@ export async function headContainsBase({ api, repo, baseSha, headSha, log = () =
 /**
  * API 응답들 → `PrFacts`. **순수 함수다** (그래서 테스트가 붙는다).
  *
- * `runs`를 읽지 못했으면 검사 목록을 빈 배열로 둔다. 그러면 판정기가
- * `CHECKS_MISSING`으로 막는다 — '검사를 못 읽었다'와 '검사가 없다'는
- * 둘 다 "통과를 확인하지 못했다"이고, 결과가 같아야 맞다.
+ * ★ 여기에 "`runs`를 읽지 못했으면 빈 배열로 둔다. 그러면 판정기가
+ *   `CHECKS_MISSING`으로 막는다"고 적혀 있었다. **`checks`에는 맞고
+ *   `statuses`에는 틀렸다.** 판정기에는 필수 *검사* 이름 요구
+ *   (`REQUIRED_CHECKS = ['verify']`)가 있어서 빈 검사 목록은 걸리지만,
+ *   **필수 *상태* 요구는 없다.** 그래서 상태를 못 읽어 빈 목록이 되면
+ *   실패·대기 중인 커밋 상태가 그냥 사라진다.
+ *
+ *   실제 `buildFacts` + 실제 판정기로 돌려서 얻은 값 (검사는 `verify`
+ *   초록, GitHub 쪽에는 `vercel/deploy(failure)` 가 그대로 있는 상황):
+ *
+ *     ① 상태 조회 성공            statuses=[{vercel/deploy, failure}]
+ *                                 merge=false  CHECKS_FAILED
+ *     ② 상태 조회 실패 (HTTP 502) statuses=[]
+ *                                 **merge=true  OK**
+ *                                 "모든 조건을 만족합니다 — squash로 합칩니다"
+ *
+ *   502 하나가 `CHECKS_FAILED` 를 `OK` 로 바꾼다. 저장소 절대 규칙
+ *   ("검사 실패 상태에서의 강제 머지 기능은 만들지 않는다")이 기능이
+ *   아니라 사고로 성립한다.
+ *
+ * 그래서 **못 읽은 것은 `null`** 이다 — 이 파일이 리뷰·base 비교에 이미
+ * 쓰는 규칙 그대로다(머리말: "0으로 두면 미해결 리뷰를 무시하고
+ * 통과시킨다"). 판정기가 `null` 을 받으면 `CHECKS_UNREADABLE` 로 막는다.
+ * 빈 배열은 여전히 "읽었고 비어 있다"는 뜻이고 그쪽은 `CHECKS_MISSING`
+ * 이다 — 두 뜻을 섞지 않는다.
  */
 export function buildFacts({ pr, runs, statuses, review, contains, baseSha }) {
   if (!pr || typeof pr !== 'object') throw new Error('buildFacts: pr이 없습니다');
@@ -174,12 +198,17 @@ export function buildFacts({ pr, runs, statuses, review, contains, baseSha }) {
     headContainsBase: contains,
     mergeable: pr.mergeable,
     mergeableState: pr.mergeable_state || 'unknown',
-    checks: (runs?.ok ? (runs.body?.check_runs || []) : []).map(c => ({
-      name: c.name, status: c.status, conclusion: c.conclusion, headSha: c.head_sha,
-    })),
-    statuses: (statuses?.ok ? (statuses.body?.statuses || []) : []).map(s => ({
-      context: s.context, state: s.state,
-    })),
+    // 못 읽었으면 null. 빈 배열("읽었고 비어 있다")과 섞지 않는다.
+    checks: runs?.ok
+      ? (runs.body?.check_runs || []).map(c => ({
+          name: c.name, status: c.status, conclusion: c.conclusion, headSha: c.head_sha,
+        }))
+      : null,
+    statuses: statuses?.ok
+      ? (statuses.body?.statuses || []).map(s => ({
+          context: s.context, state: s.state,
+        }))
+      : null,
     unresolvedThreads: review?.unresolvedThreads ?? null,
     changesRequested: review?.changesRequested ?? null,
   };
@@ -316,7 +345,8 @@ export async function baseTip({ api, repo, ref, log = () => {} }) {
 }
 
 /** 한 PR의 사실을 전부 모은다. 상세 조회 실패면 null. */
-export async function gatherFacts({ api, graphql, repo, owner, name, number, log = () => {}, sleep }) {
+export async function gatherFacts({ api, graphql, repo, owner, name, number, log = () => {}, sleep,
+  selfRunId = process.env.GITHUB_RUN_ID || null }) {
   const detail = await prDetail({ api, repo, number, log, sleep });
   if (!detail?.ok) {
     log(`#${number} 상세 조회 실패 HTTP ${detail?.status}`);
@@ -329,13 +359,19 @@ export async function gatherFacts({ api, graphql, repo, owner, name, number, log
   // 낡은 값과 비교하면 뒤처진 PR이 `ahead`로 통과한다 (`baseTip` 설명 참고).
   const tip = await baseTip({ api, repo, ref: pr.base?.ref, log });
 
-  const [runs, statuses, review, contains] = await Promise.all([
+  const [runs, statuses, review, contains, workflows] = await Promise.all([
     api(`/repos/${repo}/commits/${headSha}/check-runs?per_page=100`),
     api(`/repos/${repo}/commits/${headSha}/status`),
     reviewFacts({ api, graphql, repo, owner, name, number, log }),
     // tip을 못 읽었으면 **비교하지 않는다** — null이면 게이트가 막는다.
     tip ? headContainsBase({ api, repo, baseSha: tip, headSha, log })
         : Promise.resolve(null),
+    workflowRunFacts({ api, repo, headSha, headBranch: pr.head.ref, selfRunId }),
   ]);
-  return buildFacts({ pr, runs, statuses, review, contains, baseSha: tip });
+  const facts = buildFacts({ pr, runs, statuses, review, contains, baseSha: tip });
+  // Workflow records are CI facts, not invented job/check-run receipts. Their
+  // source/run ID survive normalization and the gate applies workflow semantics.
+  facts.checks = facts.checks === null || workflows === null
+    ? null : [...facts.checks, ...workflows];
+  return facts;
 }

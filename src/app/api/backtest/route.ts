@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { runBacktest, generateSyntheticCandles, type Strategy, type Candle } from '@/lib/backtest/engine';
 import { fetchVenueBars } from '@/lib/markets/venueBars';
 import { futuresExchangeOf } from '@/lib/exchanges/futuresAdapter';
+import { bodyNumber } from '@/lib/markets/bodyNumber';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
@@ -69,10 +70,59 @@ export async function POST(req: NextRequest) {
   const symbol      = String(body?.symbol || 'BTCUSDT').toUpperCase();
   const strategy    = String(body?.strategy || 'ema-cross') as Strategy;
   const timeframe   = String(body?.timeframe || '1d');
-  const initialCash = Number(body?.initialCash) || 1_000_000;
-  const feeRate     = Number(body?.feeRate)     || 0.001;
-  const leverage    = Number(body?.leverage)    || 1;
-  const periodDays  = Number(body?.periodDays)  || 365;
+  // ── `Number(x) || 기본값` 을 쓰지 않는다 ──
+  //
+  // 아래 청산 규칙 쪽에는 이미 그 설명이 적혀 있는데(`numOrUndef`),
+  // **이 네 칸은 그 규칙에서 빠져 있었다.** 실제로 돌려 잰 값:
+  //
+  //   feeRate: true   → `Number(true)` 가 1 → **수수료 편도 100%** ·
+  //                     수익률 -200% · 최종자산 -1,000,000 (성적표 모양 그대로)
+  //   feeRate: 0      → falsy 라 **조용히 0.1%** 로 바뀐다 — "수수료 없이
+  //                     돌려 보겠다"는 요청이 사라진다
+  //   feeRate: 'abc'  → 경고 없이 기본값
+  //   initialCash: true → 초기자금 **1원** · initialCash: 0 → 조용히 100만
+  //   leverage: [10]  → **10배**로 돈다 (배열이 수가 됐다)
+  //   periodDays: true → 캔들 1개 → `candleCount: 0` 인데 `ok: true`
+  //
+  // 값이 **왔는데 수로 못 읽히면** 막고 어느 칸인지 적는다. 안 온 칸만
+  // 기본값이고, 돌 수 없는 값은 기본값으로 바꾸지 않고 막는다.
+  const NUMERIC_FIELDS = ['initialCash', 'feeRate', 'leverage', 'periodDays'] as const;
+  const given: Record<string, number | null> = {};
+  const unreadable: string[] = [];
+  for (const key of NUMERIC_FIELDS) {
+    const raw = body?.[key];
+    if (raw == null) { given[key] = null; continue; }
+    const n = bodyNumber(raw);
+    if (n == null) unreadable.push(key);
+    else given[key] = n;
+  }
+  if (unreadable.length > 0) {
+    return NextResponse.json({
+      ok: false, error: 'unreadable_number', fields: unreadable,
+      message: `${unreadable.join(', ')} 에 수가 아닌 값이 왔습니다 — `
+             + '수로 읽지 못한 값으로 성적표를 만들지 않습니다',
+    }, { status: 400 });
+  }
+
+  const initialCash = given.initialCash ?? 1_000_000;
+  const feeRate     = given.feeRate     ?? 0.001;   // 0 을 보냈으면 0 으로 돈다
+  const leverage    = given.leverage    ?? 1;
+  const periodDays  = given.periodDays  ?? 365;
+
+  // 돌 수 없는 값은 **지어낸 기본값으로 바꾸지 않고** 막는다.
+  // 수수료 100% 짜리 성적표는 전략에 대해 아무것도 말하지 않는다.
+  const outOfRange: string[] = [];
+  if (!(initialCash > 0))               outOfRange.push('initialCash');
+  if (!(feeRate >= 0 && feeRate < 1))   outOfRange.push('feeRate');
+  if (!(leverage > 0))                  outOfRange.push('leverage');
+  if (!(periodDays > 0))                outOfRange.push('periodDays');
+  if (outOfRange.length > 0) {
+    return NextResponse.json({
+      ok: false, error: 'out_of_range', fields: outOfRange,
+      message: `${outOfRange.join(', ')} 값으로는 백테스트를 돌릴 수 없습니다 `
+             + '(초기자금·배율은 0 보다 커야 하고, 수수료는 0 이상 100% 미만입니다)',
+    }, { status: 400 });
+  }
 
   // Calculate limit based on timeframe + period
   const candlesPerDay: Record<string, number> = {
@@ -130,6 +180,18 @@ export async function POST(req: NextRequest) {
     dataNote = '⚠️ 난수로 만든 가격입니다 — 이 결과는 전략 검증이 아니라 엔진 동작 확인입니다';
   }
 
+  // 합성으로 만든 뒤에도 **봉이 모자라면 성적표를 내지 않는다.**
+  // `periodDays` 가 작으면 봉이 몇 개뿐이고, 그러면 `candleCount: 0` 에
+  // 수익률 0 인 응답이 `ok: true` 로 나갔다 — 아무것도 없는 것에 대한
+  // 성적표다. 위 시세 경로와 같은 기준(30봉)을 쓴다.
+  if (candles.length < 30) {
+    return NextResponse.json({
+      ok: false, error: 'not_enough_candles', candleCount: candles.length,
+      message: `봉이 ${candles.length}개뿐이어서 백테스트를 돌리지 않았습니다 `
+             + '— periodDays 를 늘리세요 (30봉 이상 필요합니다)',
+    }, { status: 400 });
+  }
+
   // 청산 규칙 — 안 넘기면 엔진이 데모와 같은 기본값(손절 2% · 익절 4% ·
   // 최대보유 72시간)을 쓴다. **명시적으로 0을 넘겼을 때만** 그 규칙을 끈다.
   //
@@ -174,6 +236,9 @@ export async function POST(req: NextRequest) {
     slippageCost: result.slippageCost ?? null,
     fundingPaid: result.fundingPaid ?? null,
     symbol, strategy, timeframe,
+    // **어떤 조건으로 돈 성적인지 응답에 남긴다.** 숫자만 보내면 수수료·
+    // 배율이 다른 성적표가 화면에서 똑같아 보인다.
+    inputs: { initialCash, feeRate, leverage, periodDays },
     candleCount: result.candleCount,
     summary: {
       finalEquity:    result.finalEquity,
