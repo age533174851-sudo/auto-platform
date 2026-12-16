@@ -246,9 +246,55 @@ export async function POST(req: NextRequest) {
 
   // ── Manual cooldown (user or admin) ──────────────────────
   if (action === 'set-cooldown') {
-    const minutes = parseInt(body.minutes || '60');
+    // **쿨다운을 걸지 못했는데 「걸었다」고 적지 않는다.**
+    //
+    // 바로 위 `validate-order` 는 이미 정본으로 읽는데, 같은 파일의 이
+    // 자리만 `parseInt(body.minutes || '60')` 로 남아 있었다 — 같은 판단이
+    // 두 곳에 있으면 언젠가 한쪽만 고쳐진다 (`CLAUDE.md` 의 고장 ②).
+    //
+    // `setCooldown` 은 `Date.now() + minutes * 60_000` 을 넣고
+    // `isInCooldown` 은 `until ? Date.now() < until : false` 로 읽는다.
+    // **NaN 은 falsy 라 「쿨다운 없음」이 된다** — 즉 못 읽은 값은 관문을
+    // 거는 게 아니라 **여는** 쪽으로 떨어진다. 음수도 과거 시각이라 같다.
+    //
+    // 기준 SHA `9ba32c72` 코드에 이 라우트를 직접 돌려 잰 값
+    // (`scripts/test-cooldown-minutes-canon.mjs` 가 같은 표를 지킨다):
+    //
+    //     minutes        응답       HTTP  실제 쿨다운   남은 분
+    //     30             30         200   걸림          30
+    //     'abc'          null       200   **안 걸림**   NaN   ← ok:true 로 답했다
+    //     true           null       200   **안 걸림**   NaN
+    //     {}             null       200   **안 걸림**   NaN
+    //     -5             -5         200   **안 걸림**   0
+    //     '1e3'          1          200   걸림          1     ← 1000분 요청이 1분
+    //     '0x10'         16         200   걸림          16    ← 16진수를 읽는다
+    //     '30abc'        30         200   걸림          30
+    //
+    // NaN 은 JSON 에서 `null` 로 나간다. 즉 화면은 `{ok:true, minutes:null}`
+    // 을 받고, 감사 로그에도 `result=success` 로 적혔다 — 쿨다운이 하나도
+    // 걸리지 않은 회차가 전부 「성공」으로 남는다.
+    //
+    // falsy(0 · '' · null · 없음)는 **기존대로** 기본 60분이다. 지금 동작하는
+    // 입력을 이 자리에서 더 막지 않는다.
+    let minutes = 60;
+    if (body.minutes) {
+      const n = positionAmountOrNull(body.minutes);
+      if (n == null || !Number.isInteger(n) || n < 1) {
+        return NextResponse.json({
+          error: n == null ? 'minutes_unreadable' : 'minutes_out_of_range',
+          message: n == null
+            ? '쿨다운 분을 수로 읽지 못했습니다 '
+              + `(minutes=${String(body.minutes).slice(0, 20)}) — 쿨다운을 걸지 않았습니다`
+            : `쿨다운 분이 범위를 벗어났습니다 (minutes=${n}, 1 이상의 정수) `
+              + '— 쿨다운을 걸지 않았습니다',
+        }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+      }
+      // 상한은 그대로 24시간이다. **다만 깎은 값을 응답·감사 로그에 적는다**
+      // — 예전에는 1440 을 걸어 놓고 보낸 값(예: 5000)을 그대로 돌려줬다.
+      minutes = Math.min(n, 1440);
+    }
     const target  = isAdmin(req) ? (body.userId || uid) : uid;
-    setCooldown(target, Math.min(minutes, 1440)); // max 24h
+    setCooldown(target, minutes);
     logAudit({ userId: uid, action: 'MANUAL_COOLDOWN', resource: target, detail: { minutes }, result: 'success' });
     return NextResponse.json({ ok: true, minutes });
   }
