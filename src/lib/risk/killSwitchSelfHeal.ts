@@ -189,7 +189,8 @@ export function killSwitchSelfHealVerdict(i: {
  * 없는 것보다 나쁘다."
  *
  * 오류 원문은 받지 않는다(위 "오류 문구를 담지 않는 이유"). 코드만 본다.
- * `23505`(중복 키)는 다른 실행이 같은 잡을 먼저 넣은 것이다 — 잡은 있다.
+ * `23505`(중복 키)만으로 같은 연결의 활성 복구 잡이 있다고 확정할 수 없다.
+ * 기본키 등 다른 UNIQUE 충돌도 같은 코드다. 되읽기 증거가 없으면 알린다.
  */
 export function selfHealInsertVerdict(i: {
   /** insert가 오류를 돌려줬거나 던졌는가 */
@@ -204,11 +205,7 @@ export function selfHealInsertVerdict(i: {
   if (i.failed === false) {
     return { ok: true, attention: false, reason: 'KILL_SWITCH_EXECUTE를 넣었습니다' };
   }
-  if (String(i.code ?? '') === '23505') {
-    return { ok: true, attention: false,
-      reason: '다른 실행이 같은 KILL_SWITCH_EXECUTE를 먼저 넣었습니다 — 잡은 있습니다' };
-  }
   const code = /^[A-Z0-9]{1,8}$/.test(String(i.code ?? '')) ? ` (코드 ${i.code})` : '';
   return { ok: false, attention: true,
-    reason: `킬스위치 잡을 넣지 못했습니다${code} — 켜진 킬스위치가 실행되지 않습니다` };
+    reason: `킬스위치 잡을 넣지 못했습니다${code} — 활성 복구 잡은 미확인입니다` };
 }

@@ -205,10 +205,11 @@ export function runKillSwitchSelfHealTests(): void {
     eq(v.attention, false);
   });
 
-  test('중복 키(23505)는 다른 실행이 먼저 넣은 것 — 잡은 있다', () => {
+  test('★ 중복 키(23505)만으로 같은 연결의 활성 복구 잡이 있다고 읽지 않는다', () => {
     const v = selfHealInsertVerdict({ failed: true, code: '23505' });
-    eq(v.ok, true);
-    eq(v.attention, false);
+    eq(v.ok, false);
+    eq(v.attention, true);
+    assert(!/잡은 있습니다/.test(v.reason));
   });
 
   test('★ 생성 실패 문구에 오류 원문·비정상 코드가 섞이지 않는다', () => {
