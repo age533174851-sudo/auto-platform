@@ -183,3 +183,25 @@ test('하루 경계를 서버 시간대로 다시 잡는 줄이 남지 않았다
   assert.deepEqual(code.match(/\.setHours\(/g) || [], [], '서버 시간대 0시가 남았다');
   assert.ok(code.includes('utcDayStart('), '일일 손실 한도와 같은 경계 함수를 쓴다');
 });
+
+// Future observations cannot be historical baselines.
+
+for (const [label, at] of [['later-today', NOW + 60_000], ['next-day', UTC_DAY_START + 86400_000]]) {
+  test('future-only snapshot must not become today baseline: '+label, async () => {
+    const saved=SNAPS.slice();
+    SNAPS.splice(0,SNAPS.length,{taken_at:new RealDate(at).toISOString(),total_equity:12000});
+    try {
+      const r=await askIn('UTC');
+      console.log('FUTURE_EVIDENCE '+JSON.stringify({label,now:NOW,snapshot:at,today:r.json.paper.today}));
+      assert.equal(r.status,200);
+      assert.equal(r.json.paper.today.pnl,null,'future observation is not a historical baseline');
+    } finally { SNAPS.splice(0,SNAPS.length,...saved); }
+  });
+}
+
+test('snapshot exactly at observation time remains valid', async () => {
+  const saved=SNAPS.slice();
+  SNAPS.splice(0,SNAPS.length,{taken_at:new RealDate(NOW).toISOString(),total_equity:12000});
+  try { const r=await askIn('UTC'); assert.equal(r.status,200); assert.equal(r.json.paper.today.pnl,-1000); }
+  finally { SNAPS.splice(0,SNAPS.length,...saved); }
+});

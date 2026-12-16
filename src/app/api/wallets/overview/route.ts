@@ -169,7 +169,7 @@ export async function GET(req: NextRequest) {
   const paperToday = (() => {
     const series = Array.isArray(rawSnapshots?.MOCK) ? rawSnapshots.MOCK : [];
     const dayStartMs = utcDayStart(nowMs);
-    const first = series.find((r: any) => Number(r?.takenAt) >= dayStartMs && r?.totalEquity != null);
+    const first = series.find((r: any) => Number(r?.takenAt) >= dayStartMs && Number(r?.takenAt) <= nowMs && r?.totalEquity != null);
     const base = first == null ? null : Number((first as any).totalEquity);
     return paperTodayPnl({
       totalEquity: paper?.equity?.totalEquity ?? null,
