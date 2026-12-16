@@ -62,7 +62,7 @@ async function runTick(sb: any, userId?: string) {
   const prices = await fetchPrices(Array.from(new Set(watches.map(w => w.symbol))));
 
   const results: any[] = [];
-  let moved = 0, triggered = 0, ordered = 0, skipped = 0, notClosed = 0;
+  let moved = 0, triggered = 0, ordered = 0, skipped = 0, notClosed = 0, stopNotSaved = 0;
 
   for (const w of watches) {
     const price = prices.get(w.symbol) ?? null;
@@ -82,15 +82,35 @@ async function runTick(sb: any, userId?: string) {
         trailPct: w.payload.trailPct ?? 0,
       }, price);
 
+      // **옮겼다고 적기 전에 저장됐는지 본다.**
+      //
+      // 트레일링 상태는 전부 DB 행에 있다. 저장이 거부되면 다음 주기가
+      // 옛 손절선을 다시 읽으므로 **보호 수준은 올라가지 않았다** — 그
+      // 상태에서 `moved`를 세고 `MOVE`를 적으면, 가격이 올랐다 되돌아와
+      // 팔렸어야 할 때 팔리지 않은 이유가 응답 어디에도 남지 않는다.
+      // 바로 아래 `fire`가 "못 닫은 것을 닫았다고 넘기지 않는" 것과 같다.
+      let stopSave: { ok: boolean; message?: string } = { ok: true };
       if (u.moved) {
-        moved++;
-        await updateWatchStop(sb, w.id, u.state.stopPrice,
+        stopSave = await updateWatchStop(sb, w.id, u.state.stopPrice,
           { ...w.payload, highWater: u.state.highWater });
+        if (stopSave.ok) moved++;
+        else stopNotSaved++;
       }
 
       if (!u.triggered) {
         if (!u.moved) await touchWatch(sb, w.id, w.payload);
-        results.push({ id: w.id, symbol: w.symbol, action: u.moved ? 'MOVE' : 'HOLD', reason: u.note });
+        results.push({
+          id: w.id, symbol: w.symbol,
+          action: !u.moved ? 'HOLD' : (stopSave.ok ? 'MOVE' : 'STOP_NOT_SAVED'),
+          reason: u.note,
+          ...(stopSave.ok ? {} : {
+            stopSaveError: stopSave.message,
+            // 숫자만 보면 "왜 안 올랐는지"를 다음 사람이 처음부터 조사한다.
+            stopSaveNote: '손절선이 저장되지 않아 다음 주기가 옛 값을 다시 읽습니다'
+              + ' — 보호 수준은 올라가지 않았습니다',
+            attemptedStop: u.state.stopPrice,
+          }),
+        });
         continue;
       }
 
@@ -130,7 +150,9 @@ async function runTick(sb: any, userId?: string) {
     checked: watches.length,
     // **닫지 못한 감시 수를 값으로 내보낸다.** 이 숫자가 0이 아니면
     // 다음 주기에 같은 감시가 또 발동할 수 있다는 뜻이다.
-    moved, triggered, ordered, skipped, notClosed,
+    // **올렸는데 저장되지 않은 수를 값으로 내보낸다.** 0이 아니면 그만큼의
+    // 감시가 옛 손절선으로 남아 있다는 뜻이다 — `moved`는 저장까지 된 것만 센다.
+    moved, triggered, ordered, skipped, notClosed, stopNotSaved,
     tookMs: Date.now() - started,
     checkIntervalMin: CHECK_INTERVAL_MIN,
     results,
