@@ -4,7 +4,7 @@
 // ★은 이 모듈이 있는 이유 그 자체다 — 지우면 #514의 구멍이 돌아온다.
 import { test, eq, assert } from '../../test/harness';
 import {
-  killSwitchSelfHealVerdict, connectionScanVerdict,
+  killSwitchSelfHealVerdict, connectionScanVerdict, selfHealInsertVerdict,
   type SelfHealLookup, type KillSwitchStateRow,
 } from './killSwitchSelfHeal';
 
@@ -175,5 +175,46 @@ export function runKillSwitchSelfHealTests(): void {
     assert(!/password|postgres:\/\/|key=|secret/i.test(v.reason), v.reason);
     const c = connectionScanVerdict({ rows: null, failed: true });
     assert(!/password|postgres:\/\/|key=|secret/i.test(c.reason), c.reason);
+  });
+
+  // ── 넣었다고 믿지 않는다 — 잡 생성 결과 ──
+  //
+  // 판정이 ENSURE_JOB이어도 `jobs.insert`가 거부되면 잡은 없다.
+  // 워커가 이 판정을 실제로 부르는지는 `scripts/test-worker-selfheal-insert.mjs`
+  // 가 센다 — `npm test`는 `src/`만 복사해 돌려 `worker/`를 읽을 수 없다.
+  test('★ 잡 생성이 거부되면 "넣었다"가 아니다 — attention', () => {
+    for (const code of ['23514', '42501', 'PGRST204', null]) {
+      const v = selfHealInsertVerdict({ failed: true, code });
+      eq(v.ok, false, `code=${code}`);
+      eq(v.attention, true, `code=${code}`);
+    }
+  });
+
+  test('★ 생성 결과를 모르면 넣었다고 읽지 않는다', () => {
+    for (const failed of [null, undefined]) {
+      const v = selfHealInsertVerdict({ failed } as any);
+      eq(v.ok, false);
+      eq(v.attention, true);
+    }
+    eq(selfHealInsertVerdict(undefined as any).attention, true);
+  });
+
+  test('생성 성공은 조용하다', () => {
+    const v = selfHealInsertVerdict({ failed: false });
+    eq(v.ok, true);
+    eq(v.attention, false);
+  });
+
+  test('★ 중복 키(23505)만으로 같은 연결의 활성 복구 잡이 있다고 읽지 않는다', () => {
+    const v = selfHealInsertVerdict({ failed: true, code: '23505' });
+    eq(v.ok, false);
+    eq(v.attention, true);
+    assert(!/잡은 있습니다/.test(v.reason));
+  });
+
+  test('★ 생성 실패 문구에 오류 원문·비정상 코드가 섞이지 않는다', () => {
+    const v = selfHealInsertVerdict({ failed: true, code: 'postgres://u:password@h/db' });
+    assert(!/password|postgres:\/\//i.test(v.reason), v.reason);
+    assert(/23514/.test(selfHealInsertVerdict({ failed: true, code: '23514' }).reason));
   });
 }
