@@ -179,6 +179,42 @@ export function runSpotPrecisionTests() {
     eq(roundSpotQty(0.12345, 0), 0.12345);
   });
 
+  // ── 0.3을 팔라는데 0.2가 나가던 자리 ──
+  //
+  // `0.3 / 0.1`은 JS에서 `2.9999999999999996`이다. 여유 없이 `Math.floor`를
+  // 하면 **0.3 보유 전량 매도가 0.2로 나간다** — 거래소는 성공으로 돌려주고
+  // 0.1이 팔리지 않은 채 남는다. 정본 `floorToStep`(kernel/quantize)은 이미
+  // 그 경계 여유를 두고 있었고, 선물 청산 쪽은 #963이 같은 문제를 고친다.
+  test('★★ 단위의 정확한 배수는 한 칸 덜 내리지 않는다 — 0.3@0.1은 0.3이다', () => {
+    for (const [q, step] of [[0.3, 0.1], [0.6, 0.1], [0.7, 0.1], [0.29, 0.01], [0.57, 0.01], [0.009, 0.001], [0.035, 0.001]] as Array<[number, number]>) {
+      eq(roundSpotQty(q, step), q, `${q}(단위 ${step})가 ${roundSpotQty(q, step)}로 나갑니다`);
+    }
+  });
+
+  test('★ 전 범위: 단위 0.1·0.01·0.001·0.00001에서 1~1000칸이 그대로다', () => {
+    const wrong: string[] = [];
+    for (const step of [0.1, 0.01, 0.001, 0.00001]) {
+      const d = Math.round(-Math.log10(step));
+      for (let k = 1; k <= 1000; k++) {
+        const q = Number((k * step).toFixed(d));
+        const r = roundSpotQty(q, step);
+        if (r !== q) wrong.push(`${q}@${step}→${r}`);
+      }
+    }
+    eq(wrong.length, 0, `수량이 한 칸 내려간 경우 ${wrong.length}건: ${wrong.slice(0, 5).join(' ')}`);
+  });
+
+  test('★ 여전히 내림이다 — 올리지 않고 요청을 넘지 않는다', () => {
+    eq(roundSpotQty(0.437, 0.001), 0.437);
+    eq(roundSpotQty(0.4379, 0.001), 0.437);
+    eq(roundSpotQty(0.19999, 0.1), 0.1);
+    for (const q of [0.0019, 0.12345, 0.9999, 1.23456789]) {
+      for (const step of [0.1, 0.01, 0.001, 0.00001]) {
+        assert(roundSpotQty(q, step) <= q, `${q}@${step}가 ${roundSpotQty(q, step)}로 올라갔습니다`);
+      }
+    }
+  });
+
   // ══════════ ★ 왜 안 맞췄는가 — 네 가지를 뭉개지 않는다 ══════════
   //
   // 처음 구현은 `applied ? null : 'SPEC_UNKNOWN'` 한 줄이었다. 그래서
