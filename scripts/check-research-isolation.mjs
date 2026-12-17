@@ -35,7 +35,12 @@ const EXECUTION_GLOBS = [
 // `check-research-kernel.mjs`가 같은 목록으로 **커널**을 본다 — 두 곳에
 // 적어 두면 언젠가 한쪽에만 이름이 추가되고, 추가되지 않은 쪽은 막는
 // 것처럼 보이면서 아무것도 막지 않는다(`CLAUDE.md`).
-import { RESEARCH_MODULES, ASSUMPTION_NAMES } from './lib/research-assumptions.mjs';
+import {
+  ASSUMPTION_NAMES,
+  importSpecs,
+  researchPathFrom,
+  resolveSpec,
+} from './lib/research-assumptions.mjs';
 
 let bad = 0;
 const err = (m) => { console.error(`❌ ${m}`); bad += 1; };
@@ -48,6 +53,9 @@ if (files.length === 0) {
   err('실행 경로 파일을 하나도 찾지 못했습니다 — 이 검사가 고장 났습니다');
 }
 
+/** 전이 판정의 메모 — 파일마다 그래프를 다시 걷지 않는다 */
+const REACH_MEMO = new Map();
+
 for (const f of files) {
   let src = '';
   try { src = readFileSync(f, 'utf8'); } catch { err(`${f}를 읽지 못했습니다`); continue; }
@@ -58,14 +66,6 @@ for (const f of files) {
     // 주석은 검사하지 않는다 — 왜 안 쓰는지 설명하려면 이름을 적어야 한다.
     if (t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')) return;
 
-    for (const m of RESEARCH_MODULES) {
-      if (new RegExp(`from\\s+['"][^'"]*${m}['"]`).test(line)
-        || new RegExp(`import\\(['"][^'"]*${m}['"]\\)`).test(line)) {
-        err(`${f}:${i + 1}\n     실행 경로가 연구 모듈(${m})을 불러옵니다`
-          + '\n     연구가 깨지면 실제 매매까지 같이 멈춥니다 — 두 런타임은 서로 독립이어야 합니다'
-          + `\n     ${t.slice(0, 110)}`);
-      }
-    }
     for (const a of ASSUMPTION_NAMES) {
       if (new RegExp(`\\b${a.needle}\\b`).test(line)) {
         err(`${f}:${i + 1}\n     실행 경로에 ${a.needle}가 있습니다 — ${a.why}`
@@ -74,6 +74,36 @@ for (const f of files) {
       }
     }
   });
+
+  // ── 연구 모듈에 **닿는가** — 글자가 아니라 경로로 본다 ──
+  //
+  // ★ 예전에는 이 자리에서 import 명세의 **글자**를 줄 단위로 봤다.
+  //   실제 실행 파일에 넣고 돌려서 얻은 값 (대조 rc=0 · 삭제 대조 rc=1):
+  //
+  //     '@/lib/strategies/simModel'       rc=1  옳다
+  //     '@/lib/strategies/costAnalysis'   rc=0  구멍 — 한 걸음 건너
+  //     '@/lib/strategies/simModel.js'    rc=0  구멍 — 확장자
+  //
+  //   `costAnalysis.ts` 는 `./simModel` 을 불러온다(오늘 있는 간선이다).
+  //   실행 경로가 그것을 불러오면 연구가 실행 런타임에 들어오는데 검사기는
+  //   통과라고 적었다. 판정은 `scripts/lib/research-assumptions.mjs` 한 곳에
+  //   있고 목록도 거기 있다 — 사본을 늘리지 않는다.
+  const reach = researchPathFrom(f, { memo: REACH_MEMO });
+  if (reach) {
+    const hop = reach[1];
+    // 첫 걸음이 적힌 줄을 찾아 준다 — 줄 번호가 없으면 어디를 고칠지 모른다.
+    let at = 0;
+    lines.forEach((line, i) => {
+      if (at) return;
+      for (const spec of importSpecs(line)) {
+        if (resolveSpec(f, spec) === hop) { at = i + 1; return; }
+      }
+    });
+    const chain = reach.map((p, i) => (i === 0 ? p : p.split('/').pop())).join(' → ');
+    err(`${f}${at ? `:${at}` : ''}\n     실행 경로가 연구 모듈에 닿습니다: ${chain}`
+      + '\n     연구가 깨지면 실제 매매까지 같이 멈춥니다 — 두 런타임은 서로 독립이어야 합니다'
+      + (reach.length > 2 ? '\n     직접 불러오지 않아도 한 걸음 건너 닿으면 같은 고장입니다' : ''));
+  }
 }
 
 // 반대 방향도 본다: 실제 전략 카드가 가정값을 우위로 그리고 있지 않은가.
