@@ -160,6 +160,14 @@ export function overtradingPolicyOf(
   return on ? p : null;
 }
 
+/**
+ * 한 번에 읽는 오늘치 주문 줄의 상한.
+ *
+ * 조회는 이 수보다 **한 줄 더** 받아서, 넘으면 다 읽지 못한 것으로 보고
+ * `known:false`를 돌려준다 (`collectTradingHistory`).
+ */
+export const TRADING_HISTORY_ROW_CAP = 500;
+
 export interface HistoryRead {
   /** 실제로 읽었는가. false면 **정책이 켜져 있을 때 막아야 한다** */
   known: boolean;
@@ -192,7 +200,9 @@ export async function collectTradingHistory(
       .eq('user_id', args.userId)
       .gte('created_at', since)
       .order('created_at', { ascending: false })
-      .limit(500);
+      // 상한보다 **한 줄 더** 받아서 잘렸는지 본다. 잘린 줄은 "빼기로 정한
+      // 줄"이 아니라 **아예 못 본 줄**이라, 그대로 세면 상한이 열린다.
+      .limit(TRADING_HISTORY_ROW_CAP + 1);
     // **계좌를 가린다.** 테스트넷에서 스무 번 눌러 본 것이 실전 상한을
     // 깎으면, 연습이 실전을 막는 것이 된다.
     if (args.connectionId) q = q.eq('connection_id', args.connectionId);
@@ -204,6 +214,24 @@ export async function collectTradingHistory(
     if (!Array.isArray(data)) {
       return { known: false, history: empty,
         reason: '주문 이력 목록을 확인하지 못했습니다 — 진입 0회로 판단하지 않습니다' };
+    }
+    // **잘린 목록을 다 본 것으로 치지 않는다.**
+    //
+    // `.limit()`은 **가장 최근** 줄부터 준다. 상한을 넘으면 오래된 줄이
+    // 조용히 빠지고, 그만큼 하루 상한이 덜 세어지고(진입 501회가 500회로),
+    // 그 창 밖으로 밀려난 종목은 "오늘 진입한 적 없음"이 되어 쿨다운이
+    // 통째로 사라진다. 실행으로 확인한 것:
+    //
+    //   하루 상한 501회 · 실제 501건  → 잘린 500줄: 통과 / 전부: DAILY_CAP
+    //   BTCUSDT 쿨다운 60분 · 30분 전 → 잘린 500줄: 통과 / 전부: SYMBOL_COOLDOWN
+    //
+    // 이 파일은 조회 실패·목록 아님·줄별 판독 실패를 전부 `known:false`나
+    // `unreadableRows`로 돌려주는데, **잘림만** 빠져 있었다. 부르는 쪽은
+    // `known:false`를 이미 차단으로 읽는다.
+    if (data.length > TRADING_HISTORY_ROW_CAP) {
+      return { known: false, history: empty,
+        reason: `오늘 주문이 ${TRADING_HISTORY_ROW_CAP}건을 넘어 다 읽지 못했습니다 `
+          + '— 진입 횟수·종목 쿨다운을 확인할 수 없어 통과시키지 않습니다' };
     }
     return {
       known: true,
