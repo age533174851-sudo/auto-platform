@@ -44,9 +44,55 @@ export type RebaseAction =
   /** 충돌이다. **기계가 고르지 않는다** */
   | 'NEEDS_HUMAN';
 
+/**
+ * 이 판정이 **아직 최종이 아닌** 이유 — 호출하는 쪽이 이 사실을 더 모아
+ * 와서 다시 물어야 한다. 최종이면 `null`.
+ *
+ * ★ 이것이 없어서 러너(`scripts/auto-rebase.mjs`)가 **판정 이유 문장의
+ *   부분일치**로 그 구분을 했다:
+ *
+ *     if (pre.action === 'SKIP' && !pre.reason.includes('재배치를 시도해')
+ *       && !pre.reason.includes('뒤처졌는지')) continue;
+ *
+ *   돌려서 확인한 값 — 지금은 다섯 경우 전부 맞게 분류된다. 그런데 이유
+ *   문장의 낱말만 바꾸면(판정은 그대로) 반드시 계속해야 하는 경우가
+ *   "건너뜀"으로 뒤집힌다:
+ *
+ *     원문                              계속
+ *     "뒤처졌는지" → "뒤처진 정도를"      건너뜀 ← 러너가 조용히 멈춘다
+ *     "뒤처진 커밋 수를 읽지 못했습니다"   건너뜀 ← 러너가 조용히 멈춘다
+ *
+ *   그러면 auto-rebase 는 아무것도 재배치하지 않고 **아무 데도 안 남는다**
+ *   — 이 파일 머리말이 적은 "라벨은 붙어 있고, 검사도 초록이고, 아무 일도
+ *   안 일어난다" 그 상태다. 이유 문장은 사람이 읽는 글이고 계약이 아니다.
+ *
+ * 그래서 **필수 필드**로 둔다. 새 분기를 더하면서 빠뜨릴 수 없다.
+ */
+export type RebaseNeeds =
+  /** 얼마나 뒤처졌는지 세어 와야 한다 */
+  | 'behindBy'
+  /** 실제로 재배치를 해 봐야 한다 */
+  | 'rebaseAttempt'
+  /** 더 볼 것 없다 — 최종이다 */
+  | null;
+
 export interface RebaseVerdict {
   action: RebaseAction;
   reason: string;
+  /** **최종이 아니면** 무엇을 더 모아 와야 하는가. 최종이면 null */
+  needs: RebaseNeeds;
+}
+
+/**
+ * 이 판정이 최종인가 — 호출하는 쪽이 **문장을 읽지 않고** 이것을 본다.
+ *
+ * 필드가 아예 없으면(낡은 컴파일 결과 등) **모르는 것이므로 더 모아 온다.**
+ * 모르는 것을 "최종"으로 읽으면 러너가 조용히 아무것도 안 한다.
+ */
+export function needsMoreFacts(v: { needs?: RebaseNeeds } | null | undefined): boolean {
+  if (!v || typeof v !== 'object') return true;
+  if (!Object.prototype.hasOwnProperty.call(v, 'needs')) return true;
+  return v.needs != null;
 }
 
 export interface PrFacts {
@@ -80,35 +126,35 @@ export interface PrFacts {
  */
 export function rebaseVerdict(pr: PrFacts, defaultBranch: string): RebaseVerdict {
   if (!pr || typeof pr.number !== 'number') {
-    return { action: 'SKIP', reason: 'PR 정보를 읽지 못했습니다' };
+    return { action: 'SKIP', needs: null, reason: 'PR 정보를 읽지 못했습니다' };
   }
   if (pr.draft) {
-    return { action: 'SKIP', reason: '초안입니다 — 아직 합칠 대상이 아닙니다' };
+    return { action: 'SKIP', needs: null, reason: '초안입니다 — 아직 합칠 대상이 아닙니다' };
   }
   const labels = Array.isArray(pr.labels) ? pr.labels : [];
   if (!labels.includes(AUTO_MERGE_LABEL)) {
     // 자동 머지 스위치와 **같은 스위치**를 쓴다. 재배치만 따로 켜지는
     // 경로를 만들면, 합칠 생각이 없는 PR의 커밋이 조용히 바뀐다.
-    return { action: 'SKIP', reason: `${AUTO_MERGE_LABEL} 라벨이 없습니다` };
+    return { action: 'SKIP', needs: null, reason: `${AUTO_MERGE_LABEL} 라벨이 없습니다` };
   }
   if (labels.includes(OPT_OUT_LABEL)) {
-    return { action: 'SKIP', reason: `${OPT_OUT_LABEL} 라벨이 붙어 있습니다 — 손대지 않습니다` };
+    return { action: 'SKIP', needs: null, reason: `${OPT_OUT_LABEL} 라벨이 붙어 있습니다 — 손대지 않습니다` };
   }
   if (pr.fromFork) {
     // fork 브랜치에 force-push하려면 더 넓은 권한이 필요하고, 남의
     // 브랜치 이력을 고쳐 쓰는 일이다. **하지 않는다.**
-    return { action: 'SKIP', reason: '다른 저장소에서 온 PR입니다 — 남의 브랜치 이력을 고쳐 쓰지 않습니다' };
+    return { action: 'SKIP', needs: null, reason: '다른 저장소에서 온 PR입니다 — 남의 브랜치 이력을 고쳐 쓰지 않습니다' };
   }
   if (pr.baseRef !== defaultBranch) {
     // 다른 PR 위에 쌓인 PR이다. main으로 끌어오면 아래 PR의 커밋이
     // 통째로 딸려 들어간다.
-    return { action: 'SKIP', reason: `base가 ${pr.baseRef}입니다 — ${defaultBranch} 위의 PR만 재배치합니다` };
+    return { action: 'SKIP', needs: null, reason: `base가 ${pr.baseRef}입니다 — ${defaultBranch} 위의 PR만 재배치합니다` };
   }
   if (pr.behindBy == null) {
-    return { action: 'SKIP', reason: '얼마나 뒤처졌는지 읽지 못했습니다 — 모르는 채로 이력을 고치지 않습니다' };
+    return { action: 'SKIP', needs: 'behindBy', reason: '얼마나 뒤처졌는지 읽지 못했습니다 — 모르는 채로 이력을 고치지 않습니다' };
   }
   if (pr.behindBy === 0) {
-    return { action: 'UP_TO_DATE', reason: `이미 ${defaultBranch} 위에 있습니다` };
+    return { action: 'UP_TO_DATE', needs: null, reason: `이미 ${defaultBranch} 위에 있습니다` };
   }
   // ── 재배치가 **머지에 필요한가** ──
   //
@@ -137,6 +183,7 @@ export function rebaseVerdict(pr: PrFacts, defaultBranch: string): RebaseVerdict
   if (pr.baseRequiresUpToDate === false) {
     return {
       action: 'SKIP',
+      needs: null,
       reason: `${defaultBranch} 규칙이 최신 상태를 요구하지 않습니다 — `
         + `${pr.behindBy}커밋 뒤처져 있어도 합쳐지므로 재배치하지 않습니다 `
         + '(재배치는 초록인 검사를 버리고 새 커밋에 필수 체크가 생기지 않는 자리를 만듭니다)',
@@ -145,15 +192,17 @@ export function rebaseVerdict(pr: PrFacts, defaultBranch: string): RebaseVerdict
   if (pr.cleanRebase === false) {
     return {
       action: 'NEEDS_HUMAN',
+      needs: null,
       reason: `${defaultBranch}가 ${pr.behindBy}커밋 앞서 있고 재배치에 충돌이 납니다 — `
         + '충돌은 두 변경이 같은 자리를 다르게 바꿨다는 뜻이라 기계가 고르지 않습니다',
     };
   }
   if (pr.cleanRebase == null) {
-    return { action: 'SKIP', reason: '재배치를 시도해 보지 않았습니다' };
+    return { action: 'SKIP', needs: 'rebaseAttempt', reason: '재배치를 시도해 보지 않았습니다' };
   }
   return {
     action: 'REBASE',
+    needs: null,
     reason: `${defaultBranch}가 ${pr.behindBy}커밋 앞서 있고 깨끗하게 재배치됩니다`,
   };
 }
