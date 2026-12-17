@@ -10,12 +10,14 @@ import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
          DonutChart, MiniBar, GlobalSearch, getLeverageRec,
          LiquidationCalc, PositionSizer, RiskDashboard,
          InlineTVChart } from './SharedUI';
+import { journalTaxYear, journalYears } from '@/lib/journal/taxYear';
 
 
 function TaxPage({currency}:{currency:string}) {
   const [year, setYear]  = useState(() => {
-    if (typeof window === 'undefined') return '2025';
-    try { return localStorage.getItem('tg_tax_year') || '2025'; } catch { return '2025'; }
+    const now = String(new Date().getFullYear());
+    if (typeof window === 'undefined') return now;
+    try { return localStorage.getItem('tg_tax_year') || now; } catch { return now; }
   });
   const [tab, setTab]    = useState<'summary'|'history'|'export'|'calculator'>('summary');
   const [loading, setLoading] = useState(false);
@@ -58,58 +60,26 @@ function TaxPage({currency}:{currency:string}) {
     setTimeout(() => setLoading(false), 300);
   };
 
-  // Load journal entries (real data)
-  const journalEntries: any[] = (() => {
+  // **세금 화면은 사용자가 적은 매매일지만 센다.** 예전 이 자리에는
+  // `YEAR_DATA` 고정 표(해마다 실현손익·세율·거래 수·견본 거래)가 있었고,
+  // 화면은 그 위에 일지 손익을 더해 "순 실현손익"·"예상세금"으로 적었다.
+  // 판정은 `src/lib/journal/taxYear.ts` 한 곳에 있고 시험이 붙어 있다.
+  const journalEntries: unknown = (() => {
     if (typeof window === 'undefined') return [];
     try { return JSON.parse(localStorage.getItem('tg_journal_v1') || '[]'); } catch { return []; }
   })();
 
-  // Filter by selected year
-  const yearEntries = journalEntries.filter(e => {
-    const d = e.date || e.createdAt || '';
-    return d.startsWith(year);
-  });
+  const YEARS   = journalYears(journalEntries, String(new Date().getFullYear()));
+  const YEARLY  = journalTaxYear(journalEntries, year);
+  const MONTHLY = YEARLY.monthly;
+  const maxPnl  = Math.max(1, ...MONTHLY.map(m => Math.abs(m.pnl ?? 0)));
+  const HISTORY = YEARLY.rows;
 
-  // Year-specific mock data (different per year to show filtering works)
-  const YEAR_DATA: Record<string, any> = {
-    '2023': {realized:1240000,unrealized:480000,fee:58000,net:1182000,taxRate:22,trades:18,winTrades:11,lossTrades:7,
-      monthly:[{m:'1월',pnl:0,trades:0},{m:'2월',pnl:0,trades:0},{m:'3월',pnl:120000,trades:3},{m:'4월',pnl:-30000,trades:2},{m:'5월',pnl:80000,trades:3},{m:'6월',pnl:220000,trades:4},{m:'7월',pnl:180000,trades:2},{m:'8월',pnl:-40000,trades:1},{m:'9월',pnl:310000,trades:2},{m:'10월',pnl:0,trades:0},{m:'11월',pnl:200000,trades:1},{m:'12월',pnl:200000,trades:0}],
-      history:[{date:'2023-09-12',asset:'BTC/USDT',side:'buy',amount:800000,pnl:240000,fee:400,type:'현물'},{date:'2023-06-28',asset:'ETH/USDT',side:'sell',amount:500000,pnl:130000,fee:250,type:'현물'},{date:'2023-04-15',asset:'AAPL',side:'buy',amount:300000,pnl:-30000,fee:150,type:'주식CFD'}]},
-    '2024': {realized:5480000,unrealized:2100000,fee:218000,net:5262000,taxRate:22,trades:34,winTrades:22,lossTrades:12,
-      monthly:[{m:'1월',pnl:680000,trades:4},{m:'2월',pnl:320000,trades:3},{m:'3월',pnl:-180000,trades:5},{m:'4월',pnl:540000,trades:4},{m:'5월',pnl:1100000,trades:6},{m:'6월',pnl:820000,trades:4},{m:'7월',pnl:-200000,trades:3},{m:'8월',pnl:940000,trades:2},{m:'9월',pnl:1180000,trades:3},{m:'10월',pnl:280000,trades:0},{m:'11월',pnl:0,trades:0},{m:'12월',pnl:0,trades:0}],
-      history:[{date:'2024-09-05',asset:'NVDA',side:'sell',amount:800000,pnl:420000,fee:400,type:'주식CFD'},{date:'2024-07-22',asset:'BTC/USDT',side:'buy',amount:2000000,pnl:-180000,fee:1000,type:'선물'},{date:'2024-05-14',asset:'ETH/USDT',side:'sell',amount:600000,pnl:240000,fee:300,type:'현물'},{date:'2024-03-01',asset:'SOL/USDT',side:'buy',amount:400000,pnl:-90000,fee:200,type:'현물'},{date:'2024-01-08',asset:'SPY',side:'buy',amount:500000,pnl:200000,fee:250,type:'ETF CFD'}]},
-    '2025': {realized:2870000,unrealized:1230000,fee:124000,net:2746000,taxRate:22,trades:47,winTrades:32,lossTrades:15,
-      monthly:[{m:'1월',pnl:480000,trades:8},{m:'2월',pnl:-120000,trades:6},{m:'3월',pnl:640000,trades:10},{m:'4월',pnl:310000,trades:7},{m:'5월',pnl:1560000,trades:16},{m:'6월',pnl:0,trades:0},{m:'7월',pnl:0,trades:0},{m:'8월',pnl:0,trades:0},{m:'9월',pnl:0,trades:0},{m:'10월',pnl:0,trades:0},{m:'11월',pnl:0,trades:0},{m:'12월',pnl:0,trades:0}],
-      history:[{date:'2025-05-10',asset:'BTC/USDT',side:'buy',amount:500000,pnl:87000,fee:250,type:'선물'},{date:'2025-05-08',asset:'NVDA',side:'sell',amount:280000,pnl:54000,fee:140,type:'주식CFD'},{date:'2025-05-05',asset:'ETH/USDT',side:'buy',amount:200000,pnl:-12000,fee:100,type:'선물'},{date:'2025-04-28',asset:'SOL/USDT',side:'sell',amount:150000,pnl:45000,fee:75,type:'현물'},{date:'2025-04-20',asset:'SPY',side:'buy',amount:400000,pnl:32000,fee:200,type:'ETF CFD'}]},
-  };
-
-  // Merge real journal entries into year data
-  const base = YEAR_DATA[year] || YEAR_DATA['2025'];
-  const journalPnl = yearEntries.reduce((s:number, e:any) => s + (Number(e.pnl)||0), 0);
-  const YEARLY = {
-    ...base,
-    realized:  base.realized + journalPnl,
-    net:       base.net + journalPnl,
-    taxEst:    Math.round((base.net + journalPnl) * base.taxRate / 100),
-    trades:    base.trades + yearEntries.length,
-    winTrades: base.winTrades + (Array.isArray(yearEntries) ? yearEntries : []).filter((e:any)=>(e.pnl||0)>0).length,
-    lossTrades:base.lossTrades + (Array.isArray(yearEntries) ? yearEntries : []).filter((e:any)=>(e.pnl||0)<0).length,
-  };
-
-  const MONTHLY = Array.isArray(base?.monthly) ? base.monthly : [];
-  const maxPnl  = MONTHLY.length > 0 ? Math.max(1, ...MONTHLY.map(m => Math.abs(m.pnl || 0))) : 1;
-  const HISTORY = [
-    ...yearEntries.map((e:any,i:number) => ({
-      date: e.date||'—', asset: e.sym||'—', side: e.side==='매수'?'buy':'sell',
-      amount: Math.abs(e.pnl||0)*10, pnl: e.pnl||0, fee: Math.round(Math.abs(e.pnl||0)*0.001)||0, type: '일지'
-    })),
-    ...(Array.isArray(base?.history) ? base.history : []),
-  ];
-
-  const hasData = base.trades > 0 || yearEntries.length > 0;
+  const hasData = YEARLY.trades > 0;
 
   const csvExport = () => {
-    const rows = [['날짜','종목','방향','금액','손익','수수료','유형'],...HISTORY.map(h=>[h.date,h.asset,h.side,h.amount,h.pnl,h.fee,h.type])];
+    // 못 읽은 손익은 빈 칸이다 — 0으로 내보내지 않는다
+    const rows = [['날짜','종목','방향','손익'],...HISTORY.map(h=>[h.date,h.asset,h.side==='buy'?'매수':h.side==='sell'?'매도':'',h.pnl==null?'':h.pnl])];
     const csv = rows.map(r=>r.join(',')).join('\n');
     const blob = new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'});
     const url  = URL.createObjectURL(blob);
@@ -122,7 +92,7 @@ function TaxPage({currency}:{currency:string}) {
     <div style={{opacity:loading?0.6:1,transition:'opacity .3s'}}>
       {/* Year selector */}
       <div style={{display:'flex',gap:6,marginBottom:14}}>
-        {['2023','2024','2025'].map(y=>(
+        {YEARS.map(y=>(
           <button key={y} onClick={()=>selectYear(y)} style={{flex:1,padding:'10px',background:year===y?T.acg:'transparent',color:year===y?T.acl:T.muted,border:`2px solid ${year===y?T.acl:T.border}`,borderRadius:10,fontSize:13,fontWeight:700,cursor:'pointer',transition:'all .15s'}}>
             {y}년{year===y&&<span style={{marginLeft:5,fontSize:9,background:T.acl,color:'#fff',borderRadius:99,padding:'1px 5px'}}>선택</span>}
           </button>
@@ -140,7 +110,7 @@ function TaxPage({currency}:{currency:string}) {
 
       {/* Tabs */}
       <div style={{display:'flex',gap:6,marginBottom:14}}>
-        {([['summary','요약'],['history','거래내역'],['export','📥 내보내기']] as const).map(([id,l])=>(
+        {([['summary','요약'],['history','거래내역'],['calculator','세금 계산기'],['export','📥 내보내기']] as const).map(([id,l])=>(
           <button key={id} onClick={()=>setTab(id)} style={{flex:1,padding:'8px',background:tab===id?T.acg:'transparent',color:tab===id?T.acl:T.muted,border:`1px solid ${tab===id?T.acl:T.border}`,borderRadius:10,fontSize:11,fontWeight:700,cursor:'pointer'}}>{l}</button>
         ))}
       </div>
@@ -148,12 +118,17 @@ function TaxPage({currency}:{currency:string}) {
       {tab==='summary'&&(
         <div>
           <div style={{background:'linear-gradient(135deg,var(--t-card),var(--t-surf))',border:`1px solid ${T.border2}`,borderRadius:18,padding:'18px 16px',marginBottom:14}}>
-            <div style={{color:T.muted,fontSize:11,marginBottom:2}}>{year}년 순 실현손익 (모의)</div>
-            <div style={{color:YEARLY.net>=0?T.grn:T.red,fontSize:28,fontWeight:900,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums'}}>{YEARLY.net>=0?'+':''}{cvt(YEARLY.net,currency)}</div>
-            <div style={{display:'flex',gap:16,marginTop:8,flexWrap:'wrap'}}>
-              {[{l:'실현손익',v:YEARLY.realized,c:T.grn},{l:'수수료',v:-YEARLY.fee,c:T.red},{l:'예상세금',v:-YEARLY.taxEst,c:T.red}].map(r=>(
-                <div key={r.l}><div style={{color:T.muted,fontSize:10}}>{r.l}</div><div style={{color:r.c,fontWeight:700,fontSize:12}}>{r.v>=0?'+':''}{cvt(Math.abs(r.v),currency)}</div></div>
-              ))}
+            <div style={{color:T.muted,fontSize:11,marginBottom:2}}>{year}년 매매일지 실현손익</div>
+            {YEARLY.realized==null?(
+              <div style={{color:T.muted,fontSize:28,fontWeight:900,fontFamily:'Inter,monospace'}}>—</div>
+            ):(
+              <div style={{color:YEARLY.realized>=0?T.grn:T.red,fontSize:28,fontWeight:900,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums'}}>{YEARLY.realized>=0?'+':'-'}{cvt(Math.abs(YEARLY.realized),currency)}</div>
+            )}
+            {YEARLY.unknownPnl>0&&(
+              <div style={{color:T.ylw,fontSize:10,marginTop:6}}>손익을 읽지 못한 일지 {YEARLY.unknownPnl}건이 있어 합계를 적지 않습니다.</div>
+            )}
+            <div style={{color:T.muted,fontSize:10,marginTop:6,lineHeight:1.5}}>
+              일지에는 자산 종류·수수료·공제 칸이 없어 세금을 계산하지 않습니다. 「세금 계산기」 탭에서 값을 넣어 확인하세요.
             </div>
           </div>
 
@@ -162,10 +137,10 @@ function TaxPage({currency}:{currency:string}) {
             <div style={{color:T.txt,fontWeight:700,marginBottom:12}}>{year}년 월별 손익</div>
             <div style={{display:'flex',gap:3,alignItems:'flex-end',height:80}}>
               {MONTHLY.map(m=>{
-                const h = maxPnl > 0 ? Math.abs(m.pnl)/maxPnl*70 : 0;
+                const h = m.pnl==null ? 0 : Math.abs(m.pnl)/maxPnl*70;
                 return (
                   <div key={m.m} style={{flex:1,display:'flex',flexDirection:'column',alignItems:'center',gap:2}}>
-                    <div style={{height:h||2,background:m.pnl>=0?T.grn:T.red,borderRadius:2,width:'100%',minHeight:m.pnl!==0?2:0,opacity:m.pnl===0?0.2:1}}/>
+                    <div title={m.pnl==null?'손익을 읽지 못한 일지가 있습니다':undefined} style={{height:h||2,background:m.pnl==null?T.muted:m.pnl>=0?T.grn:T.red,borderRadius:2,width:'100%',minHeight:m.pnl!==0?2:0,opacity:m.pnl===0?0.2:m.pnl==null?0.5:1}}/>
                     <div style={{color:T.muted,fontSize:7,fontWeight:600}}>{m.m.replace('월','')}</div>
                   </div>
                 );
@@ -175,7 +150,7 @@ function TaxPage({currency}:{currency:string}) {
 
           {/* Stats */}
           <div style={{display:'grid',gridTemplateColumns:'repeat(3,1fr)',gap:8,marginBottom:14}}>
-            {[{l:'총 거래',v:`${YEARLY.trades}건`},{l:'수익',v:`${YEARLY.winTrades}건`},{l:'손실',v:`${YEARLY.lossTrades}건`},{l:'승률',v:YEARLY.trades>0?`${Math.round(YEARLY.winTrades/YEARLY.trades*100)}%`:'—'},{l:'세율',v:`${YEARLY.taxRate}%`},{l:'예상세금',v:cvt(YEARLY.taxEst,currency)}].map(s=>(
+            {[{l:'총 거래',v:`${YEARLY.trades}건`},{l:'수익',v:`${YEARLY.wins}건`},{l:'손실',v:`${YEARLY.losses}건`},{l:'승률',v:YEARLY.winRatePct==null?'—':`${YEARLY.winRatePct}%`},{l:'손익 읽음',v:`${YEARLY.known}건`},{l:'손익 미상',v:`${YEARLY.unknownPnl}건`}].map(s=>(
               <Card key={s.l} style={{padding:'10px 8px',textAlign:'center'}}>
                 <div style={{color:T.muted,fontSize:9,marginBottom:3}}>{s.l}</div>
                 <div style={{color:T.txt,fontWeight:700,fontSize:12}}>{s.v}</div>
@@ -196,11 +171,14 @@ function TaxPage({currency}:{currency:string}) {
                   <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
                     <div>
                       <div style={{color:T.txt,fontSize:11,fontWeight:700}}>{h.asset}</div>
-                      <div style={{color:T.muted,fontSize:9}}>{h.date} · {h.type}</div>
+                      <div style={{color:T.muted,fontSize:9}}>{h.date} · 일지</div>
                     </div>
                     <div style={{textAlign:'right'}}>
-                      <div style={{color:(h.pnl||0)>=0?T.grn:T.red,fontSize:11,fontWeight:700}}>{(h.pnl||0)>=0?'+':''}{cvt(Math.abs(h.pnl||0),currency)}</div>
-                      <div style={{color:T.muted,fontSize:9}}>수수료 {cvt(h.fee,currency)}</div>
+                      {h.pnl==null?(
+                        <div style={{color:T.muted,fontSize:11,fontWeight:700}}>손익 미상</div>
+                      ):(
+                        <div style={{color:h.pnl>=0?T.grn:T.red,fontSize:11,fontWeight:700}}>{h.pnl>=0?'+':'-'}{cvt(Math.abs(h.pnl),currency)}</div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -278,7 +256,7 @@ function TaxPage({currency}:{currency:string}) {
           </Card>
           <div style={{background:A(T.ylw,'12'),border:`1px solid ${A(T.ylw,'30')}`,borderRadius:10,padding:'10px 14px'}}>
             <div style={{color:T.ylw,fontWeight:700,fontSize:11,marginBottom:4}}>⚠️ 세금 안내</div>
-            <div style={{color:T.muted,fontSize:10,lineHeight:1.6}}>이 데이터는 모의투자 기록입니다. 실제 세금 신고는 공인 세무사와 상담하세요. 예상 세금 계산은 교육 목적입니다.</div>
+            <div style={{color:T.muted,fontSize:10,lineHeight:1.6}}>이 데이터는 사용자가 적은 매매일지입니다. 거래소 체결 기록이 아닙니다. 실제 세금 신고는 공인 세무사와 상담하세요. 예상 세금 계산은 교육 목적입니다.</div>
           </div>
         </div>
       )}
