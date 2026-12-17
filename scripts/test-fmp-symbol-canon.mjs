@@ -61,6 +61,8 @@ async function call(rawQuery, { withKey = true } = {}) {
 
 // ── 거절해야 하는 것: 바깥 요청이 0건이어야 한다 ───────────────────────────
 const REJECT = [
+  ['symbol=.', '단일 점 경로 구간'],
+  ['symbol=..', '상위 디렉터리 경로 구간'],
   ['symbol=AAPL%3Fapikey%3DSTOLEN%26x%3D', '물음표 — 질의 시작점을 앞으로 당긴다'],
   ['symbol=AAPL%2F..%2F..%2Fv3%2Fprofile%2FTSLA', '슬래시·점점 — 같은 호스트의 다른 엔드포인트'],
   ['symbol=AAPL%23frag', '우물정 — apikey 가 조각 안으로 들어간다'],
@@ -99,6 +101,15 @@ test('키가 없는 가지에서도 모양이 틀리면 거절한다 (관문이 
   assert.equal(r.status, 400);
   assert.equal(r.body.code, 'BAD_SYMBOL');
 });
+
+for (const symbol of ['.', '..']) {
+  test(`거절: 키가 없어도 경로 구간 ${symbol}은 티커가 아니다`, async () => {
+    const r = await call('symbol=' + encodeURIComponent(symbol), { withKey: false });
+    assert.equal(r.status, 400);
+    assert.equal(r.body.code, 'BAD_SYMBOL');
+    assert.deepEqual(r.urls, []);
+  });
+}
 
 // ── 통과해야 하는 것: 진짜 티커는 하나도 막히지 않는다 ─────────────────────
 const ACCEPT = [

@@ -30,7 +30,8 @@ export async function GET(req: NextRequest) {
 
   // 모양이 틀린 것은 시세가 0인 종목이 아니라 **조회하지 못한 것**이다.
   // 지어낸 0원 시세를 돌려주지 않고 거절한다.
-  if (!US_TICKER_SHAPE.test(symbol)) {
+  // encodeURIComponent는 점을 남긴다. URL이 정규화하는 경로 구간은 티커가 아니다.
+  if (!US_TICKER_SHAPE.test(symbol) || symbol === '.' || symbol === '..') {
     return NextResponse.json(
       {
         ok: false,
