@@ -19,7 +19,7 @@ import {
   primaryCardOf, stopStrategyEffect,
   alertsOf, FEED_LAG_WARN_SEC,
   scheduleSummaryOf,
-  paperEvalViewOf,
+  paperEvalViewOf, paperAmountText,
 } from './autoOverview';
 import { evaluateBattle, DEFAULT_MIN_MARGIN } from '../strategies/dailyBattle';
 
@@ -532,5 +532,28 @@ export function runAutoOverviewTests() {
     assert(!src.includes('?? []'), '봇 목록을 빈 배열로 접고 있다');
     // NaN 비교자로 최신을 고르는 자리
     assert(!src.includes('.sort('), '카드가 다시 자기 안에서 정렬한다');
+  });
+
+  test('★ 모의 계좌 금액 — 못 읽은 칸을 0이나 다른 수로 적지 않는다', () => {
+    // `Number(raw)`로 읽던 때 실측: ' ' → "0 USDT", [] → "0 USDT",
+    // '0x32' → "50 USDT", true → "1 USDT", [99] → "99 USDT".
+    for (const bad of [' ', '\t', [], [99], '0x32', '0b101', true, false, 'abc', NaN, Infinity, null, undefined, '']) {
+      eq(paperAmountText(bad as any), '확인 불가', `입력 ${JSON.stringify(bad)}`);
+    }
+  });
+
+  test('모의 계좌 금액 — 읽힌 수는 그대로 적는다 (0·음수 포함)', () => {
+    eq(paperAmountText('10000'), '10,000 USDT');
+    eq(paperAmountText(1234.567), '1,234.57 USDT');
+    eq(paperAmountText(0), '0 USDT');
+    eq(paperAmountText('-12.5'), '-12.5 USDT');
+  });
+
+  test('★ 배선 — 개요 카드가 금액을 정본으로 적는다', () => {
+    const src = readFileSync(
+      join(process.cwd(), 'src/components/trading/PaperOperationsOverview.tsx'), 'utf8');
+    assert(src.includes('paperAmountText(data.account?.balance)'), '잔고를 정본으로 적지 않는다');
+    assert(src.includes('paperAmountText(data.account?.total_pnl)'), '누적 손익을 정본으로 적지 않는다');
+    assert(!/Number\(raw\)/.test(src), '카드가 다시 Number()로 금액을 읽는다');
   });
 }
