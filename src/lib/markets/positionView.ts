@@ -207,3 +207,69 @@ export function derivePosition(p: RawPosition): PositionView {
 export function closeSideFor(side: 'LONG' | 'SHORT'): 'BUY' | 'SELL' {
   return side === 'LONG' ? 'SELL' : 'BUY';
 }
+
+// ── 포지션 목록을 읽었는가 ─────────────────────────────────────
+//
+// **못 읽은 목록은 빈 목록이 아니다.** 화면이 `Array.isArray(acct?.positions)
+// ? acct.positions : []` 로 접고 있었고, Gate 가 보내는 `positionsReadable:
+// false` 깃발을 아무도 읽지 않았다(Binance 는 깃발 자체가 없었다). 그래서
+// 포지션 조회 실패가
+//
+//   · 포지션 탭 — 「열린 포지션이 없습니다」
+//   · 고아 보호주문 경고 — 「포지션 없는 보호 주문 N건 … 아래 목록에서
+//     취소하세요」 (← **살아 있는 손절을 지우라고 권한다**)
+//   · 현물 vs 선물 — 「선물 포지션 없음」 · 반쪽 순노출
+//
+// 로 그려졌다. 셋 다 확인한 적 없는 사실이다.
+
+export interface FuturesPositionsRead {
+  /** 읽은 포지션 줄. **모르면 `null`** — 빈 배열(진짜 0건)과 다르다 */
+  rows: RawPosition[] | null;
+  /** 못 읽은 이유. 읽었으면 빈 문자열 */
+  reason: string;
+}
+
+/**
+ * `/api/binance/futures/account` 응답에서 포지션 목록을 읽는다.
+ *
+ * - 응답이 없다 → 모른다
+ * - `positionsReadable === false` → 모른다 (배열이 와도 — 실패 시 `[]` 를 싣는다)
+ * - `positions` 가 배열이 아니다 → 모른다
+ * - 깃발이 없는 예전 모양이라도 배열이면 읽은 것으로 본다
+ */
+export function readFuturesPositions(acct: unknown): FuturesPositionsRead {
+  if (acct == null || typeof acct !== 'object') {
+    return { rows: null, reason: '선물 계좌를 아직 읽지 못했습니다' };
+  }
+  const a = acct as Record<string, unknown>;
+  const msg = typeof a.positionMsg === 'string' && a.positionMsg.trim() !== '' ? a.positionMsg.trim() : '';
+  if (a.positionsReadable === false || !Array.isArray(a.positions)) {
+    return {
+      rows: null,
+      reason: `${msg || '포지션 목록을 읽지 못했습니다'} — 포지션이 없다는 뜻이 아닙니다`,
+    };
+  }
+  return { rows: a.positions as RawPosition[], reason: '' };
+}
+
+/**
+ * 수량이 0 이 아닌 포지션의 종목 집합.
+ *
+ * **종목이나 수량을 못 읽은 줄이 하나라도 있으면 `null`이다.** 그 줄이
+ * 찾는 종목의 포지션일 수 있다 — 예전 식(`Math.abs(Number(p?.amount ?? 0)) > 0`)
+ * 은 `'abc'` · `null` 수량을 「보유 없음」으로 읽었고, 그 종목의 손절이
+ * 고아로 적혔다.
+ */
+export function heldSymbolsOf(rows: RawPosition[] | null | undefined): Set<string> | null {
+  if (!Array.isArray(rows)) return null;
+  const out = new Set<string>();
+  for (const p of rows) {
+    if (p == null || typeof p !== 'object') return null;
+    const sym = typeof p.symbol === 'string' ? p.symbol.trim().toUpperCase() : '';
+    if (!sym) return null;
+    const amt = positionAmountOrNull(p.amount ?? (p as any).positionAmt);
+    if (amt == null) return null;
+    if (amt !== 0) out.add(sym);
+  }
+  return out;
+}

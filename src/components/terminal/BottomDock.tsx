@@ -16,7 +16,8 @@ import { useTerminal } from './TerminalContext';
 import { MarketCompare } from './MarketSwitch';
 import { WalletTreePanel } from './WalletTree';
 import { LedgerPanel } from './LedgerPanel';
-import { derivePosition, closeSideFor } from '@/lib/markets/positionView';
+import { derivePosition, closeSideFor, readFuturesPositions, heldSymbolsOf } from '@/lib/markets/positionView';
+import { readSymbolPositions } from '@/lib/strategies/combined';
 import { splitOrders, fmtNum } from '@/lib/markets/orderView';
 import { cycleState } from '@/lib/engine/orderCycle';
 import { findAnyStop } from '@/lib/engine/stopVerify';
@@ -142,7 +143,11 @@ function BottomDockInner({ onBalance, flow, stickyTop }: {
     finally { setKilling(false); }
   };
 
-  const positions: any[] = Array.isArray(acct?.positions) ? acct.positions : [];
+  // **포지션 목록을 못 읽었으면 null이다.** 예전에는 `: []`로 접혀서 조회
+  // 실패가 「열린 포지션이 없습니다」로, 살아 있는 손절이 「포지션 없는 보호
+  // 주문 — 취소하세요」로 그려졌다. 판정은 `positionView.readFuturesPositions`.
+  const posRead = readFuturesPositions(acct);
+  const positions: any[] = posRead.rows ?? [];
   // **못 읽었으면 null이다.** 예전에는 `: []`로 떨어졌다 — 조회 실패가
   // "미체결 주문이 없습니다"로 그려졌고, 그건 확인한 적 없는 사실이다.
   // 못 여는 것은 불편이고 못 닫는 것은 사고다: 손절이 있는데 없다고 하면
@@ -256,7 +261,9 @@ function BottomDockInner({ onBalance, flow, stickyTop }: {
               </div>
         ) : (
           positions.length === 0
-            ? <Empty t={acct ? '열린 포지션이 없습니다' : '거래소 연결을 선택하면 표시됩니다'}/>
+            ? <Empty t={!acct ? '거래소 연결을 선택하면 표시됩니다'
+                : posRead.rows == null ? posRead.reason
+                : '열린 포지션이 없습니다'}/>
             : <div>
                 {positions.map((p: any) => (
                   <PositionCard key={p.symbol} p={p}
@@ -284,7 +291,7 @@ function BottomDockInner({ onBalance, flow, stickyTop }: {
                 이 자리가 사이클의 마지막 단계('남은 보호 주문 제거')이고,
                 지금까지 아무도 안 보고 있었다. 두면 다음 진입이 이 손절에
                 걸린다 — 반대 방향으로 들어가면 즉시 발동한다. */}
-            <OrphanProtectionNotice orders={open} positions={positions}/>
+            <OrphanProtectionNotice orders={open} positions={posRead.rows}/>
             <OpenOrdersPanel orders={open} why={acct?.openOrdersMsg ?? null}
               auth={auth} connId={connId} onChanged={load}/>
           </>
@@ -456,12 +463,13 @@ function CombinedTab({ acct }: { acct: any }) {
     return () => { alive = false; };
   }, [auth, connId, base]);
 
-  // 선물 순수량 — 조회를 못 했으면 0이 아니라 null이다
-  const positions: any[] = Array.isArray(acct?.positions) ? acct.positions : [];
-  const futuresQty = acct == null ? null
-    : positions
-        .filter((p: any) => String(p.symbol) === symbol.id)
-        .reduce((sum: number, p: any) => sum + (Number(p.amount) || 0), 0);
+  // 선물 순수량 — 조회를 못 했으면 0이 아니라 null이다.
+  // 예전에는 못 읽은 수량을 `|| 0`으로 더하고 조회 실패를 빈 목록으로 읽어
+  // 「선물 포지션 없음」과 반쪽 순노출을 적었다. `/api/strategies/combined`
+  // 와 같은 정본(`readSymbolPositions`)으로 읽는다 — 판정을 두 벌 두지 않는다.
+  const futRows = readFuturesPositions(acct).rows;
+  const futuresQty = futRows == null ? null
+    : readSymbolPositions({ ok: true, positions: futRows }, symbol.id).qty;
 
   return (
     <div style={{ padding: 14, maxWidth: 420 }}>
@@ -1815,17 +1823,17 @@ function PaperPositionCard({ p, auth, onClosed, onPick }: {
  * 두 벌이 되고, 두 벌이 되면 한쪽만 고쳐진다.
  */
 function OrphanProtectionNotice(
-  { orders, positions }: { orders: any[] | null; positions: any[] },
+  { orders, positions }: { orders: any[] | null; positions: any[] | null },
 ) {
   const orphans = useMemo(() => {
     // **못 읽었으면 판정하지 않는다.** 빈 배열과 null은 다르다 —
     // 조회 실패를 '주문 없음'으로 읽으면 고아가 없다고 단정하게 된다.
     if (!Array.isArray(orders) || orders.length === 0) return [];
-    const symbolsWithPosition = new Set(
-      (Array.isArray(positions) ? positions : [])
-        .filter(p => Math.abs(Number(p?.amount ?? p?.positionAmt ?? 0)) > 0)
-        .map(p => String(p?.symbol || '').toUpperCase()),
-    );
+    // 포지션도 같다. 목록을 못 읽었거나 수량·종목을 못 읽은 줄이 있으면
+    // **어느 종목에 포지션이 없는지 모른다** — 그때 「취소하세요」를 띄우면
+    // 살아 있는 손절을 지우라고 권하는 것이다.
+    const symbolsWithPosition = heldSymbolsOf(positions);
+    if (symbolsWithPosition == null) return [];
     const bySymbol = new Map<string, any[]>();
     for (const o of orders) {
       const sym = String(o?.symbol || '').toUpperCase();
