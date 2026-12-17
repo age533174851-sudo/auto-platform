@@ -163,10 +163,53 @@ const stopCardAt = code[AUTO].indexOf('긴급 정지');
 if (stopCardAt < 0) {
   err(`${AUTO}: 긴급 정지 카드를 찾지 못했습니다 — 이 검사가 무엇을 보는지 다시 확인하세요`);
 } else {
-  const end = code[AUTO].indexOf('</Card>', stopCardAt);
-  const card = code[AUTO].slice(stopCardAt, end < 0 ? stopCardAt + 1500 : end);
-  const cardNeed = (re, msg) => { if (!re.test(card)) err(`${AUTO} 긴급정지 카드: ${msg}`); };
-  const cardDeny = (re, msg) => { if (re.test(card)) err(`${AUTO} 긴급정지 카드: ${msg}`); };
+  /**
+   * 카드 구간은 **짝 맞는** 닫는 태그까지다.
+   *
+   * 예전에는 첫 `</Card>`까지였다:
+   *
+   *     const end = code[AUTO].indexOf('</Card>', stopCardAt);
+   *     const card = code[AUTO].slice(stopCardAt, end < 0 ? stopCardAt + 1500 : end);
+   *
+   * 카드 안에 `<Card>`가 하나라도 중첩되면 구간이 **그 중첩의 닫는 태그에서
+   * 끊긴다.** `ed00c1a4`에서 실제로 쟀다
+   * (`scripts/test-truth-claims-card-scope.mjs`가 같은 것을 잰다):
+   *
+   *   · 대조 — 카드 안에 `즉시 중단 조치가 적용됩니다`를 넣으면 rc=1
+   *   · 거짓 초록 — 같은 문구를 **중첩 `<Card>…</Card>` 뒤**에 두면 rc=0
+   *
+   * 이 문구에는 **파일 전체 백스톱이 없다.** 아래 `deny(f, …)`는 어미
+   * (`합니다|됩니다|한다|시킵니다`)를 요구하므로 `즉시 중단 조치가` 는 걸리지
+   * 않는다. 그래서 카드 규칙이 유일한 관문이고, 끊기면 거짓말이 그대로 나간다 —
+   * 버튼은 예약만 끄는데 카드가 "즉시 중단"을 약속하는 상태다. 이 검사기
+   * 머리말이 적어 둔 바로 그 고장이다.
+   *
+   * 중첩 깊이를 센다. `긴급 정지` 글자는 **이미 카드 안**이므로 깊이 1에서
+   * 시작한다. 자기닫음(`<Card … />`)은 열지 않는다.
+   *
+   * 짝을 **못 찾으면 통과시키지 않는다** — 예전의 `+1500` 되돌림은 구간을
+   * 조용히 바꾸고, 거기서 난 통과는 아무것도 뜻하지 않는다.
+   */
+  const cardRegion = (src, from) => {
+    const re = /<Card\b[^>]*?(\/)?>|<\/Card>/g;
+    re.lastIndex = from;
+    let depth = 1;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      if (m[0] === '</Card>') {
+        depth -= 1;
+        if (depth === 0) return src.slice(from, m.index);
+      } else if (!m[1]) depth += 1;
+      }
+    return null;
+  };
+  const card = cardRegion(code[AUTO], stopCardAt);
+  if (card == null) {
+    err(`${AUTO}: 긴급 정지 카드의 짝 맞는 </Card>를 찾지 못했습니다`
+      + ' — 구간을 정하지 못한 것을 통과로 적지 않습니다');
+  }
+  const cardNeed = (re, msg) => { if (card != null && !re.test(card)) err(`${AUTO} 긴급정지 카드: ${msg}`); };
+  const cardDeny = (re, msg) => { if (card != null && re.test(card)) err(`${AUTO} 긴급정지 카드: ${msg}`); };
 
   cardDeny(/모든\s*(자동매매|전략|봇|예약)[^.\n]{0,20}(즉시\s*)?(중단|정지)/,
     '"모든 …를 중단합니다"라고 약속합니다 — 버튼은 예약을 끌 뿐이고 청산도 주문 취소도 하지 않습니다');
