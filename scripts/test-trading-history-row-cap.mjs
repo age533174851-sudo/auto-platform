@@ -47,10 +47,10 @@ const CAP = hist.TRADING_HISTORY_ROW_CAP;
 const NOW = Date.parse('2026-12-17T12:00:00Z');
 
 /** 거래소 장부를 흉내 낸다. 질의가 요청한 limit 을 그대로 지킨다. */
-function fakeSb(allRows, { error = null, notArray = false } = {}) {
+function fakeSb(allRows, { error = null, notArray = false, serverCap = Infinity, count = allRows.length, omitCount = false } = {}) {
   const seen = { limit: null, eqs: [], table: null };
   const builder = {
-    select: () => builder,
+    select: (_columns, options) => { seen.selectOptions = options; return builder; },
     eq: (k, v) => { seen.eqs.push([k, v]); return builder; },
     gte: () => builder,
     order: () => builder,
@@ -58,7 +58,7 @@ function fakeSb(allRows, { error = null, notArray = false } = {}) {
     then: (res) => {
       if (error) return res({ data: null, error });
       if (notArray) return res({ data: { not: 'an array' }, error: null });
-      return res({ data: allRows.slice(0, seen.limit ?? allRows.length), error: null });
+      return res({ data: allRows.slice(0, Math.min(seen.limit ?? allRows.length, serverCap)), error: null, ...(omitCount ? {} : { count }) });
     },
   };
   return { sb: { from: (t) => { seen.table = t; return builder; } }, seen };
@@ -81,6 +81,44 @@ test('상한보다 한 줄 더 요청한다 — 그래야 잘렸는지 알 수 �
   const { sb, seen } = fakeSb(todayEntries(10));
   await hist.collectTradingHistory(sb, ARGS);
   assert.equal(seen.limit, CAP + 1, `${CAP}+1 줄을 요청해야 한다 (지금 ${seen.limit})`);
+  assert.deepEqual(seen.selectOptions, { count: 'exact' });
+});
+
+test('서버 상한500이 요청501보다 작아도 잘린501번째 줄을 감지한다', async () => {
+  const { sb } = fakeSb(todayEntries(CAP + 1), { serverCap: CAP });
+  const r = await hist.collectTradingHistory(sb, ARGS);
+  assert.equal(r.known, false);
+  assert.equal(r.history.entriesToday, 0);
+  assert.match(r.reason, /건수|다 읽/);
+});
+
+test('서버 상한과 정확한 전체 건수가500이면 기존 판독을 유지한다', async () => {
+  const { sb } = fakeSb(todayEntries(CAP), { serverCap: CAP });
+  const r = await hist.collectTradingHistory(sb, ARGS);
+  assert.equal(r.known, true);
+  assert.equal(r.history.entriesToday, CAP);
+});
+
+for (const count of [null, NaN, Infinity, -1, 1.5, '3']) {
+  test(`정확한 전체 건수를 읽지 못하면 알려진 이력으로 확정하지 않는다: ${String(count)}`, async () => {
+    const { sb } = fakeSb(todayEntries(3), { count });
+    const r = await hist.collectTradingHistory(sb, ARGS);
+    assert.equal(r.known, false);
+    assert.equal(r.history.entriesToday, 0);
+  });
+}
+
+for (const count of [2, 4]) {
+  test(`전체 건수${count}와 수신3줄이 다르면 완전한 목록이 아니다`, async () => {
+    const { sb } = fakeSb(todayEntries(3), { count });
+    const r = await hist.collectTradingHistory(sb, ARGS);
+    assert.equal(r.known, false);
+  });
+}
+
+test('전체 건수 칸이 아예 없으면 완전한 이력으로 확정하지 않는다', async () => {
+  const { sb } = fakeSb(todayEntries(3), { omitCount: true });
+  assert.equal((await hist.collectTradingHistory(sb, ARGS)).known, false);
 });
 
 test(`정확히 ${CAP}건이면 다 읽은 것이다`, async () => {

@@ -196,7 +196,7 @@ export async function collectTradingHistory(
     // 하루치면 충분하다. 종목 쿨다운도 분 단위라 하루를 넘지 않는다.
     const since = new Date(utcDayStart(now)).toISOString();
     let q = (sb.from('live_orders') as any)
-      .select('symbol, side, reduce_only, status, created_at')
+      .select('symbol, side, reduce_only, status, created_at', { count: 'exact' })
       .eq('user_id', args.userId)
       .gte('created_at', since)
       .order('created_at', { ascending: false })
@@ -207,7 +207,7 @@ export async function collectTradingHistory(
     // 깎으면, 연습이 실전을 막는 것이 된다.
     if (args.connectionId) q = q.eq('connection_id', args.connectionId);
 
-    const { data, error } = await q;
+    const { data, error, count } = await q;
     if (error) {
       return { known: false, history: empty, reason: `주문 이력을 읽지 못했습니다 (${error.message})` };
     }
@@ -232,6 +232,12 @@ export async function collectTradingHistory(
       return { known: false, history: empty,
         reason: `오늘 주문이 ${TRADING_HISTORY_ROW_CAP}건을 넘어 다 읽지 못했습니다 `
           + '— 진입 횟수·종목 쿨다운을 확인할 수 없어 통과시키지 않습니다' };
+    }
+    // 서버 상한이 요청한 501줄보다 작을 수 있다. 정확한 전체 건수와
+    // 수신 줄 수가 일치할 때만 잘리지 않은 목록으로 확인한다.
+    if (!Number.isSafeInteger(count) || count !== data.length) {
+      return { known: false, history: empty,
+        reason: '읽은 주문 수와 전체 건수를 확인하지 못했습니다 — 다 읽은 이력으로 판단하지 않습니다' };
     }
     return {
       known: true,
