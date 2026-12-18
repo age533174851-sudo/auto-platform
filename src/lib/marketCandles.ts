@@ -148,8 +148,12 @@ async function fetchBinance(asset: string, timeframe: string, limit: number): Pr
 
   const symbol = toBinanceSymbol(asset);
   try {
+    // 종목은 밖에서 온 글자다. 감싸지 않으면 `#` 뒤가 조각(fragment)으로
+    // 잘려 interval·limit 이 아예 서버에 가지 않고, 그래서 돌아온 400을
+    // "페어가 없습니다"로 옮겨 적게 된다 — 물어보지 못한 것을 없다고
+    // 단정하는 것이다. 아래 Yahoo 경로는 처음부터 감싸고 있었다.
     const r = await fetch(
-      `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`,
+      `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(symbol)}&interval=${interval}&limit=${limit}`,
       { signal: AbortSignal.timeout(9000) },
     );
     if (r.status === 400) {
