@@ -162,6 +162,67 @@ export function runRiskContextTests() {
     // 중요한 것은 **손익 합계**에 안 섞이는 것이고, 그건 위 소스 선택으로 정해진다.
   });
 
+  // ══ **열린 위험 — 0과 '모름'을 구분한다** ══
+  //
+  // position_plans 조회가 { data: null, error }를 돌려주면 error를 안 보고
+  // currentOpenRisk 0으로 남겼다. 깨진 risk_amount도 `Number(x) || 0`으로
+  // 0이 됐다. 0은 '열린 위험 없음'으로 읽혀 전체 위험 한도가 언제나 통과한다.
+  /** position_plans만 원하는 모양으로 답하는 가짜 Supabase */
+  const plansSb = (plans: { data: any; error: any } | 'throw') => ({
+    from(table: string) {
+      const chain: any = {
+        select: () => chain, eq: () => chain, gte: () => chain,
+        order: () => chain, limit: () => chain,
+        maybeSingle: async () => ({ data: null, error: null }),
+        then: (res: any, rej: any) => {
+          if (table !== 'position_plans') return res({ data: [], error: null });
+          if (plans === 'throw') return rej(new Error('network down'));
+          return res(plans);
+        },
+      };
+      return chain;
+    },
+  });
+
+  test('열린 위험 조회가 error를 돌려주면 0이 아니라 null이다', async () => {
+    const ctx = await buildRiskContext(
+      plansSb({ data: null, error: { message: 'relation does not exist' } }) as any,
+      { userId: 'u1', mode: 'LIVE' });
+    eq(ctx.currentOpenRisk, null, '못 읽은 열린 위험을 0으로 적었다');
+    assert(ctx.warnings.some(w => w.includes('열린 위험')),
+      '조용히 넘어갔다: ' + ctx.warnings.join(' / '));
+  });
+
+  test('열린 위험 조회가 던져도 null이다', async () => {
+    const ctx = await buildRiskContext(plansSb('throw') as any, { userId: 'u1', mode: 'LIVE' });
+    eq(ctx.currentOpenRisk, null, '던진 조회를 0으로 적었다');
+  });
+
+  test('응답이 배열이 아니면 null이다', async () => {
+    const ctx = await buildRiskContext(
+      plansSb({ data: { risk_amount: 100 }, error: null }) as any, { userId: 'u1', mode: 'LIVE' });
+    eq(ctx.currentOpenRisk, null);
+  });
+
+  test('승인된 계획의 risk_amount가 깨져 있으면 null이다 — 그 줄을 0으로 세지 않는다', async () => {
+    for (const bad of [null, 'abc', '', undefined, 'Infinity']) {
+      const ctx = await buildRiskContext(
+        plansSb({ data: [{ risk_amount: 100 }, { risk_amount: bad }], error: null }) as any,
+        { userId: 'u1', mode: 'LIVE' });
+      eq(ctx.currentOpenRisk, null, `risk_amount=${String(bad)}을 0으로 셌다`);
+    }
+  });
+
+  test('읽힌 열린 위험은 그대로 더한다 — 정상 0도 0이다', async () => {
+    const a = await buildRiskContext(
+      plansSb({ data: [{ risk_amount: 100 }, { risk_amount: '250.5' }], error: null }) as any,
+      { userId: 'u1', mode: 'LIVE' });
+    eq(a.currentOpenRisk, 350.5);
+    const b = await buildRiskContext(
+      plansSb({ data: [], error: null }) as any, { userId: 'u1', mode: 'LIVE' });
+    eq(b.currentOpenRisk, 0, '확인한 빈 목록은 0이다');
+  });
+
   // ══ 100배가 30배로 잘리던 자리 ══
   //
   // 배율은 명목가 ÷ 증거금 예산으로 역산된다. 그런데 명목가에는 따로

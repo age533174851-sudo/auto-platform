@@ -7,7 +7,11 @@ import { defaultPaperAccountId } from './paperScope';
 
 export interface RiskContext {
   config: RiskConfig;
-  currentOpenRisk: number;
+  /**
+   * 현재 열린 위험의 합 ($). **못 읽었으면 null이다 — 0이 아니다.**
+   * 0은 '열린 위험 없음'으로 읽혀 전체 위험 한도가 언제나 통과한다.
+   */
+  currentOpenRisk: number | null;
   consecutiveLosses: number;   // Veto의 CONSECUTIVE_LOSSES 판정용    // 현재 열린 포지션들의 합산 위험액 ($)
   source: 'exchange' | 'paper' | 'fallback';
   warnings: string[];
@@ -311,20 +315,48 @@ export async function buildRiskContext(
   }
 
   // ── 4) 현재 열린 위험 (승인된 계획 중 아직 청산 안 된 것) ──
-  let currentOpenRisk = 0;
+  //
+  // **못 읽었으면 0이 아니라 null이다.** 예전에는 조회의 `error`를 안 보고
+  // `Number(r.risk_amount) || 0`으로 더했다. 조회가 실패하거나 줄 하나가
+  // 깨져도 열린 위험이 0(또는 덜 센 값)이 되어 `보유 + 신규 ≤ 한도`가
+  // 통과했다 — 오늘 실현손익(위 3)과 같은 모양의 구멍이다.
+  // riskManager.planPosition이 null을 받으면 OPEN_RISK_UNKNOWN으로 막는다.
+  //
+  // 사용자가 없으면 물어볼 장부가 없다 — 그때는 예전대로 0이다(그 경우
+  // 일일 손실을 확인하지 못해 어차피 진입이 막힌다).
+  let currentOpenRisk: number | null = 0;
   if (sb && opts.userId) {
+    let why: string | null = null;
     try {
       const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
-      const { data } = await sb
+      const { data, error } = await sb
         .from('position_plans')
         .select('risk_amount')
         .eq('user_id', opts.userId)
         .eq('approved', true)
         .gte('created_at', since);
-      if (Array.isArray(data)) {
-        currentOpenRisk = data.reduce((a: number, r: any) => a + (Number(r.risk_amount) || 0), 0);
+      if (error) why = `position_plans: ${error.message || '조회 오류'}`;
+      else if (!Array.isArray(data)) why = 'position_plans: 응답이 배열이 아닙니다';
+      else {
+        let sum = 0;
+        for (const r of data) {
+          // 승인된 계획에는 riskManager가 언제나 risk_amount를 적는다.
+          // 비어 있거나 수가 아니면 그 줄은 못 읽은 것이다.
+          const raw = (r as any)?.risk_amount;
+          const v = typeof raw === 'number' ? raw
+            : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN);
+          if (!Number.isFinite(v)) { why = 'position_plans: risk_amount를 읽지 못한 줄이 있습니다'; break; }
+          sum += v;
+        }
+        if (why === null) currentOpenRisk = sum;
       }
-    } catch { /* 없으면 0 */ }
+    } catch (e: any) {
+      why = `position_plans: ${e?.message || e}`;
+    }
+    if (why !== null) {
+      currentOpenRisk = null;
+      warnings.push(`현재 열린 위험을 확인하지 못했습니다 — 전체 위험 한도를 평가할 수 없습니다 (${why})`);
+    }
   }
 
   // ── 연속 손실 (Veto 입력) ──

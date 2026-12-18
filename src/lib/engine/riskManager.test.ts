@@ -228,6 +228,34 @@ export function runRiskManagerTests() {
     eq(p.rejectCode, 'DAILY_PNL_UNKNOWN', '못 읽은 숫자를 근거로 판정했다');
   });
 
+  // ── **못 읽은 열린 위험을 '열린 위험 없음'으로 세지 않는다** ──
+  //
+  // buildRiskContext는 position_plans 조회가 실패하면 currentOpenRisk를
+  // 0으로 남겼다. 0이면 `보유 0 + 신규 ≤ 한도`가 언제나 참이라
+  // TOTAL_RISK_LIMIT가 있는 척만 한다. 못 읽은 것은 null로 오고, 그 null은
+  // 한도 판정의 숫자로 쓰이지 않는다.
+  test('열린 위험을 확인하지 못했으면 진입하지 않는다', () => {
+    const p = planPosition(signal(), cfg(), null);
+    eq(p.approved, false, '전체 위험 한도를 모르는 채로 통과했다');
+    eq(p.rejectCode, 'OPEN_RISK_UNKNOWN');
+  });
+
+  test('확인한 열린 위험 0은 통과한다 — 0 자체는 문제가 아니다', () => {
+    const p = planPosition(signal(), cfg(), 0);
+    assert(p.rejectCode !== 'OPEN_RISK_UNKNOWN', '확인한 0을 막았다');
+  });
+
+  test('확인한 열린 위험이 한도를 넘으면 여전히 TOTAL_RISK_LIMIT다', () => {
+    // 자산 100,000 · 한도 5% = 5,000 · 신규 1% = 1,000
+    const p = planPosition(signal(), cfg(), 4_500);
+    eq(p.rejectCode, 'TOTAL_RISK_LIMIT');
+  });
+
+  test('세 번째 인자를 안 넘기면 예전대로 — 백테스트 호출자를 막지 않는다', () => {
+    const p = planPosition(signal(), cfg());
+    assert(p.rejectCode !== 'OPEN_RISK_UNKNOWN', 'undefined를 모름으로 읽었다');
+  });
+
   test('손절 거리가 0이면 위험 계산이 불가하므로 거부한다', () => {
     const p = planPosition(signal({ stopLoss: 100_000 }), cfg());
     eq(p.approved, false);
