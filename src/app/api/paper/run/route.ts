@@ -32,6 +32,7 @@ import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { planExits, planEntry, readRunnerConfigRead, type OpenPaperPos } from '@/lib/engine/paperRunner';
+import { exitSide } from '@/lib/engine/exitRules';
 import {
   ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL, DEFAULT_ENTRY_SIGNAL,
   parseEntrySignal, type EntrySignalId,
@@ -75,12 +76,25 @@ async function markPriceOf(symbol: string): Promise<number | null> {
   } catch { return null; }
 }
 
-function toOpenPos(r: any): OpenPaperPos {
+/**
+ * DB 줄 → 러너가 판정할 포지션. **방향을 못 읽으면 null** — 부르는 쪽이
+ * 미룬 것으로 센다.
+ *
+ * 예전 이 자리는 `String(r.side).toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG'`
+ * 이었다. 'SHORT'가 아닌 모든 것(null · '' · 'BUY' · ' short ')이 롱이 되어,
+ * 정본 `exitOnBar`의 「방향을 모르면 닫지 않는다」에 닿기도 전에 지어낸
+ * 방향이 들어갔다 — 이익 중인 숏(' short ')이 「손절 도달」로 닫혔다.
+ * exit-monitor(`paperExitSweep`)는 같은 줄을 정본 `exitSide`로 읽는다.
+ * 판정은 그 하나다 — 여기서 또 적으면 두 경로가 같은 포지션에 다른 답을 낸다.
+ */
+function toOpenPos(r: any): OpenPaperPos | null {
+  const side = exitSide(r?.side);
+  if (side == null) return null;
   const n = (v: any) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
   return {
     id: String(r.id),
     symbol: String(r.symbol || '').toUpperCase(),
-    side: String(r.side).toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG',
+    side,
     fillPrice: Number(r.fill_price) || Number(r.entry_price) || 0,
     quantity: Number(r.quantity) || 0,
     stopLoss: n(r.stop_loss),
@@ -159,7 +173,25 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
     };
   }
 
-  const open = rows.map(toOpenPos);
+  // 방향을 못 읽은 줄은 **판정에서 빼고 센다.** 닫지 않지만 열린 자리이기는
+  // 하다 — 아래 `stillOpen`에 남겨 같은 종목 중복 진입·자리 수를 막는다.
+  const open: OpenPaperPos[] = [];
+  const unreadableSide: { id: string; symbol: string }[] = [];
+  for (const r of rows) {
+    const p = toOpenPos(r);
+    if (p) open.push(p);
+    else unreadableSide.push({
+      id: String(r?.id ?? '(id 없음)'),
+      symbol: String(r?.symbol || '').toUpperCase(),
+    });
+  }
+  if (unreadableSide.length > 0) {
+    steps.push({ step: 'exit', skipped: true,
+      unreadableSides: unreadableSide.length,
+      unreadableSideIds: unreadableSide.map(p => p.id),
+      reason: `방향(LONG/SHORT)을 읽지 못한 포지션 ${unreadableSide.length}건의 청산 판정을 미뤘습니다`
+        + ' — 닫을 것이 없었다는 뜻이 아닙니다' });
+  }
   const marks: Record<string, number | null> = {};
   for (const s of Array.from(new Set([...open.map(p => p.symbol), ...symbols]))) {
     marks[s] = await markPriceOf(s);
@@ -186,7 +218,11 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
   steps.push({ step: 'exit', checked: open.length, closed: closed.length, actions: closed });
 
   // 방금 닫힌 것은 자리에서 빠진다
-  const stillOpen = open.filter(p => !closed.some(c => c.positionId === p.id && c.ok !== false));
+  // 방향을 못 읽어 미룬 포지션도 여전히 열려 있다.
+  const stillOpen: { id: string; symbol: string }[] = [
+    ...open.filter(p => !closed.some(c => c.positionId === p.id && c.ok !== false)),
+    ...unreadableSide,
+  ];
 
   // ── 2. 오늘 손실 한도 ──────────────────────────────────────────
   // 청산 뒤에 본다. 한도에 닿았어도 나가는 길은 막지 않는다.
