@@ -13,6 +13,7 @@ export type RejectCode =
   | 'DAILY_LOSS_LIMIT'
   | 'DAILY_PNL_UNKNOWN'
   | 'TOTAL_RISK_LIMIT'
+  | 'OPEN_RISK_UNKNOWN'
   | 'INVALID_STOP'
   | 'LIQUIDATION_BEFORE_STOP'
   | 'INSUFFICIENT_MARGIN'
@@ -122,7 +123,11 @@ function reject(code: RejectCode, reason: string, symbol: string, side: 'LONG' |
   };
 }
 
-export function planPosition(signal: StandardSignal, cfg: RiskConfig, currentOpenRisk = 0): PositionPlan {
+export function planPosition(
+  signal: StandardSignal, cfg: RiskConfig,
+  /** 열린 위험의 합. **null은 '못 읽음'이다** — 0으로 바꾸지 않는다 */
+  currentOpenRisk: number | null = 0,
+): PositionPlan {
   const notes: string[] = [];
   const side: 'LONG' | 'SHORT' = signal.signal === 'SHORT' ? 'SHORT' : 'LONG';
   const bucket: StrategyBucket = signal.bucket || 'swing';
@@ -219,6 +224,16 @@ export function planPosition(signal: StandardSignal, cfg: RiskConfig, currentOpe
   notes.push(`${bucketRisk.label} 전략 · 거래당 위험 ${riskPct.toFixed(2)}% ($${riskAmount.toFixed(2)})`);
 
   // ── 2) 전체 동시 위험 상한 ──
+  //
+  // **확인하지 못한 것은 통과가 아니다.** 열린 위험을 못 읽었는데 0으로
+  // 세면 `0 + 신규 ≤ 한도`가 언제나 참이라 이 한도는 있는 척만 한다.
+  // 일일 손실(DAILY_PNL_UNKNOWN)과 같은 이유로 막는다.
+  if (currentOpenRisk === null) {
+    return reject('OPEN_RISK_UNKNOWN',
+      '현재 열린 위험을 확인하지 못해 전체 위험 한도를 평가할 수 없습니다 — '
+      + '한도를 모르는 채로는 신규 진입하지 않습니다',
+      signal.symbol, side, notes, { riskAmount });
+  }
   const maxAccountRisk = cfg.accountEquity * ((cfg.maxAccountRiskPct ?? 5) / 100);
   if (currentOpenRisk + riskAmount > maxAccountRisk) {
     return reject('TOTAL_RISK_LIMIT',
