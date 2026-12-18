@@ -35,6 +35,7 @@ import { DataBadge, DataValue, DataHealth } from '@/components/ui/DataBadge';
 import type { DataSource } from '@/lib/engine/dataQuality';
 import { ASSETS, TYPE_LABEL, TYPE_COLOR, simulatePriceUpdate } from '@/data/assets';
 import type { Asset, Order } from '@/types';
+import { practiceStressPositions } from '@/lib/ui/stressTest';
 import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
          TradingChart, Logo, getBgColor, resolveLogoUrl, getKrName, cleanName, resolveTVSym,
          DonutChart, MiniBar, GlobalSearch, getLeverageRec,
@@ -944,7 +945,7 @@ function TradingPage({prices,currency,activeAsset,onOpenPnL,priceRealAt,priceSim
 
       {tab==='risk'&&(
         <Card style={{padding:'14px 16px',marginBottom:12}}>
-          <RiskDashboard positions={positions.map(p=>({assetId:p.asset,nameKr:p.asset,entryPrice:p.avgPrice,qty:p.qty,leverage:1,side:'long'}))} prices={prices}/>
+          <RiskDashboard positions={practiceStressPositions(positions)} prices={prices}/>
         </Card>
       )}
 
