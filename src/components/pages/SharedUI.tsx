@@ -7,6 +7,7 @@ import { cvt, fmt, fmtPct, clamp, tr, gS, sS, uid } from '@/lib/utils';
 import { ASSETS, TYPE_LABEL, TYPE_COLOR } from '@/data/assets';
 import type { Asset } from '@/types';
 import { R, FS, FW, SP, BORDER_W } from '@/lib/ui/tokens';
+import { stressedPnl, stressInvested } from '@/lib/ui/stressTest';
 
 // LOGO_DB 항목의 형태. initials/bg는 Logo 컴포넌트가 이미지 로드 실패 시
 // 쓰는 폴백이며 대부분의 항목이 채워 넣는다. url/fallback은 구형 항목용.
@@ -1830,24 +1831,10 @@ export function RiskDashboard({ positions, prices }: { positions: any[]; prices:
   const [stressMode, setStressMode] = useState('-20%');
   const stressPcts: Record<string, number> = { '-10%': -10, '-20%': -20, '-40%': -40, '크래시': -60 };
 
-  // 포지션의 투자금액 계산 (invested 없으면 entryPrice×qty로 역산)
-  const investedOf = (p: any): number => {
-    if (typeof p.invested === 'number' && isFinite(p.invested)) return p.invested;
-    const ep = Number(p.entryPrice) || 0;
-    const q = Number(p.qty) || 0;
-    const v = ep * q;
-    return isFinite(v) ? v : 0;
-  };
-  const isShort = (p: any) => p.type === 'short' || p.side === 'short';
-
-  const stressedPnl = positions.reduce((s, p) => {
-    const priceDrop = (stressPcts[stressMode] ?? 0) / 100;
-    const inv = investedOf(p);
-    const pnl = inv * priceDrop * (isShort(p) ? -1 : 1);
-    return s + (isFinite(pnl) ? pnl : 0);
-  }, 0);
-  const totalInvested = positions.reduce((s, p) => s + investedOf(p), 0);
-  const safePnl = isFinite(stressedPnl) ? stressedPnl : 0;
+  // 투자금액·방향·손익은 `@/lib/ui/stressTest` 한 곳에서 계산한다.
+  const pnlUnderStress = stressedPnl(positions, stressPcts[stressMode] ?? 0);
+  const totalInvested = positions.reduce((s, p) => s + stressInvested(p), 0);
+  const safePnl = isFinite(pnlUnderStress) ? pnlUnderStress : 0;
   const hasData = positions.length > 0 && totalInvested > 0;
 
   return (
