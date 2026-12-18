@@ -13,6 +13,7 @@ import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
          DonutChart, MiniBar, GlobalSearch, getLeverageRec,
          LiquidationCalc, PositionSizer, RiskDashboard,
          InlineTVChart } from './SharedUI';
+import { SliderField } from '@/components/ui/SettingField';
 
 
 const EXCHANGE_INFO:Record<ExchangeType,{name:string;icon:string;color:string;url:string}> = {
@@ -298,7 +299,16 @@ function AccountsPage({prices,currency}:{prices:Asset[];currency:string}) {
           {/* Amount + allocation */}
           <Card style={{padding:'14px 16px',marginBottom:12}}>
             <div style={{color:T.txt,fontWeight:700,marginBottom:10}}>3️⃣ 금액 및 배분 방식</div>
-            <input type="number" value={bulkOrder.totalAmount||''} onChange={e=>setBulkOrder(p=>({...p,totalAmount:+e.target.value}))} placeholder="총 주문 금액 (₩)" style={{width:'100%',background:T.alt,border:`1px solid ${T.border}`,borderRadius:8,padding:'10px 12px',color:T.txt,fontSize:14,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums',fontWeight:700,outline:'none',marginBottom:10}}/>
+            {/* 총 주문 금액 — 여러 계좌에 동시에 들어가는 돈이다. 자릿수 하나
+                어긋나면 1만원이 10만원이 되고, 그게 선택한 계좌 수만큼
+                곱해진다. 범위는 1만원 ~ 1억원: 테스트 주문부터 다계좌
+                배분까지 포괄, 그 밖은 clamp로 잡는다. 기본값 상수는 두지
+                않는다 — bulkOrder는 매번 비워지는 폼이고, '기본값으로
+                되돌리기'가 가리킬 숫자가 없다. */}
+            <SliderField label="총 주문 금액" value={bulkOrder.totalAmount||0} unit="₩"
+              min={10_000} max={100_000_000} step={10_000}
+              onChange={v=>setBulkOrder(p=>({...p,totalAmount:v}))}
+              hint="1만원 ~ 1억원. 선택한 계좌 수만큼 배분 방식에 따라 나뉜다."/>
             <div style={{color:T.muted,fontSize:11,fontWeight:700,marginBottom:6}}>배분 방식</div>
             <div style={{display:'grid',gridTemplateColumns:'repeat(2,1fr)',gap:6,marginBottom:10}}>
               {[{id:'equal',l:'균등 배분',d:'모든 계좌에 동일 금액'},{id:'weighted',l:'잔고 비례',d:'가용 잔고 비율로 배분'},{id:'percent',l:'퍼센트',d:'계좌별 % 직접 설정'},{id:'custom',l:'직접 입력',d:'계좌별 금액 직접 입력'}].map(m=>(
