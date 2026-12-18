@@ -244,8 +244,8 @@ export const WatchPanel = memo(function WatchPanel() {
                 */}
                 {w.kind === 'TRAILING'
                   ? `손절선 ${fmtPrice(w.stopPrice)} · 최고 ${fmtPrice(w.highWater)}`
-                    + (w.trailPct == null ? ' · 추적폭 미상' : ` · −${w.trailPct}%`)
-                  : w.triggerPrice == null || w.direction == null
+                    + (!Number.isFinite(w.trailPct) ? ' · 추적폭 미상' : ` · −${w.trailPct}%`)
+                  : !Number.isFinite(w.triggerPrice) || (w.direction !== 'above' && w.direction !== 'below')
                     ? '예약 조건을 읽지 못했습니다'
                     : `${fmtPrice(w.triggerPrice)} ${w.direction === 'above' ? '이상' : '이하'}일 때`}
                 {w.qty != null && ` · ${fmtPrice(w.qty, 6)}`}

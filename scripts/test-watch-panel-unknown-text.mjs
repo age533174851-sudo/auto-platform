@@ -135,3 +135,27 @@ test('★ 배선 — 같은 파일의 "확인 주기 미상" 선례가 살아 �
   assert.ok(/interval == null \? '[^']+'/.test(stripped),
     'interval 모름 분기가 사라졌다 — 파일의 기준선이 바뀌었다');
 });
+
+test('예약 — 유한한 숫자가 아닌 트리거로 비교 조건을 적지 않는다', () => {
+  for (const triggerPrice of [NaN, Infinity, -Infinity, 'bad', '50000', '0x10', true, false, [], [50000], {}]) {
+    const s = render({ ...RESERVED, triggerPrice, direction: 'above' });
+    assert.equal(s, '예약 조건을 읽지 못했습니다', `잘못된 가격 ${JSON.stringify(triggerPrice)}: ${s}`);
+  }
+  assert.equal(render({ ...RESERVED, triggerPrice: 0, direction: 'above' }), '0.00 이상일 때');
+});
+
+test('예약 — above·below 이외의 방향을 이하로 지어내지 않는다', () => {
+  for (const direction of ['sideways', 'ABOVE', '', false, true, [], ['above'], {}, 0]) {
+    const s = render({ ...RESERVED, triggerPrice: 50000, direction });
+    assert.equal(s, '예약 조건을 읽지 못했습니다', `잘못된 방향 ${JSON.stringify(direction)}: ${s}`);
+  }
+});
+
+test('추적손절 — 잘못된 추적폭은 퍼센트 문장이 되지 않는다', () => {
+  for (const trailPct of [NaN, Infinity, -Infinity, 'bad', '5', true, false, [], [5], {}]) {
+    assert.equal(render({ ...TRAIL, stopPrice: 48000, highWater: 51000, trailPct }),
+      '손절선 48,000.00 · 최고 51,000.00 · 추적폭 미상', `잘못된 추적폭 ${JSON.stringify(trailPct)}`);
+  }
+  assert.equal(render({ ...TRAIL, stopPrice: 0, highWater: 0, trailPct: 0 }),
+    '손절선 0.00 · 최고 0.00 · −0%');
+});
