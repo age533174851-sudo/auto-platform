@@ -173,3 +173,37 @@ test('info 는 보내지 않는다 (회귀)', async () => {
     assert.equal(tries.length, 0);
   });
 });
+
+for (const outcome of ['success', 'failure', 'throw']) {
+  test(`동시 같은 키는 한 번만 보내고 완료 뒤 잠금을 푼다 (${outcome})`, async () => {
+    const tg = loadTelegram();
+    await withStub({ ok: true }, async () => {
+      let release;
+      let calls = 0;
+      const pending = new Promise(resolve => { release = resolve; });
+      globalThis.fetch = async () => {
+        calls++;
+        if (calls === 1) {
+          await pending;
+          if (outcome === 'throw') throw new Error('network down');
+          return { ok: outcome === 'success' };
+        }
+        return { ok: true };
+      };
+      const first = tg.alert('money', 'critical', '동시 발송');
+      let during;
+      try {
+        during = await tg.alert('money', 'critical', '동시 발송');
+      } finally {
+        release();
+      }
+      const done = await first;
+      assert.equal(calls, 1, '첫 발송이 끝나기 전에 같은 알림을 또 보냈다');
+      assert.equal(during.throttled, true);
+      assert.equal(done.ok, outcome === 'success');
+      const next = await tg.alert('money', 'critical', '동시 발송');
+      assert.equal(calls, outcome === 'success' ? 1 : 2);
+      assert.equal(next.ok, outcome !== 'success');
+    });
+  });
+}
