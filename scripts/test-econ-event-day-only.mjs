@@ -138,3 +138,28 @@ test('목록을 못 받은 것과 일정 0건은 다르다 (회귀 방지)', () 
   assert.equal(a.listUnreadable, true);
   assert.equal(b.listUnreadable, false);
 });
+
+// ── 배선 ────────────────────────────────────────────────────────────
+//
+// 위 판정이 아무리 옳아도 **표시가 판정까지 못 오면** 소용이 없다.
+// `/api/calendar` 는 FRED 행에 `time_known: false` 를 붙여 주는데,
+// 자동매매 엔진의 매핑이 그 칸을 빼고 넘기면 표시가 사라진다. 저장된
+// timestamp 는 `<날짜>T00:00:00Z` 라서 `at` 은 멀쩡해 보이고, 그래서
+// 회피 창이 자정에 걸린 채 정작 발표 시각에는 열린다.
+//
+// ⚠ 이것은 **문자열 앵커 시험이다** — 동작이 아니라 소스 모양을 본다.
+// 이 저장소에서 앵커는 약한 증거다(`if (false)` 로 죽여도 통과한다).
+// 그래도 여기서는 칸 하나가 통째로 빠지는 회귀를 잡는 것이 목적이고,
+// .tsx 안의 인라인 매핑은 모듈을 불러 실행하기에 의존이 너무 많다.
+// 그 한계를 적어 둔다.
+test('자동매매 엔진이 time_known 을 판정에 넘긴다 (앵커)', () => {
+  const src = readFileSync(resolve(ROOT, 'src/components/AutoTradeEngine.tsx'), 'utf8');
+  assert.ok(
+    src.includes('parseCalendarEventsRead'),
+    '회피 게이트 배선 자체가 사라졌다',
+  );
+  assert.ok(
+    /time_known:\s*e\.time_known/.test(src),
+    '일정 매핑이 time_known 을 빼고 넘긴다 — FRED 행이 자정 점 이벤트가 된다',
+  );
+});
