@@ -203,3 +203,101 @@ test('점수 부호 표기가 `??` 우선순위에 안 묶인다', () => {
   assert.match(dash, /\(score\?\.overall \?\? 0\) >= 0/,
     '괄호로 묶은 비교가 없다');
 });
+
+// ── 소유자 Codex 레인이 r449 에서 찾은 경계 (코멘트 7830408531) ──
+//
+// 첫 수정은 "거래소에 닿지 못함"만 막았고, **반쯤 쓰레기인 응답**은
+// 그대로 통과시켰다. 내가 직접 실행해 전부 재현했다:
+//
+//   봉 1개만           → HTTP 200 · overall 0  · SIDEWAYS
+//   마지막 종가 'bad'  → HTTP 200 · overall −20 · WEAK_BEARISH
+//   봉 시각 전체 'bad' → HTTP 200 · overall 75 · STRONG_BULLISH
+//   1년 지난 210봉     → HTTP 200 · overall 75 · STRONG_BULLISH (updatedAt=지금)
+//   펀딩 조회 실패     → HTTP 200 · fundingBias −1 (기본값), 근거 없음
+
+function goodKlines210(mut = (a) => a, baseT = Date.now()) {
+  const n = 210;
+  const a = Array.from({ length: n }, (_, i) => [
+    baseT - (n - i) * 14400000,
+    String(60000 + i * 10), String(60100 + i * 10),
+    String(59900 + i * 10), String(60050 + i * 10), String(1000 + i),
+  ]);
+  return mut(a);
+}
+function fetchWith(k, fundingOk = true) {
+  return async (u) => String(u).includes('premiumIndex')
+    ? (fundingOk
+        ? { ok: true, json: async () => ({ lastFundingRate: '0.0001' }) }
+        : { ok: false, status: 500, json: async () => ({}) })
+    : { ok: true, json: async () => k };
+}
+
+test('봉이 모자라면 계산하지 않는다 — 봉 1개로 「횡보장」을 적지 않는다', async () => {
+  const restore = withFetch(fetchWith(goodKlines210().slice(0, 1)));
+  try {
+    const route = makeLoader()(ROUTE);
+    const res = await route.GET();
+    assert.equal(res.status, 503, `status=${res.status} — 봉 1개로 점수를 냈다`);
+    const b = await res.json();
+    assert.match(String(b.message), /봉이 1개뿐이라/);
+    assert.equal('overall' in b, false);
+  } finally { restore(); }
+});
+
+test('봉 하나의 칸이 수가 아니면 그 응답을 쓰지 않는다 — 평균으로 메우지 않는다', async () => {
+  const restore = withFetch(fetchWith(goodKlines210(a => { a[209][4] = 'bad'; return a; })));
+  try {
+    const route = makeLoader()(ROUTE);
+    const res = await route.GET();
+    assert.equal(res.status, 503, '마지막 종가 하나가 bad 인데 점수를 냈다');
+    const b = await res.json();
+    assert.match(String(b.message), /210번째 봉의 값을 수로 읽지 못했습니다/);
+  } finally { restore(); }
+});
+
+test('봉 시각을 못 읽으면 신선도를 판단할 수 없으므로 쓰지 않는다', async () => {
+  const restore = withFetch(fetchWith(goodKlines210(a => a.map(r => ['bad', ...r.slice(1)]))));
+  try {
+    const route = makeLoader()(ROUTE);
+    const res = await route.GET();
+    assert.equal(res.status, 503);
+    const b = await res.json();
+    assert.match(String(b.message), /봉의 값을 수로 읽지 못했습니다/);
+  } finally { restore(); }
+});
+
+test('오래된 봉을 「지금 시장」으로 적지 않는다', async () => {
+  const restore = withFetch(fetchWith(goodKlines210(a => a, Date.now() - 365 * 86400000)));
+  try {
+    const route = makeLoader()(ROUTE);
+    const res = await route.GET();
+    assert.equal(res.status, 503, '1년 지난 봉으로 STRONG_BULLISH 를 적었다');
+    const b = await res.json();
+    assert.match(String(b.message), /시간 전 것이라 지금 시장으로 읽지 않았습니다/);
+  } finally { restore(); }
+});
+
+test('펀딩비를 못 읽으면 기본값으로 계산했다고 응답에 적는다', async () => {
+  const restore = withFetch(fetchWith(goodKlines210(), false));
+  try {
+    const route = makeLoader()(ROUTE);
+    const res = await route.GET();
+    assert.equal(res.status, 200, '봉은 읽었으므로 점수는 낸다');
+    const b = await res.json();
+    assert.equal(b.fundingObserved, false, '기본값을 썼는데 관측값처럼 내보낸다');
+    assert.match(String(b.fundingUnknownReason), /관측값이 아닙니다/);
+  } finally { restore(); }
+});
+
+test('펀딩비를 읽었으면 관측값이라고 적는다', async () => {
+  const restore = withFetch(fetchWith(goodKlines210(), true));
+  try {
+    const route = makeLoader()(ROUTE);
+    const res = await route.GET();
+    assert.equal(res.status, 200);
+    const b = await res.json();
+    assert.equal(b.fundingObserved, true);
+    assert.equal(b.fundingUnknownReason, null);
+    assert.equal(typeof b.overall, 'number');
+  } finally { restore(); }
+});

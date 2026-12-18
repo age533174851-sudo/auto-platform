@@ -199,6 +199,13 @@ export default function SeasonDashboard() {
               <span style={{ color:T.muted, fontSize:8 }}>-100 (강한 하락)</span>
               <span style={{ color:T.muted, fontSize:8 }}>(강한 상승) +100</span>
             </div>
+            {/* **기본값으로 계산한 칸은 그렇다고 적는다.** 안 적으면 화면은
+                기본 펀딩비(0.0001)로 낸 바이어스를 관측값으로 그린다. */}
+            {(score as any)?.fundingObserved === false && (
+              <div style={{ color:T.ylw, fontSize:8, marginTop:3, lineHeight:1.5 }}>
+                {String((score as any).fundingUnknownReason ?? '펀딩비는 관측값이 아닙니다')}
+              </div>
+            )}
           </div>
         )}
 
@@ -211,7 +218,8 @@ export default function SeasonDashboard() {
             { label:'EMA 추세', v: score.components.ema, color:T.acl },
             { label:'일목구름', v: score.components.ichimoku, color:T.prp },
             { label:'모멘텀', v: score.momentum, color:T.ylw },
-            { label:'펀딩 바이어스', v: score.fundingBias, color:'#FB923C' },
+            { label: (score as any).fundingObserved === false ? '펀딩 바이어스 (기본값)' : '펀딩 바이어스',
+              v: score.fundingBias, color:'#FB923C' },
             { label:'거래량 품질', v: score.volumeQuality - 50, color:T.grn },
           ].map(c => (
             <div key={c.label} style={{ padding:'6px 8px', background:T.alt, borderRadius:8 }}>

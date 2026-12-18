@@ -40,7 +40,15 @@ export async function GET() {
 
   // 성공 응답의 모양은 예전 그대로(MarketScore 본문)다 — 화면 계약을
   // 바꾸지 않는다. 캐시도 예전 의도대로 120초 유지한다.
-  return NextResponse.json(r.score, {
+  //
+  // 다만 **펀딩비를 관측했는지**는 두 칸으로 덧붙인다. 봉만으로도 점수는
+  // 낼 수 있어 기본값으로 계산을 이어가지만, 그 사실을 응답에 남기지
+  // 않으면 화면은 기본값으로 낸 `fundingBias` 를 관측값으로 그린다.
+  return NextResponse.json({
+    ...r.score,
+    fundingObserved: r.fundingObserved,
+    fundingUnknownReason: r.fundingUnknownReason,
+  }, {
     headers: { 'Cache-Control': 'public, s-maxage=120, stale-while-revalidate=300' },
   });
 }
