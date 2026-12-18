@@ -301,3 +301,71 @@ test('펀딩비를 읽었으면 관측값이라고 적는다', async () => {
     assert.equal(typeof b.overall, 'number');
   } finally { restore(); }
 });
+
+test('유한한 수여도 0·음수 가격과 음수 거래량은 봉으로 쓰지 않는다', async () => {
+  for (const [field, value] of [[1, 0], [1, -1], [2, 0], [2, -1], [3, 0], [3, -1], [4, 0], [4, -1], [5, -1]]) {
+    const bars = goodKlines210(a => { a[209][field] = value; return a; });
+    const restore = withFetch(fetchWith(bars));
+    try {
+      const res = await makeLoader()(ROUTE).GET();
+      assert.equal(res.status, 503, `가격/거래량 칸 ${field}=${value}를 정상 봉으로 썼다`);
+      const b = await res.json();
+      assert.equal(b.error, 'market_unreadable');
+      assert.equal('overall' in b, false);
+    } finally { restore(); }
+  }
+});
+
+test('시가·종가가 고가·저가 바깥인 봉을 점수로 바꾸지 않는다', async () => {
+  for (const [field, value] of [[1, 63000], [2, 60000], [3, 65000], [4, 61000]]) {
+    const restore = withFetch(fetchWith(goodKlines210(a => { a[209][field] = value; return a; })));
+    try {
+      const res = await makeLoader()(ROUTE).GET();
+      assert.equal(res.status, 503, `OHLC 범위를 벗어난 칸 ${field}=${value}를 썼다`);
+    } finally { restore(); }
+  }
+});
+
+test('봉 시각은 양의 안전한 정수이며 미래일 수 없다', async () => {
+  for (const time of [0, -1, Date.now() - 1000.5, Number.MAX_SAFE_INTEGER + 1, Date.now() + 86400000]) {
+    const restore = withFetch(fetchWith(goodKlines210(a => { a[100][0] = time; return a; })));
+    try {
+      const res = await makeLoader()(ROUTE).GET();
+      assert.equal(res.status, 503, `잘못된 시각 ${time}를 정상 봉으로 썼다`);
+    } finally { restore(); }
+  }
+});
+
+test('중복·역순·빈 구간·다른 주기의 봉을 4시간봉 200개로 세지 않는다', async () => {
+  const mutations = [
+    a => { a[100][0] = a[99][0]; return a; },
+    a => { [a[208], a[209]] = [a[209], a[208]]; return a; },
+    a => { a[100][0] += 1; return a; },
+    a => a.map((r, i) => [a[209][0] - (209 - i) * 3600000, ...r.slice(1)]),
+  ];
+  for (const mutate of mutations) {
+    const restore = withFetch(fetchWith(goodKlines210(mutate)));
+    try {
+      const res = await makeLoader()(ROUTE).GET();
+      assert.equal(res.status, 503, '잘못된 봉 순서/간격을 4시간봉으로 썼다');
+    } finally { restore(); }
+  }
+});
+
+test('정상 200봉의 거래량 0과 펀딩비 0·음수는 관측값으로 유지한다', async () => {
+  for (const rate of ['0', '-0.0001']) {
+    const bars = goodKlines210(a => a.slice(-200).map(r => [...r.slice(0, 5), 0]));
+    const restore = withFetch(async u => String(u).includes('premiumIndex')
+      ? { ok: true, json: async () => ({ lastFundingRate: rate }) }
+      : { ok: true, json: async () => bars });
+    try {
+      const res = await makeLoader()(ROUTE).GET();
+      assert.equal(res.status, 200);
+      const b = await res.json();
+      assert.equal(b.fundingObserved, true);
+      assert.equal(b.fundingUnknownReason, null);
+      assert.equal(b.fundingBias, Number(rate) === 0 ? 0 : 1);
+      assert.ok(Number.isFinite(b.overall));
+    } finally { restore(); }
+  }
+});

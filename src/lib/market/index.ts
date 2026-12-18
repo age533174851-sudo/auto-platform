@@ -367,8 +367,9 @@ export type MarketScoreRead =
 
 /** 봉 주기 — 아래 신선도 한도와 같은 곳에서 읽는다 */
 export const KLINE_INTERVAL = '4h';
+const KLINE_INTERVAL_MS = 4 * 3600 * 1000;
 /** 4시간봉 3개(12시간)보다 오래되면 "지금 시장"이 아니다 */
-export const KLINE_STALE_AFTER_MS = 3 * 4 * 3600 * 1000;
+export const KLINE_STALE_AFTER_MS = 3 * KLINE_INTERVAL_MS;
 /** 시장 점수를 내려면 필요한 최소 봉 수 — 가장 긴 지표(ema200) 기준 */
 export const MARKET_SCORE_MIN_BARS = EMA_TREND_MIN_BARS;
 /** 펀딩비를 못 읽었을 때 계산에 쓰는 값. **관측값이 아니다** */
@@ -409,6 +410,7 @@ export async function fetchMarketScore(symbol = 'BTCUSDT'): Promise<MarketScoreR
   // 조용히 기울인다 — 210봉 중 **마지막 종가 하나만** 'bad' 로 바꿔도
   // `overall −20 · WEAK_BEARISH` 가 나왔다 (실행으로 확인).
   const candles: OHLCV[] = [];
+  const observedAt = Date.now();
   for (let i = 0; i < raw.length; i++) {
     const k = raw[i];
     if (!Array.isArray(k) || k.length < 6) {
@@ -422,6 +424,21 @@ export async function fetchMarketScore(symbol = 'BTCUSDT'): Promise<MarketScoreR
     const v = positionAmountOrNull(k[5]);
     if (t == null || o == null || h == null || l == null || c == null || v == null) {
       return { ok: false, reason: `${i + 1}번째 봉의 값을 수로 읽지 못했습니다 — 평균으로 메우지 않습니다` };
+    }
+    // 수로 읽혔어도 가격·거래량의 범위와 OHLC 관계가 맞아야 봉이다.
+    // 거래량 0은 관측값이고, 0·음수 가격이나 음수 거래량은 아니다.
+    if (o <= 0 || h <= 0 || l <= 0 || c <= 0 || v < 0
+      || h < Math.max(o, c) || l > Math.min(o, c)) {
+      return { ok: false, reason: `${i + 1}번째 봉의 가격·거래량 범위를 확인하지 못했습니다` };
+    }
+    // 미래 시각은 ageMs가 음수가 되어 오래된 봉 검사만으로는 통과한다.
+    if (!Number.isSafeInteger(t) || t <= 0 || t > observedAt) {
+      return { ok: false, reason: `${i + 1}번째 봉의 시각을 확인하지 못했습니다` };
+    }
+    // 이 요청은 4시간봉이다. 중복·역순·다른 간격을 200봉으로 세거나
+    // 정렬·복제로 메워 지표를 계산하지 않는다.
+    if (i > 0 && t - candles[i - 1].t !== KLINE_INTERVAL_MS) {
+      return { ok: false, reason: `${i + 1}번째 봉이 시간순의 4시간 간격과 맞지 않습니다` };
     }
     candles.push({ t, o, h, l, c, v });
   }
