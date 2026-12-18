@@ -21,7 +21,6 @@ export async function alert(
     const cd = severity === 'critical' ? 180000 : 300000;
     const now = Date.now();
     if (lastSent.has(key) && now - (lastSent.get(key) as number) < cd) return { ok: false, throttled: true };
-    lastSent.set(key, now);
 
     const { token, chat } = creds(channel);
     if (!token || !chat) return { ok: false };
@@ -33,6 +32,11 @@ export async function alert(
       body: JSON.stringify({ chat_id: chat, text, parse_mode: 'HTML', disable_web_page_preview: true }),
       signal: AbortSignal.timeout(5000),
     });
+    // **전달된 것만 쿨다운을 건다.** 보내기 전에 찍으면, 실패한 발송이
+    // 다음 알림을 침묵시킨다 — critical 은 180초다. 쿨다운은 같은 알림을
+    // 도배하지 않으려는 장치지, 전달하지 못한 것을 묻는 장치가 아니다.
+    // (자격 없음 · !r.ok · 예외 — 세 갈래 전부 여기까지 오지 않는다.)
+    if (r.ok) lastSent.set(key, now);
     return { ok: r.ok };
   } catch { return { ok: false }; }
 }
