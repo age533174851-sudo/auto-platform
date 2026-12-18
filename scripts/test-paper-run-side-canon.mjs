@@ -30,6 +30,8 @@ const pick = b => existsSync(b + '.ts') ? b + '.ts' : (existsSync(b + '.tsx') ? 
 const closeCalls = [];
 let ROWS = [];
 let BLOCK_ENTRIES = true;
+let CLOSE_OK = true;
+let LOSS_ERROR = false;
 const STUBS = {
   'next/server': {
     NextResponse: { json: (body, init) => ({ status: init?.status ?? 200, body }) },
@@ -55,13 +57,17 @@ const STUBS = {
   '@/lib/engine/paperStore': {
     closePaperPosition: async (_sb, id, price, reason) => {
       closeCalls.push({ id, price, reason });
-      return { ok: true, realizedPnl: 0, pnlPct: 0 };
+      return { ok: CLOSE_OK, realizedPnl: 0, pnlPct: 0,
+        ...(CLOSE_OK ? {} : { error: 'synthetic settlement failure' }) };
     },
     getPaperAccount: async () => ({ balance: 10_000 }),
   },
   // 진입은 기본으로 한도로 막아 청산 판정만 본다. 자리 시험만 연다.
   '@/lib/risk/dailyLossCheck': {
-    collectPaperDailyLoss: async () => ({ verdict: { blockEntries: BLOCK_ENTRIES, reason: 'test' } }),
+    collectPaperDailyLoss: async () => {
+      if (LOSS_ERROR) throw new Error('synthetic loss read failure');
+      return { verdict: { blockEntries: BLOCK_ENTRIES, reason: 'test' } };
+    },
   },
 };
 
@@ -159,6 +165,20 @@ test('[대조군] 숏 손절 110 · 마크 95 → 닫지 않는다', async () =>
 });
 
 // ── ③ 판정은 정본 하나 ──
+for (const lossError of [false, true]) {
+  test(`정산 실패는 청산 성공 건수가 아니다 (손실 한도 조회 실패=${lossError})`, async () => {
+    CLOSE_OK = false; LOSS_ERROR = lossError;
+    try {
+      const r = await run([row('p-l', 'LONG')]);
+      assert.equal(r.closes.length, 1, '청산 시도 자체는 남긴다');
+      assert.equal(r.body.closed[0].ok, false);
+      assert.equal(r.body.closed[0].error, 'synthetic settlement failure');
+      assert.equal(r.body.steps.find(x => x.step === 'exit' && x.checked != null).closed, 0);
+      assert.match(r.body.message, /^청산 0건 · 진입 없음/);
+    } finally { CLOSE_OK = true; LOSS_ERROR = false; }
+  });
+}
+
 test('★ 라우트가 방향을 직접 비교하지 않고 정본 exitSide 를 쓴다', () => {
   const code = readFileSync(resolve(ROOT, ROUTE), 'utf8')
     .split('\n').filter(l => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');

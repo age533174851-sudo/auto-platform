@@ -215,7 +215,10 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
         reason: '시세를 받지 못해 이 종목의 청산 판정을 건너뛰었습니다' });
     }
   }
-  steps.push({ step: 'exit', checked: open.length, closed: closed.length, actions: closed });
+  // 청산 시도와 성공을 구분한다. 실패 내역은 actions에 보존한다.
+  // dryRun은 기존처럼 계획 건수이며, 실제 실행은 ok=false를 세지 않는다.
+  const closedCount = closed.filter(c => c.ok !== false).length;
+  steps.push({ step: 'exit', checked: open.length, closed: closedCount, actions: closed });
 
   // 방금 닫힌 것은 자리에서 빠진다
   // 방향을 못 읽어 미룬 포지션도 여전히 열려 있다.
@@ -232,13 +235,13 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
     if (dl.verdict.blockEntries) {
       steps.push({ step: 'entry', entered: false, reason: `[일일 한도] ${dl.verdict.reason}` });
       return { ok: true, dryRun, cfg, symbols, closed, entered: null,
-        message: `청산 ${closed.length}건 · 진입 없음 — ${dl.verdict.reason}`, steps };
+        message: `청산 ${closedCount}건 · 진입 없음 — ${dl.verdict.reason}`, steps };
     }
   } catch {
     steps.push({ step: 'entry', entered: false,
       reason: '오늘 손실 한도를 확인하지 못해 진입하지 않았습니다' });
     return { ok: true, dryRun, cfg, symbols, closed, entered: null,
-      message: `청산 ${closed.length}건 · 진입 없음 — 손실 한도 확인 실패`, steps };
+      message: `청산 ${closedCount}건 · 진입 없음 — 손실 한도 확인 실패`, steps };
   }
 
   // ── 3. 진입 ───────────────────────────────────────────────────
@@ -344,7 +347,7 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
 
   steps.push({ step: 'entry', tried, entered });
 
-  const msg = `청산 ${closed.filter(c => c.ok !== false).length}건 · `
+  const msg = `청산 ${closedCount}건 · `
     + (entered
         ? (entered.ok === false
             ? `진입 실패 (${entered.message ?? ''})`
