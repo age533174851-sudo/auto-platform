@@ -120,11 +120,17 @@ export function parseCalendarEventsRead(raw: any): CalendarRead {
   for (const e of raw) {
     // date(YYYY-MM-DD) + time(HH:MM) → epoch
     let at = 0;
-    if (e.at) at = e.at;
+    // **시각을 받았는가.** 받은 적이 없으면 아래에서 하루 단위로 돌린다.
+    let timeGiven = false;
+    if (e.at) { at = e.at; timeGiven = true; }
     else if (e.date && e.time) {
       const dt = new Date(`${e.date}T${e.time}:00`);
       at = dt.getTime();
+      timeGiven = true;
     } else if (e.date) {
+      // 날짜만 왔다. `new Date('2026-12-19')`는 그날 0시 UTC다 — 그 자정은
+      // 공급자가 준 값이 아니라 파서가 채운 값이다. 점 이벤트로 쓰면
+      // ±30분 창이 자정에 걸려 **정작 발표 시각에는 열려 있다.**
       at = new Date(e.date).getTime();
     }
     // 버리는 판단은 그대로다. **버렸다는 사실만 센다.**
@@ -132,7 +138,12 @@ export function parseCalendarEventsRead(raw: any): CalendarRead {
     // `time_known === false`만 하루 종일로 본다. 값이 없으면(옛 행·다른
     // 공급자) 시각을 아는 것으로 둔다 — 없는 값을 '모른다'로 읽으면
     // 기존 일정이 전부 하루 종일 회피가 되어 매매가 통째로 멈춘다.
-    const dayOnly = e.dayOnly === true || e.time_known === false;
+    //
+    // 다만 **시각 칸 자체가 없던 행**은 그 판단의 대상이 아니다. 행이
+    // 스스로 "시각을 준 적 없다"고 말하고 있으므로 표시를 기다릴 것이
+    // 없다. 시각을 받은 행은 그대로 점 이벤트로 남는다 — 위 걱정대로
+    // 전부 하루 종일이 되지는 않는다.
+    const dayOnly = e.dayOnly === true || e.time_known === false || !timeGiven;
     out.push({
       id: e.id || '', title: e.title || '경제지표',
       impact: e.impact || 'medium', at, dayOnly,
