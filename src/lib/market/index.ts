@@ -328,45 +328,55 @@ export function calcMarketScore(
 }
 
 // ── Fetch & analyze live BTC data from Binance ────────────────
-export async function fetchMarketScore(symbol = 'BTCUSDT'): Promise<MarketScore> {
+//
+// **읽지 못한 시장을 「횡보장 · 점수 0」으로 적지 않는다.**
+//
+// 예전에는 거래소에 닿지 못하면 중립 점수를 지어내 돌려줬다:
+//   { overall: 0, condition: 'SIDEWAYS', volumeQuality: 50, updatedAt: <지금> }
+// 이건 "모른다"가 아니라 **"재 보니 횡보장이더라"** 라는 말이다. 게다가
+// `updatedAt`에 방금 시각이 붙어서 화면은 그것을 **방금 측정한 값**으로
+// 그린다. 거래량 품질 50도 "평균"이라는 측정값이지 "모름"이 아니다.
+//
+// 그래서 못 읽으면 점수를 만들지 않고 **못 읽었다는 사실과 이유**만
+// 돌려준다. 그려야 할지 말지는 화면이 정한다.
+export type MarketScoreRead =
+  | { ok: true;  score: MarketScore }
+  | { ok: false; reason: string };
+
+export async function fetchMarketScore(symbol = 'BTCUSDT'): Promise<MarketScoreRead> {
+  let candles: OHLCV[];
   try {
     const r = await fetch(
       `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=4h&limit=210`,
       { signal: AbortSignal.timeout(5000) }
     );
-    if (!r.ok) throw new Error('Binance API error');
+    if (!r.ok) {
+      return { ok: false, reason: `거래소가 봉 데이터를 주지 않았습니다 (HTTP ${r.status})` };
+    }
     const raw: any[][] = await r.json();
-    const candles: OHLCV[] = raw.map(k => ({
+    if (!Array.isArray(raw) || raw.length === 0) {
+      return { ok: false, reason: '거래소가 돌려준 봉 목록을 읽지 못했습니다' };
+    }
+    candles = raw.map(k => ({
       t: k[0], o: parseFloat(k[1]), h: parseFloat(k[2]),
       l: parseFloat(k[3]), c: parseFloat(k[4]), v: parseFloat(k[5]),
     }));
-
-    // Fetch funding rate
-    let fundingRate = 0.0001;
-    try {
-      const fr = await fetch(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${symbol}`, { signal: AbortSignal.timeout(3000) });
-      if (fr.ok) { const fd = await fr.json(); fundingRate = parseFloat(fd.lastFundingRate || '0.0001'); }
-    } catch {}
-
-    return calcMarketScore(candles, fundingRate);
-  } catch {
-    // Return neutral score on failure
-    return {
-      overall: 0, condition: 'SIDEWAYS', trend: 'NONE', volatility: 'MEDIUM',
-      momentum: 0, fundingBias: 0, volumeQuality: 50, liquidationPressure: 0,
-      components: { ema: 0, ichimoku: 0, volume: 50, funding: 0, volatility: 0 },
-      updatedAt: new Date().toISOString(),
-    };
+  } catch (e: any) {
+    return { ok: false, reason: `거래소에 닿지 못했습니다 (${e?.name === 'TimeoutError' ? '응답 시간 초과' : '연결 실패'})` };
   }
+
+  // 펀딩비는 못 읽어도 봉 점수는 낼 수 있다 — **다만 기본값을 쓴다는 것을
+  // 숨기지 않기 위해** 여기서만 기본값을 쓰고, 봉은 위에서 이미 fail-closed다.
+  let fundingRate = 0.0001;
+  try {
+    const fr = await fetch(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${symbol}`, { signal: AbortSignal.timeout(3000) });
+    if (fr.ok) {
+      const fd = await fr.json();
+      const n = parseFloat(fd?.lastFundingRate ?? '');
+      if (Number.isFinite(n)) fundingRate = n;
+    }
+  } catch {}
+
+  return { ok: true, score: calcMarketScore(candles, fundingRate) };
 }
 
-// ── Mock score for SSR / paper mode ──────────────────────────
-export function getMockMarketScore(): MarketScore {
-  return {
-    overall: 35, condition: 'WEAK_BULLISH', trend: 'MODERATE',
-    volatility: 'MEDIUM', momentum: 42, fundingBias: -15,
-    volumeQuality: 68, liquidationPressure: 25,
-    components: { ema: 60, ichimoku: 40, volume: 68, funding: -15, volatility: 0 },
-    updatedAt: new Date().toISOString(),
-  };
-}

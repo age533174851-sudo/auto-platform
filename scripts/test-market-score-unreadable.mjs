@@ -1,0 +1,205 @@
+// 읽지 못한 시장을 「횡보장 · 점수 0」으로 적지 않는다.
+//
+// 예전 /api/market-score 는 거래소에 닿지 못해도 HTTP 200 으로
+// { overall:0, condition:'SIDEWAYS', volumeQuality:50, updatedAt:<지금> }
+// 를 돌려줬고, 화면은 그것을 방금 측정한 시장으로 그렸다. 게다가 이
+// 라우트는 동적 신호를 안 읽어서 **빌드 때 한 번 구워져** 그 지어낸
+// 응답이 다음 배포까지 굳었다 (API 178개 중 정적인 것이 이 하나뿐).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const require = createRequire(import.meta.url);
+const ts = require('typescript');
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+
+function resolveId(id, fromDir) {
+  let p;
+  if (id.startsWith('@/')) p = path.join(ROOT, 'src', id.slice(2));
+  else if (id.startsWith('.')) p = path.resolve(fromDir, id);
+  else return null;
+  for (const ext of ['.ts', '.tsx', '/index.ts', '/index.tsx', '']) {
+    const c = p + ext;
+    if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
+  }
+  return null;
+}
+
+function makeLoader() {
+  const cache = new Map();
+  function load(file) {
+    if (cache.has(file)) return cache.get(file).exports;
+    const js = ts.transpileModule(fs.readFileSync(file, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021, jsx: ts.JsxEmit.React },
+      fileName: file,
+    }).outputText;
+    const mod = { exports: {} };
+    cache.set(file, mod);
+    const dir = path.dirname(file);
+    const req = (id) => {
+      const r = resolveId(id, dir);
+      return r ? load(r) : require(id);
+    };
+    new Function('require', 'module', 'exports', '__filename', '__dirname', js)(
+      req, mod, mod.exports, file, dir);
+    return mod.exports;
+  }
+  return load;
+}
+
+const MARKET = path.join(ROOT, 'src/lib/market/index.ts');
+const ROUTE  = path.join(ROOT, 'src/app/api/market-score/route.ts');
+const DASH   = path.join(ROOT, 'src/components/SeasonDashboard.tsx');
+
+function goodKlines(n = 210) {
+  const now = Date.now();
+  return Array.from({ length: n }, (_, i) => [
+    now - (n - i) * 14400000,
+    String(60000 + i * 10), String(60100 + i * 10),
+    String(59900 + i * 10), String(60050 + i * 10), String(1000 + i),
+  ]);
+}
+
+function withFetch(fn) {
+  const prev = globalThis.fetch;
+  globalThis.fetch = fn;
+  return () => { globalThis.fetch = prev; };
+}
+
+test('거래소에 닿지 못하면 점수를 지어내지 않는다', async () => {
+  const restore = withFetch(async () => { throw new Error('ECONNREFUSED'); });
+  try {
+    const m = makeLoader()(MARKET);
+    const r = await m.fetchMarketScore('BTCUSDT');
+    assert.equal(r.ok, false, '못 읽었는데 ok:true 다');
+    assert.match(r.reason, /닿지 못했습니다/);
+    assert.equal('score' in r, false, '못 읽었는데 score 칸이 있다');
+  } finally { restore(); }
+});
+
+test('응답 시간 초과도 못 읽음이다', async () => {
+  const restore = withFetch(async () => {
+    const e = new Error('timeout'); e.name = 'TimeoutError'; throw e;
+  });
+  try {
+    const m = makeLoader()(MARKET);
+    const r = await m.fetchMarketScore('BTCUSDT');
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /응답 시간 초과/);
+  } finally { restore(); }
+});
+
+test('거래소 오류 응답(451)을 중립 점수로 바꾸지 않는다', async () => {
+  const restore = withFetch(async () => ({ ok: false, status: 451, json: async () => ({}) }));
+  try {
+    const m = makeLoader()(MARKET);
+    const r = await m.fetchMarketScore('BTCUSDT');
+    assert.equal(r.ok, false);
+    assert.match(r.reason, /HTTP 451/);
+  } finally { restore(); }
+});
+
+test('봉 목록이 비었거나 배열이 아니면 못 읽음이다', async () => {
+  for (const body of [[], null, { error: 'nope' }]) {
+    const restore = withFetch(async () => ({ ok: true, json: async () => body }));
+    try {
+      const m = makeLoader()(MARKET);
+      const r = await m.fetchMarketScore('BTCUSDT');
+      assert.equal(r.ok, false, `${JSON.stringify(body)} 를 읽었다고 한다`);
+    } finally { restore(); }
+  }
+});
+
+test('정상 응답이면 점수를 돌려준다 (성공 경로는 그대로)', async () => {
+  const k = goodKlines();
+  const restore = withFetch(async (u) => String(u).includes('premiumIndex')
+    ? { ok: true, json: async () => ({ lastFundingRate: '0.0001' }) }
+    : { ok: true, json: async () => k });
+  try {
+    const m = makeLoader()(MARKET);
+    const r = await m.fetchMarketScore('BTCUSDT');
+    assert.equal(r.ok, true);
+    assert.equal(typeof r.score.overall, 'number');
+    assert.ok(Number.isFinite(r.score.overall));
+    assert.notEqual(r.score.condition, undefined);
+  } finally { restore(); }
+});
+
+test('펀딩비가 수가 아니면 NaN 으로 흘리지 않는다 (봉은 읽혔으므로 점수는 낸다)', async () => {
+  const k = goodKlines();
+  const restore = withFetch(async (u) => String(u).includes('premiumIndex')
+    ? { ok: true, json: async () => ({ lastFundingRate: 'abc' }) }
+    : { ok: true, json: async () => k });
+  try {
+    const m = makeLoader()(MARKET);
+    const r = await m.fetchMarketScore('BTCUSDT');
+    assert.equal(r.ok, true);
+    assert.ok(Number.isFinite(r.score.fundingBias), `fundingBias=${r.score.fundingBias}`);
+    assert.ok(Number.isFinite(r.score.overall), `overall=${r.score.overall}`);
+  } finally { restore(); }
+});
+
+test('라우트: 못 읽으면 503 과 사유를 돌려준다 — 200 이 아니다', async () => {
+  const restore = withFetch(async () => { throw new Error('ECONNREFUSED'); });
+  try {
+    const route = makeLoader()(ROUTE);
+    const res = await route.GET();
+    assert.equal(res.status, 503, `status=${res.status} — 못 읽은 것을 200 으로 돌려준다`);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const body = await res.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.error, 'market_unreadable');
+    assert.match(String(body.message), /닿지 못했습니다/);
+    assert.equal('overall' in body, false, '못 읽었는데 overall 을 적는다');
+  } finally { restore(); }
+});
+
+test('라우트: 정상이면 200 과 MarketScore 본문 (화면 계약 유지)', async () => {
+  const k = goodKlines();
+  const restore = withFetch(async (u) => String(u).includes('premiumIndex')
+    ? { ok: true, json: async () => ({ lastFundingRate: '0.0001' }) }
+    : { ok: true, json: async () => k });
+  try {
+    const route = makeLoader()(ROUTE);
+    const res = await route.GET();
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(typeof body.overall, 'number');
+    assert.ok('condition' in body && 'components' in body && 'updatedAt' in body);
+    assert.match(String(res.headers.get('cache-control')), /s-maxage=120/);
+  } finally { restore(); }
+});
+
+test('라우트가 빌드 때 구워지지 않는다 — force-dynamic 선언', () => {
+  const src = fs.readFileSync(ROUTE, 'utf8');
+  assert.match(src, /export const dynamic\s*=\s*['"]force-dynamic['"]/,
+    'force-dynamic 이 없으면 빌드 시점 응답이 정적으로 굳는다');
+});
+
+test('데모 점수로 갈아 끼우는 길이 없다', () => {
+  const dash = fs.readFileSync(DASH, 'utf8');
+  const market = fs.readFileSync(MARKET, 'utf8');
+  assert.equal(/getMockMarketScore/.test(dash), false,
+    '화면이 아직 하드코딩된 데모 승률/점수로 갈아 끼운다');
+  assert.equal(/getMockMarketScore/.test(market), false,
+    '데모 점수 생성기가 아직 남아 있다 (호출부 0이면 지운다)');
+  assert.match(dash, /setUnreadable\(/, '못 읽음 상태를 들고 있지 않다');
+});
+
+// 주석에 옛 코드를 인용해 두는 파일이라, **주석을 지우고 살아 있는 코드만**
+// 본다. 안 그러면 "예전에는 이랬다"는 설명 한 줄이 시험을 빨갛게 만든다.
+function liveCode(file) {
+  return fs.readFileSync(file, 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n').filter(l => !/^\s*(\/\/|\*)/.test(l)).join('\n');
+}
+
+test('점수 부호 표기가 `??` 우선순위에 안 묶인다', () => {
+  const dash = liveCode(DASH);
+  assert.equal(/score\?\.overall \?\? 0 >= 0/.test(dash), false,
+    '`score?.overall ?? 0 >= 0` 은 `score?.overall ?? "+"` 로 묶여 점수가 두 번 찍힌다');
+  assert.match(dash, /\(score\?\.overall \?\? 0\) >= 0/,
+    '괄호로 묶은 비교가 없다');
+});
