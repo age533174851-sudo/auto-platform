@@ -91,7 +91,12 @@ export interface RecoveryInput {
   /** 권한 연결 */
   bootstrap?: { code: string; summary: string } | null;
   /** 자동 복구 이력 (최신순) */
-  heals?: Array<{ trigger: string; action: string; outcome: string; verified: boolean | null; detail: string | null }> | null;
+  heals?: HealRow[] | null;
+  /**
+   * 자동 복구 이력을 **읽지 못했다.** `heals`가 비어 있는 것과 다르다 —
+   * 낫지 않은 복구가 있는지 모르는 상태다.
+   */
+  healsUnreadable?: boolean;
   /** 정리하지 못한 내 보호주문 (번호는 문자열) */
   leftoverProtection?: string[] | null;
   /** 소유를 판정하지 못한 주문 수 */
@@ -99,6 +104,21 @@ export interface RecoveryInput {
 }
 
 function item(o: RecoveryItem): RecoveryItem { return o; }
+
+export type HealRow = { trigger: string; action: string; outcome: string; verified: boolean | null; detail: string | null };
+
+/**
+ * `self_heal_runs` 조회 결과를 읽는다.
+ *
+ * **못 읽은 것을 0건으로 적지 않는다.** 예전 라우트는 `error`를 버리고
+ * `[]`로 읽었다. 그러면 낫지 않은 자동 복구(사람의 결정 대기)가 목록에서
+ * 사라지고 요약이 「하실 일은 없습니다」가 된다.
+ */
+export function healRowsOf(read: { data: unknown; error: unknown } | null | undefined):
+  { heals: HealRow[] | null; unreadable: boolean } {
+  if (!read || read.error || !Array.isArray(read.data)) return { heals: null, unreadable: true };
+  return { heals: read.data as HealRow[], unreadable: false };
+}
 
 /**
  * 지금 무엇이 자동으로 처리됐고 무엇이 남았는가.
@@ -120,6 +140,16 @@ export function recoveryView(i: RecoveryInput | null | undefined): RecoveryView 
       detail: h.detail || (ok ? '복구했습니다' : '복구되지 않았습니다'),
       did: [h.action],
       needed: ok ? null : '자동 복구로 낫지 않았습니다 — 무엇이 막고 있는지 확인이 필요합니다',
+    }));
+  }
+
+  if (i?.healsUnreadable) {
+    // **모르는 것을 처리됨으로 세지 않는다.** 이력이 비어 보이는 것은
+    // 복구할 것이 없다는 뜻이 아니다.
+    decisions.push(item({
+      id: 'heals', label: '자동 복구 이력', kind: 'NEEDS_DECISION',
+      detail: '자동 복구 이력을 읽지 못했습니다', did: [],
+      needed: '자동 복구 이력을 읽지 못했습니다 — 낫지 않은 복구가 없다는 뜻이 아닙니다',
     }));
   }
 
