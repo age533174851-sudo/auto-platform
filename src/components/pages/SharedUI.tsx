@@ -7,6 +7,7 @@ import { cvt, fmt, fmtPct, clamp, tr, gS, sS, uid } from '@/lib/utils';
 import { ASSETS, TYPE_LABEL, TYPE_COLOR } from '@/data/assets';
 import type { Asset } from '@/types';
 import { R, FS, FW, SP, BORDER_W } from '@/lib/ui/tokens';
+import { stressView } from '@/lib/ui/stressTest';
 
 // LOGO_DB 항목의 형태. initials/bg는 Logo 컴포넌트가 이미지 로드 실패 시
 // 쓰는 폴백이며 대부분의 항목이 채워 넣는다. url/fallback은 구형 항목용.
@@ -1830,25 +1831,13 @@ export function RiskDashboard({ positions, prices }: { positions: any[]; prices:
   const [stressMode, setStressMode] = useState('-20%');
   const stressPcts: Record<string, number> = { '-10%': -10, '-20%': -20, '-40%': -40, '크래시': -60 };
 
-  // 포지션의 투자금액 계산 (invested 없으면 entryPrice×qty로 역산)
-  const investedOf = (p: any): number => {
-    if (typeof p.invested === 'number' && isFinite(p.invested)) return p.invested;
-    const ep = Number(p.entryPrice) || 0;
-    const q = Number(p.qty) || 0;
-    const v = ep * q;
-    return isFinite(v) ? v : 0;
-  };
-  const isShort = (p: any) => p.type === 'short' || p.side === 'short';
-
-  const stressedPnl = positions.reduce((s, p) => {
-    const priceDrop = (stressPcts[stressMode] ?? 0) / 100;
-    const inv = investedOf(p);
-    const pnl = inv * priceDrop * (isShort(p) ? -1 : 1);
-    return s + (isFinite(pnl) ? pnl : 0);
-  }, 0);
-  const totalInvested = positions.reduce((s, p) => s + investedOf(p), 0);
-  const safePnl = isFinite(stressedPnl) ? stressedPnl : 0;
-  const hasData = positions.length > 0 && totalInvested > 0;
+  // 계산은 `lib/ui/stressTest` 한 곳에 있다 — 숏 부호와 「못 읽음」을 거기서 정한다.
+  // 예전 이 자리는 못 읽은 투자금을 0원으로 세어, 예상 손실이 조용히 줄거나
+  // 포지션이 있는데 「보유 포지션이 없습니다」를 적었다.
+  const view = stressView(positions, stressPcts[stressMode] ?? 0);
+  const safePnl = view.pnl;
+  const totalInvested = view.invested;
+  const hasData = view.count > 0 && totalInvested > 0;
 
   return (
     <div style={{ background: T.alt, borderRadius: 10, padding: '10px 12px' }}>
@@ -1876,7 +1865,16 @@ export function RiskDashboard({ positions, prices }: { positions: any[]; prices:
           <div style={{ color: T.muted, fontSize: 10, marginTop: 4, textAlign: 'right' }}>
             ({((safePnl / totalInvested) * 100).toFixed(1)}% of portfolio)
           </div>
+          {view.unreadable > 0 && (
+            <div style={{ color: T.ylw, fontSize: 10, marginTop: 4, textAlign: 'right' }}>
+              {view.unreadable}건은 투자금을 읽지 못해 빠졌습니다 — 실제 손실은 더 클 수 있습니다
+            </div>
+          )}
         </>
+      ) : view.unreadable > 0 ? (
+        <div style={{ color: T.ylw, fontSize: 11, textAlign: 'center', padding: '12px 0' }}>
+          보유 포지션 {view.count}건의 투자금을 읽지 못해 예상 손실을 계산하지 않았습니다
+        </div>
       ) : (
         <div style={{ color: T.muted, fontSize: 11, textAlign: 'center', padding: '12px 0' }}>
           보유 포지션이 없습니다<br/>
