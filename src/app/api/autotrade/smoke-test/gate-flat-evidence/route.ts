@@ -1,13 +1,14 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { NextRequest, NextResponse } from 'next/server';
-import { readGateTestnetExposure } from '@/lib/exchanges/gateFutures';
 import { toGateContract } from '@/lib/exchanges/gatePlan';
-import { loadFuturesCreds } from '@/lib/exchanges/loadCreds';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 
 import {
-  GATE_RECOVERY_KEY, gateRecoveryTimes, isGateRecoveryCandidate, nextGateRecoveryObservation,
+  GATE_RECOVERY_KEY, gateRecoveryTimes, isGateRecoveryCandidate,
 } from '@/lib/smoke/gateRecovery';
+// 거래소를 읽고 적는 판단은 **한 곳에만 있다** — 워커 경로(`attest-continue`)가
+// 같은 파일을 부른다. 여기에 사본을 두면 언젠가 둘이 갈린다.
+import { observeGateExposure } from '@/lib/smoke/gateRecoveryObserve';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -58,7 +59,7 @@ async function inspect(req: NextRequest, persist: boolean) {
     }
 
     const { data: row, error } = await smokeLedger.from('smoke_tests')
-      .select('id,connection_id,symbol,mode,state,steps')
+      .select('id,user_id,connection_id,symbol,mode,state,steps')
       .eq('id', testId).eq('user_id', userId).maybeSingle();
     if (error) return failure('SMOKE_ROW_UNREADABLE', 503);
     if (!row || (persist && row.connection_id !== connectionId)) return failure('NOT_FOUND', 404);
@@ -69,38 +70,36 @@ async function inspect(req: NextRequest, persist: boolean) {
       return failure('GATE_TESTNET_FAILURE_REQUIRED', 409);
     }
 
-    const creds = await loadFuturesCreds(db, userId, row.connection_id);
-    if (!creds.ok || creds.exchange !== 'gate' || creds.isTestnetRaw !== true
-        || creds.testnet !== true || !creds.key || !creds.secret) {
-      return failure('VERIFIED_GATE_TESTNET_REQUIRED', 409);
+    // 이 줄은 위에서 `user_id = userId` 로 걸러 읽었다 — 남의 줄이 아니다.
+    if (typeof row.user_id !== 'string' || row.user_id !== userId) {
+      return failure('NOT_FOUND', 404);
     }
 
-    const evidence = await readGateTestnetExposure(creds.key, creds.secret, contract);
-    const counts = Object.values(evidence);
-    const readable = counts.every(count => count !== null);
-    const flat = counts.every(count => count === 0);
     // Only an authenticated POST may record successful observations.
-    if (persist && flat) {
-      const observation = nextGateRecoveryObservation(row.steps?.[GATE_RECOVERY_KEY], Date.now());
-      if (observation.write) {
-        const steps = { ...row.steps, [GATE_RECOVERY_KEY]: observation.evidence };
-        const { data: saved, error: writeError } = await smokeLedger.from('smoke_tests')
-          .update({ steps }).eq('id', testId).eq('user_id', userId)
-          .eq('connection_id', row.connection_id).eq('symbol', row.symbol)
-          .eq('mode', 'TESTNET').eq('state', 'FAIL')
-          .filter('steps', 'eq', JSON.stringify(row.steps)).select('id').maybeSingle();
-        if (writeError || saved?.id !== testId) return failure('OBSERVATION_WRITE_UNCONFIRMED', 409);
-      }
-      return NextResponse.json({ ok: true, ...observation }, { headers: NO_STORE });
+    const out = await observeGateExposure({
+      db, contract, nowMs: Date.now(), persist,
+      row: {
+        id: testId, user_id: row.user_id, connection_id: row.connection_id,
+        symbol: row.symbol, steps: row.steps,
+      },
+    });
+    if (out.kind === 'REFUSED') return failure(out.code, out.status);
+    if (out.recorded) {
+      return NextResponse.json({
+        ok: true,
+        code: out.recorded.code,
+        evidence: out.recorded.evidence,
+        write: out.recorded.wrote,
+      }, { headers: NO_STORE });
     }
     return NextResponse.json({
-      ok: readable && (!persist || flat),
-      code: !readable ? 'UNREADABLE' : flat ? 'FLAT' : 'EXPOSURE_PRESENT',
+      ok: out.readable && (!persist || out.flat),
+      code: out.code,
       testId,
       symbol: row.symbol,
-      observedAt: new Date().toISOString(),
-      ...evidence,
-    }, { status: readable ? 200 : 503, headers: NO_STORE });
+      observedAt: new Date(out.observedAtMs).toISOString(),
+      ...out.counts,
+    }, { status: out.readable ? 200 : 503, headers: NO_STORE });
   } catch {
     return failure('EVIDENCE_UNAVAILABLE', 503);
   }
