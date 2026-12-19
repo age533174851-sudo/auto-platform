@@ -1,6 +1,7 @@
 'use client';
 import React, { useState, useEffect, useCallback } from 'react';
 import { T } from '@/lib/constants';
+import { readAuditLogsResponse, auditLogsFailed } from '@/lib/ui/adminAuditLogs';
 
 function AdminPage() {
   const [aTab,setATab]=useState<'health'|'users'|'strategies'|'exchanges'|'logs'|'control'>('health');
@@ -9,6 +10,8 @@ function AdminPage() {
   const [strategies,setStrategies]=useState<any[]>([]);
   const [exchanges,setExchanges]=useState<any[]>([]);
   const [logs,setLogs]=useState<any[]>([]);
+  // 감사 로그를 못 읽었으면 그 이유. 있으면 「최근 0건」을 그리지 않는다.
+  const [logsErr,setLogsErr]=useState<string|null>(null);
   const [loading,setLoading]=useState(false);
   const [msg,setMsg]=useState('');
 
@@ -43,9 +46,11 @@ function AdminPage() {
         const d=await r.json();
         setExchanges(d.connections||[]);
       } else if(tab==='logs'){
-        const r=await fetch('/api/admin?action=audit_logs&limit=100',{headers});
-        const d=await r.json();
-        setLogs(d.logs||[]);
+        // 실패 응답·네트워크 실패를 빈 목록으로 읽지 않는다 — 판정은 정본 한 곳에 있다.
+        const r=await fetch('/api/admin?action=audit_logs&limit=100',{headers}).catch(()=>null);
+        const v=readAuditLogsResponse(!!r?.ok,r?await r.json().catch(()=>null):null);
+        if(auditLogsFailed(v)){setLogs([]);setLogsErr(v.reason);}
+        else{setLogs(v.logs);setLogsErr(null);}
       }
     }catch(e){console.error(e);}
     setLoading(false);
@@ -172,7 +177,9 @@ function AdminPage() {
       {/* Audit Logs */}
       {!loading&&aTab==='logs'&&(
         <div>
-          <div style={{color:T.muted,fontSize:10,marginBottom:8}}>최근 {logs.length}건</div>
+          {logsErr
+            ? <div style={{color:'#F59E0B',fontSize:11,marginBottom:8}}>{logsErr}</div>
+            : <div style={{color:T.muted,fontSize:10,marginBottom:8}}>최근 {logs.length}건</div>}
           {(Array.isArray(logs)?logs:[]).map((l:any)=>(
             <div key={l.id} style={{background:T.alt,border:`1px solid ${T.border}`,borderRadius:10,padding:'8px 12px',marginBottom:5}}>
               <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:2}}>
