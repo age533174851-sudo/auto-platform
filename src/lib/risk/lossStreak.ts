@@ -78,6 +78,36 @@ export interface WeeklyLossInput {
  * 두 한도가 다 있으면 **작은 쪽**이 이긴다. 큰 쪽을 쓰면 한도를 두 개 건
  * 의미가 없다 — 사용자는 둘 다 지켜지길 기대하고 적었다.
  */
+/**
+ * 거래소가 준 금액을 **읽는다 — 변환하지 않는다.**
+ *
+ * `Number()` 는 너무 많은 것을 숫자로 만든다. 기준 SHA a8786a70 에서
+ * 한도 5% / $500 · 주 시작 자산 10000 으로 직접 재면:
+ *
+ *   weekNetUsd `[]` · `' '` · `'\t'` · `'0x1f4'` · `true`
+ *       → `Number()` 가 0 또는 숫자 → **status `ok` · "주간 여유 500.00 USDT"**
+ *         = 이 파일 머리말이 막겠다고 적은 자리에서 **신규 진입이 통과**한다
+ *   weekNetUsd `[-900]`  → 읽지도 않은 900 손실로 **locked**
+ *   equity `[10000]` · `'0x2710'` → 지어낸 자산으로 비율 한도를 계산
+ *
+ * 이 판정은 주문 라우트 여섯 곳(바이낸스 선물·코인M·현물, 주식,
+ * 트레이딩뷰 웹훅, 데일리래더)이 신규 진입 앞에서 부른다.
+ *
+ * **설정값(`cfg.*`)과 환경변수 리더는 그대로 둔다** — 그쪽은 거래소가 아니라
+ * 이 앱이 만든 값이고 계약이 다르다.
+ */
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+function usdOf(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!DECIMAL.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
 export function judgeWeeklyLoss(i: WeeklyLossInput): LockVerdict {
   const { cfg } = i;
   const hasPct = cfg.maxLossPct != null && Number(cfg.maxLossPct) > 0;
@@ -87,16 +117,17 @@ export function judgeWeeklyLoss(i: WeeklyLossInput): LockVerdict {
     return verdict({ status: 'ok', reason: '주간 한도가 설정되지 않았습니다' });
   }
 
-  if (i.weekNetUsd == null || !Number.isFinite(Number(i.weekNetUsd))) {
+  const netRead = usdOf(i.weekNetUsd);
+  if (netRead === null) {
     return verdict({
       status: 'unknown',
       reason: '이번 주 손익을 확인하지 못해 한도를 넘었는지 알 수 없습니다 — 신규 진입을 막습니다',
     });
   }
 
-  const net = Number(i.weekNetUsd);
-  const equity = i.weekStartEquityUsd;
-  const equityOk = equity != null && Number.isFinite(Number(equity)) && Number(equity) > 0;
+  const net = netRead;
+  const equityRead = usdOf(i.weekStartEquityUsd);
+  const equityOk = equityRead !== null && equityRead > 0;
 
   if (hasPct && !equityOk) {
     // 비율 한도를 걸어 놨는데 기준 자산을 모르면 그 한도는 계산할 수 없다.
@@ -108,7 +139,7 @@ export function judgeWeeklyLoss(i: WeeklyLossInput): LockVerdict {
   }
 
   const limits: number[] = [];
-  if (hasPct && equityOk) limits.push(Number(equity) * (Number(cfg.maxLossPct) / 100));
+  if (hasPct && equityOk) limits.push(equityRead * (Number(cfg.maxLossPct) / 100));
   if (hasUsd) limits.push(Number(cfg.maxLossUsd));
   // 센트 단위로 반올림한다. 10000 × 7% 는 자바스크립트에서
   // **700.0000000000001**이 나오고, 정확히 700을 잃은 사용자가

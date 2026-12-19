@@ -8,6 +8,11 @@
 // 이 파일은 읽어 오기만 한다.
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
+// 시각은 **KST 정본 하나**로 적는다. 배포 런타임의 기본 시간대는 UTC 라
+// `toLocaleString('ko-KR')` 는 로케일만 한국이고 시계는 UTC 다 — 사용자는
+// 그것을 한국 시각으로 읽는다. `dueDiagView.ts` 가 적어 둔 규칙 그대로
+// `nextRun.fmtKst` 를 쓴다.
+import { fmtKst } from '@/lib/autotrade/nextRun';
 import {
   cronStatus, tableStatus, connectionStatus, overallSummary, autotradeStatus,
   type CronExpectation, type TableProbe, type StatusItem, type AutotradeProbe,
@@ -229,7 +234,7 @@ export async function GET(req: NextRequest) {
       id: 'safety', label: '안전장치 발동 이력',
       health: Number.isFinite(t) ? 'ok' : 'warn',
       detail: Number.isFinite(t)
-        ? `마지막 발동 ${new Date(t).toLocaleString('ko-KR')}`
+        ? `마지막 발동 ${fmtKst(t)}`
         : '한 번도 발동한 적이 없습니다 — 걸릴 일이 없었을 수도 있고, 안 도는 것일 수도 있습니다',
       action: Number.isFinite(t) ? null : '소액 실거래로 한 번 발동시켜 보는 것이 유일한 확인 방법입니다',
     });

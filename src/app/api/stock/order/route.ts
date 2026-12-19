@@ -21,6 +21,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { marketPhase, marketOfSymbol } from '@/lib/markets/marketHours';
 import { instrumentOf, adjustForLeverage } from '@/lib/markets/instrument';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -40,8 +41,46 @@ export async function POST(req: NextRequest) {
   const symbol = String(body.symbol || '').trim();
   const side = String(body.side || '').toUpperCase() as 'BUY' | 'SELL';
   const orderType = String(body.orderType || 'MARKET').toUpperCase() as 'MARKET' | 'LIMIT';
-  const quantity = Number(body.quantity);
   const isExit = side === 'SELL';
+
+  // ── 수량을 수로 읽지 못했으면 주문을 만들지 않는다 ──
+  //
+  // 예전에는 `Number(body.quantity)` 한 줄이었다. 이 라우트를 그대로
+  // 실행해서 본 값(2026-12-11, 증권사 호출만 가로채고 점검 목록·운영
+  // 모드 판정은 진짜를 씀):
+  //
+  //   quantity: 10        → 10주            (대조군)
+  //   quantity: true      → **1주**
+  //   quantity: 'abc'     → **NaN**
+  //   quantity: '5,0'     → **NaN**
+  //   quantity: '10주'    → **NaN**
+  //   quantity: null·''   → **0주**
+  //   quantity: []        → **0주**
+  //   quantity: -5        → **-5주**
+  //
+  // 전부 `status 200`이었고 `placeKisOrder`까지 그대로 갔다.
+  //
+  // 화면(`StockOrderPanel`)은 이미 양수·정수를 확인한다. 그런데 확인이
+  // **화면에만** 있으면 다른 호출자는 그 관문을 지나지 않는다 — 이
+  // 저장소가 "경로가 둘인데 한쪽만 고침"이라고 적어 둔 그 모양이고,
+  // 주문을 내는 쪽이 아니라 그리는 쪽에 관문이 있는 것이다.
+  //
+  // 수 읽기는 정본 하나를 쓴다(`positionAmountOrNull`) — 빈 값·boolean·
+  // 배열을 0으로 접지 않는다. 0주는 "안 낸다"가 아니라 거래소가 거절할
+  // 주문이고, NaN은 무엇이 나갈지 아무도 모르는 주문이다.
+  const quantity = positionAmountOrNull(body.quantity);
+  if (quantity == null) {
+    return NextResponse.json({
+      ok: false, error: 'quantity_unreadable',
+      message: '주문 수량을 수로 읽지 못했습니다 — 0주로 대신 내지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (!(quantity > 0)) {
+    return NextResponse.json({
+      ok: false, error: 'invalid_quantity',
+      message: `주문 수량은 0보다 커야 합니다 (받은 값: ${quantity})`,
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
 
   // ── 1) 연결 ──
   const { data: conn, error: connErr } = await (sb as any)
@@ -79,7 +118,11 @@ export async function POST(req: NextRequest) {
   // 나쁜 게 아니라 손절이 잘못 잡힌 것인데 화면에는 '승률이 낮다'로만
   // 보인다. 매도(청산)에는 안 본다 — 나가는 데는 크기 계산이 없다.
   const spec = instrumentOf(symbol);
-  const baseStopPct = Number(body.stopLossPct);
+  // 손절 폭도 같은 정본으로 읽는다. `Number(true)`는 1을 만들고, 3배
+  // 상품이면 화면에 "손절 0.33% 그대로"가 적힌다 — 사용자가 적지 않은
+  // 폭이다. 못 읽으면 NaN으로 넘겨서 `adjustForLeverage`의 정직한
+  // 분기('손절 폭이 없습니다')가 그대로 나오게 한다.
+  const baseStopPct = positionAmountOrNull(body.stopLossPct) ?? NaN;
   const sizing = isExit ? null : adjustForLeverage(baseStopPct, spec);
 
   // ── 4) 시세 ──
@@ -201,7 +244,16 @@ export async function POST(req: NextRequest) {
   // 시세를 못 읽었으면 점검이 이미 막았어야 한다. 그래도 한 번 더 본다 —
   // 여기까지 왔다는 것은 사용자가 무언가를 넘겼다는 뜻이고, 가격 없이
   // 지정가 주문을 만들 수는 없다.
-  if (orderType === 'LIMIT' && !(Number(body.price) > 0)) {
+  //
+  // 가격도 수량과 같은 정본으로 읽는다. `Number(body.price)`는 `true`를
+  // **1원**으로 만들어 이 관문을 통과했다(실측) — 지정가 1원 주문이다.
+  const limitPrice = orderType === 'LIMIT' ? positionAmountOrNull(body.price) : null;
+  if (orderType === 'LIMIT' && limitPrice == null) {
+    return NextResponse.json({ ok: false, error: 'price_unreadable',
+      message: '지정가 가격을 수로 읽지 못했습니다 — 1원으로 대신 내지 않습니다' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (orderType === 'LIMIT' && !(limitPrice! > 0)) {
     return NextResponse.json({ ok: false, error: 'price_required',
       message: '지정가 주문인데 가격이 없습니다' }, { status: 400 });
   }
@@ -211,7 +263,7 @@ export async function POST(req: NextRequest) {
     symbol, side,
     quantity,
     orderType,
-    price: orderType === 'LIMIT' ? Number(body.price) : null,
+    price: limitPrice,
   });
 
   return NextResponse.json({

@@ -1,6 +1,6 @@
 import { NextRequest,NextResponse } from 'next/server';
 import { getSupabaseAdmin,resolveUserId } from '@/lib/supabase/admin';
-import { parsePaperAutomationControl,readBotSignal,readBotTimeframe,readBotLeverage,DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
+import { parsePaperAutomationControl,readBotSignal,readBotTimeframe,readBotLeverage,readBotUserStrategy,DEFAULT_PAPER_BOT } from '@/lib/engine/paperAutomation';
 import { barIntervalLabel,DEFAULT_BAR_INTERVAL } from '@/lib/risk/bars';
 import { ENTRY_SIGNAL_LABEL,DEFAULT_ENTRY_SIGNAL } from '@/lib/engine/entrySignals';
 import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
@@ -217,9 +217,26 @@ export async function POST(req: NextRequest) {
   }
   if (input.enabled && signal === PAPER_SWING_RECLAIM && (timeframe !== '1d' || leverage !== 1))
     return json({ok:false,error:'invalid_swing_control',message:'일봉 저점 회복 스윙에는 일봉과 1배를 사용하세요'},400);
+  // ── 사용자가 만든 전략 ──
+  //
+  // `null`은 "이번에 안 보냈다"다. 저장된 것을 지운다는 뜻이 아니므로
+  // `...prev.data?.config`가 들고 있던 것을 그대로 쓴다.
+  //
+  // 그런데 `'user-strategy'`를 골랐는데 **지금도 안 보냈고 저장된 것도
+  // 없으면** 돌릴 규칙이 없다. 그 봇은 매 회차 "전략이 없습니다"만 적게
+  // 되므로, 켜는 순간 400으로 거절해 왜 안 켜지는지 바로 알려 준다.
+  const savedUserStrategy = prev.data
+    ? readBotUserStrategy(prev.data.config) : { spec:null, bad:null };
+  if (savedUserStrategy.bad && input.userStrategy == null)
+    return json({ok:false,error:'saved_user_strategy_invalid',message:savedUserStrategy.bad},409);
+  const effectiveUserStrategy = input.userStrategy ?? savedUserStrategy.spec;
+  if (input.enabled && signal === 'user-strategy' && effectiveUserStrategy == null)
+    return json({ok:false,error:'missing_user_strategy',
+      message:"'내가 만든 전략'을 켜려면 조건·방향·손절이 담긴 전략을 함께 보내야 합니다"},400);
   const result = await sb.rpc('paper_auto_control',{ p_user_id:uid,p_bot_id:input.botId,p_enabled:input.enabled,
     p_symbol:input.symbol,p_interval:input.interval,
-    p_config:{...readRunnerConfig(k=>process.env[k]),...prev.data?.config,maxOpenPositions:1,signal,timeframe,leverage} });
+    p_config:{...readRunnerConfig(k=>process.env[k]),...prev.data?.config,maxOpenPositions:1,signal,timeframe,leverage,
+      ...(input.userStrategy == null ? {} : { userStrategy:input.userStrategy })} });
   if (result.error) return json({ok:false,error:'control_failed',message:'설정을 저장하지 못했습니다. 기본 모의 계좌를 먼저 시작하고 다시 시도하세요.'},409);
   return json({ok:true,settings:result.data});
 }

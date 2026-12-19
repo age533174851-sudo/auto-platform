@@ -121,6 +121,8 @@ class SymbolHub {
   private lastMsgAt: number | null = null;
   // 연결 유예의 시작일 뿐, 실제 데이터 수신 증거로 내보내지 않는다.
   private openedAt: number | null = null;
+  private tickerRequest = 0;
+  private markRequest = 0;
   private closed = false;
 
   constructor(market: StreamMarket, symbol: string) {
@@ -330,11 +332,14 @@ class SymbolHub {
   private pollTicker = async () => {
     const url = ticker24hUrl(this.market, this.symbol);
     if (!url) return;
+    const request = ++this.tickerRequest;
     try {
       const r = await fetch(url);
       if (!r.ok || this.closed) return;
       const t = parseTicker24h(await r.json());
-      if (!t) return;
+      // JSON 수신 중에도 해제되거나 다음 조회가 시작될 수 있다. 늦은
+      // 응답으로 이전 값을 새 관측처럼 덮어쓰지 않는다.
+      if (!t || this.closed || request !== this.tickerRequest) return;
       // 칸마다 따로 담는다. 하나를 못 읽었다고 나머지를 버리지 않고,
       // 못 읽은 칸을 0으로 적지도 않는다 — null 그대로 화면까지 간다.
       this.emit({
@@ -350,10 +355,12 @@ class SymbolHub {
   private pollMark = async () => {
     const url = markPriceUrl(this.market, this.symbol);
     if (!url) return;
+    const request = ++this.markRequest;
     try {
       const r = await fetch(url);
       if (!r.ok || this.closed) return;
       const mark = parseMarkPrice(await r.json());
+      if (this.closed || request !== this.markRequest) return;
       if (mark !== null) this.emit({ markPrice: mark });
     } catch { /* 실패하면 다음 주기에 다시 시도 */ }
   };

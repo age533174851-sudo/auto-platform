@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 const KRW = 1375;
 
@@ -44,7 +45,44 @@ async function fetchPolygonPrices(tickers: string[]): Promise<Record<string, num
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const cat   = searchParams.get('cat') || '글로벌';
-  const limit = Math.min(20, parseInt(searchParams.get('limit') || '10'));
+
+  // **조회 개수를 수로 읽지 못하면 「0건」으로 적지 않는다.**
+  //
+  // 기준 SHA `9ba32c72` 코드에 이 라우트를 직접 호출해 잰 값
+  // (`scripts/test-query-limit-siblings.mjs` 가 같은 표를 지킨다):
+  //
+  //     limit        종목    왜
+  //     (없음)       10건    기본값
+  //     'abc'        0건     NaN → slice(0, NaN) ← 조회한 적 없는 "없음"
+  //     true         0건     같다
+  //     ' '(공백)    0건     같다
+  //     'Infinity'   0건     같다
+  //     '0x10'       15건    **16진수를 읽는다**
+  //     '1e3'        1건     'e' 앞에서 끊겨 1000 요청이 1건
+  //     '20개'       15건    접두만 읽어 20
+  //     '2,0'        2건     2 로 읽혔다
+  //     '-5'         10건    **slice(0,-5) 는 뒤에서 5개를 버린다** —
+  //                          음수가 "상위 N개"가 아니라 "하위 5개 제외"가 된다
+  //
+  // 판정은 형제 라우트와 **같은 정본**을 쓴다 (`/api/fmp/news` · `/api/safety`).
+  // **상한은 바꾸지 않는다** — 유효한 수에 대한 기존 `Math.min(20, …)` 를
+  // 그대로 두고, 못 읽은 것만 막는다. 되는 입력을 여기서 더 막지 않는다.
+  const rawLimit = searchParams.get('limit');
+  let limit = 10;
+  if (rawLimit != null && rawLimit !== '') {
+    const n = positionAmountOrNull(rawLimit);
+    if (n == null || !Number.isInteger(n) || n < 1) {
+      return NextResponse.json({
+        ok: false,
+        error: n == null ? 'limit_unreadable' : 'limit_out_of_range',
+        message: n == null
+          ? `조회 개수를 수로 읽지 못했습니다 (limit=${rawLimit.slice(0, 20)}) — 0건이라는 뜻이 아닙니다`
+          : `조회 개수는 1 이상의 정수여야 합니다 (limit=${rawLimit.slice(0, 20)})`,
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+    limit = n;
+  }
+  limit = Math.min(20, limit);
 
   // Filter by category
   const filtered = Object.entries(MOCK)

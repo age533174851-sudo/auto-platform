@@ -29,6 +29,7 @@
 // 그 값을 적용하면 아무도 고르지 않은 청산이 일어난다. 명시된 정책이
 // 생기기 전까지 이 스윕은 **SL·TP·청산가만** 본다.
 import { planExits, type OpenPaperPos, type RunnerAction } from './paperRunner';
+import { exitSide } from './exitRules';
 import { DEFAULT_RUNNER } from './paperRunner';
 
 /** 시간청산을 끄는 값. 명시된 정책이 없으면 시간으로 닫지 않는다 */
@@ -41,6 +42,16 @@ export interface PaperExitPlan {
   unknownMarks: number;
   /** 시세를 못 구한 심볼 */
   unknownSymbols: string[];
+  /**
+   * **방향(`side`)을 읽지 못해 판단을 미룬 포지션 수. 0으로 세지 않는다.**
+   *
+   * `exitRules.exitSide` 가 거부한 값이다. 정본이 모르는 방향으로는 닫지
+   * 않으므로 `actions` 에 안 들어가는데, 세지 않으면 운영 화면에서
+   * **「닫을 것이 없었다」와 구별되지 않는다.**
+   */
+  unreadableSides: number;
+  /** 그 포지션 id */
+  unreadableSideIds: string[];
   /** 훑은 포지션 수 */
   scanned: number;
   reason: string;
@@ -64,7 +75,8 @@ export function paperExitPlan(i: {
   const rows = Array.isArray(i?.positions) ? i.positions : [];
   const marks = i?.marks instanceof Map ? i.marks : new Map<string, number>();
   if (rows.length === 0) {
-    return { actions: [], unknownMarks: 0, unknownSymbols: [], scanned: 0,
+    return { actions: [], unknownMarks: 0, unknownSymbols: [],
+      unreadableSides: 0, unreadableSideIds: [], scanned: 0,
       reason: '열린 모의 포지션이 없습니다' };
   }
 
@@ -79,8 +91,23 @@ export function paperExitPlan(i: {
   let unknownCount = 0;
 
   // 심볼별로 묶어 같은 가격으로 한 번에 본다.
-  const bySymbol = new Map<string, OpenPaperPos[]>();
+  // **방향을 못 읽은 줄은 묶기 전에 빼고 센다.**
+  //
+  // 판정은 `exitRules.exitSide` 하나다 — 여기서 또 적으면 정본과 갈린다.
+  // 정본도 그런 줄을 닫지 않지만(`exitOnBar`), 그러면 `actions` 가 비는
+  // 이유가 「닫을 것이 없었다」와 똑같이 보인다. 미룬 것은 미뤘다고 센다.
+  const unreadableSideIds: string[] = [];
+  const sided: OpenPaperPos[] = [];
   for (const p of rows) {
+    if (exitSide((p as any)?.side) == null) {
+      unreadableSideIds.push(String((p as any)?.id ?? '(id 없음)'));
+      continue;
+    }
+    sided.push(p);
+  }
+
+  const bySymbol = new Map<string, OpenPaperPos[]>();
+  for (const p of sided) {
     const sym = String((p as any)?.symbol ?? '');
     if (!bySymbol.has(sym)) bySymbol.set(sym, []);
     bySymbol.get(sym)!.push(p);
@@ -99,13 +126,22 @@ export function paperExitPlan(i: {
     actions.push(...planExits(list, mark, i.nowMs, cfg));
   }
 
+  const deferred: string[] = [];
+  if (unknownCount > 0) {
+    deferred.push(`${unknownCount}건은 현재가를 못 구해 이번 회차에 판단하지 않았습니다`);
+  }
+  if (unreadableSideIds.length > 0) {
+    deferred.push(`${unreadableSideIds.length}건은 방향(LONG/SHORT)을 읽지 못해 판단하지 않았습니다`
+      + ' — 모르는 방향을 롱으로 읽으면 이익 중인 숏이 청산으로 닫힙니다');
+  }
+
   return {
     actions,
     unknownMarks: unknownCount,
     unknownSymbols: Array.from(unknown),
+    unreadableSides: unreadableSideIds.length,
+    unreadableSideIds,
     scanned: rows.length,
-    reason: unknownCount > 0
-      ? `${unknownCount}건은 현재가를 못 구해 이번 회차에 판단하지 않았습니다`
-      : '',
+    reason: deferred.join(' · '),
   };
 }

@@ -15,9 +15,10 @@
 // 두드렸는지를 봐야 한다.
 import { test, eq, assert } from '../../test/harness';
 import {
-  paperMarketOf, priceSourceFor, paperPriceFailed,
+  paperMarketOf, priceSourceFor, paperPriceFailed, readPaperMarkPrice,
   PAPER_MARKETS, type PaperMarket,
 } from './paperPriceSource';
+import { barMarketOf } from '../risk/barMarket';
 
 export function runPaperPriceSourceTests() {
   // ── ① 시장 읽기 ──
@@ -87,6 +88,71 @@ export function runPaperPriceSourceTests() {
   test('출처 이름이 시장을 드러낸다 — 로그·응답에서 구별할 수 있다', () => {
     assert(/SPOT/.test(priceSourceFor('SPOT') as string), '현물 출처 이름에 시장이 없습니다');
     assert(/USDM/.test(priceSourceFor('USDM') as string), '선물 출처 이름에 시장이 없습니다');
+  });
+
+  // ══ ⑥ 주식을 코인 거래소 시세로 읽지 않는다 ══
+  //
+  // `barMarketOf`는 이미 `AAPL`을 `US_EQUITY`라고 답하는데 이 표가 그걸
+  // 안 봤다. 그래서 모의 장부가 주식을 **바이낸스 가격**으로 채웠다
+  // (기준 SHA `e069b158`에서 실측):
+  //
+  //     SPOT + AAPL  ->  BINANCE_SPOT_TICKER
+  //     USDM + AAPL  ->  BINANCE_USDM_MARK      ← 주식을 선물 마크가로
+  //
+  // 주식 시세를 읽는 서버 경로는 아직 없다(`marketData.ts`에 `StockQuote`
+  // 타입만 있고 그것을 만드는 함수가 없다). 그러니 **없는 시세를 지어내지
+  // 않는 것**이 여기서 할 수 있는 옳은 일이다.
+
+  test('★ 미국주식은 코인 거래소 출처를 받지 않는다', () => {
+    for (const sym of ['AAPL', 'NVDA', 'TSLA', 'MSFT', 'COIN']) {
+      eq(barMarketOf(sym), 'US_EQUITY');
+      eq(priceSourceFor('SPOT', sym), null);
+      eq(priceSourceFor('USDM', sym), null);
+    }
+  });
+
+  // ★ 대조군 — 막는 것이 **코인까지** 막으면 안 된다.
+  test('★ 코인은 그대로다 (대조군)', () => {
+    for (const sym of ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'ETHBTC', 'BTC', 'ETH', 'SUI', 'PEPE']) {
+      assert(barMarketOf(sym) !== 'US_EQUITY', `${sym}이 주식으로 읽혔다`);
+      eq(priceSourceFor('SPOT', sym), 'BINANCE_SPOT_TICKER');
+      eq(priceSourceFor('USDM', sym), 'BINANCE_USDM_MARK');
+    }
+  });
+
+  // 분류하지 못한 심볼은 **지금처럼** 코인 경로로 간다. 막는 것을
+  // US_EQUITY 하나로 좁혀 둔 것이고, 넓히는 변경은 이 시험이 잡는다.
+  // (분류 못 한 것을 어떻게 다룰지는 별개 결정이라 여기서 바꾸지 않았다.)
+  test('★ 분류하지 못한 심볼은 가드가 삼키지 않는다', () => {
+    for (const sym of ['ZZZZZ', 'NOTATICKER', 'X']) {
+      eq(barMarketOf(sym), 'UNKNOWN');
+      eq(priceSourceFor('SPOT', sym), 'BINANCE_SPOT_TICKER');
+      eq(priceSourceFor('USDM', sym), 'BINANCE_USDM_MARK');
+    }
+  });
+
+  test('★ 심볼을 안 넘기는 예전 호출은 그대로 동작한다', () => {
+    eq(priceSourceFor('SPOT'), 'BINANCE_SPOT_TICKER');
+    eq(priceSourceFor('USDM'), 'BINANCE_USDM_MARK');
+    eq(priceSourceFor('SPOT', undefined), 'BINANCE_SPOT_TICKER');
+    eq(priceSourceFor(null), null);
+  });
+
+  // 'SPOT'은 멀쩡한 시장이다. 종목 때문에 못 읽는 것을 "다루지 않는
+  // 시장"이라고 적으면 거짓말이고, 읽는 사람이 엉뚱한 데를 고친다.
+  test('★ 주식은 시장이 아니라 종목 때문이라고 적는다', async () => {
+    const r: any = await readPaperMarkPrice('SPOT', 'AAPL');
+    eq(r.ok, false);
+    assert(r.reason.includes('미국주식'), r.reason);
+    assert(r.reason.includes('AAPL'), r.reason);
+    assert(!r.reason.includes('다루지 않는 시장'), `시장 탓으로 적었다: ${r.reason}`);
+    assert(r.reason.includes('채우지 않습니다'), r.reason);
+  });
+
+  test('모르는 시장은 예전 문구를 그대로 쓴다 — 주식 분기가 그걸 가리지 않는다', async () => {
+    const r: any = await readPaperMarkPrice('COINM', 'BTCUSD_PERP');
+    eq(r.ok, false);
+    assert(r.reason.includes('다루지 않는 시장'), r.reason);
   });
 
   test('출처는 인자로 받지 않는다 — 부르는 쪽이 고를 수 없다', async () => {

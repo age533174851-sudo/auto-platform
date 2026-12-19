@@ -14,6 +14,7 @@ import {
   type ApiResult, type DataStatus, type ProviderStatus,
 } from './client';
 import type { Asset } from '@/types';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import { ASSETS, simulatePriceUpdate } from '@/data/assets';
 
 /* ── Status badge ────────────────────────────────────────────── */
@@ -66,6 +67,11 @@ export function useLivePrices(intervalMs = 5000) {
       got.add(a.id);
       return {
         ...a, p: match.price, c: match.change24h, v: String(match.volume),
+        // **`String()`이 숫자를 버리기 전에 숫자로도 들고 간다.**
+        // `/api/prices`는 거래량을 수로 주고(`volume24h`), 못 받으면 `'-'`를
+        // 준다. 표시용 `v`만 남기면 화면이 그 문자열을 다시 수로 되돌려야
+        // 하는데 — 그렇게 매긴 순위가 틀려 있었다. 못 읽으면 `null`이다.
+        vNum: positionAmountOrNull(match.volume),
         // 거래소 원본 견적가를 그대로 옮긴다. 없으면 없는 채로 둔다 —
         // `p`에서 환산해 만들면 실행이 다시 고정 환율에 묶인다.
         quotePrice: (match as any).quotePrice ?? null,

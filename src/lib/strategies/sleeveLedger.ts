@@ -72,6 +72,16 @@ export interface SleeveState {
   /** 심볼 → 이 계좌가 소유한 수량 (롱 +, 숏 −) */
   positions: Record<string, number>;
   /**
+   * 수량을 **읽지 못한** 심볼들.
+   *
+   * `positions` 에 못 읽은 값을 넣으면 하나가 NaN을 만들고, NaN은 비교에서
+   * 언제나 false라 소유권 검사가 조용히 통과한다. 그래서 숫자 맵에서는
+   * 빼는 것이 맞다 — 그런데 **빼고 끝내면 "들고 있는데 얼마인지 모른다"가
+   * "안 들고 있다"가 된다.** 그 둘은 하는 일이 다르다: 없으면 남의 것이고,
+   * 모르면 거래소를 읽어 봐야 한다. 그래서 따로 적는다.
+   */
+  unreadablePositions?: string[];
+  /**
    * 심볼 → 이 계좌의 매입 평균가.
    *
    * **없는 것과 0은 다르다.** 없으면 "이 계좌가 얼마에 샀는지 모른다"이고,
@@ -87,6 +97,13 @@ const num = (v: any): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 const n0 = (v: any): number => num(v) ?? 0;
+
+/** 이 계좌가 이 심볼의 수량을 못 읽은 상태인가 */
+function unreadableHas(s: SleeveState | null | undefined, sym: string): boolean {
+  const list = s?.unreadablePositions;
+  if (!Array.isArray(list) || !sym) return false;
+  return list.some(x => String(x ?? '').trim().toUpperCase() === sym);
+}
 
 export function freshSleeve(spec: SleeveSpec): SleeveState {
   const allocated = Math.max(0, n0(spec?.allocated));
@@ -195,8 +212,8 @@ export function checkAllocation(
 
 export interface OwnershipCheck {
   allowed: boolean;
-  /** 이 계좌가 실제로 소유한 수량 */
-  owned: number;
+  /** 이 계좌가 실제로 소유한 수량. **못 읽었으면 null** — 0이 아니다 */
+  owned: number | null;
   /** 요청한 수량 */
   requested: number;
   reason: string;
@@ -213,7 +230,8 @@ export function canClose(
   s: SleeveState | null | undefined, symbol: string, qty: number,
 ): OwnershipCheck {
   const sym = String(symbol ?? '').toUpperCase();
-  const owned = Math.abs(n0(s?.positions?.[sym]));
+  const unknown = unreadableHas(s, sym);
+  const owned = unknown ? null : Math.abs(n0(s?.positions?.[sym]));
   const want = Math.abs(n0(qty));
 
   if (!sym) {
@@ -222,13 +240,20 @@ export function canClose(
   if (want <= 0) {
     return { allowed: false, owned, requested: want, reason: '닫을 수량이 0입니다' };
   }
-  if (owned <= 0) {
+  // 못 읽은 수량은 **없는 것이 아니다.** 막는 것은 같지만 이유가 달라야
+  // 한다 — "갖고 있지 않습니다"를 읽은 사람은 남의 포지션이라고 믿고
+  // 손을 떼거나 손으로 닫는다. "모릅니다"를 읽으면 거래소를 본다.
+  if (unknown) {
+    return { allowed: false, owned: null, requested: want,
+      reason: `${sym} 수량을 읽지 못했습니다 — 갖고 있지 않은 것이 아니라 얼마인지 모르는 것입니다` };
+  }
+  if (owned! <= 0) {
     return { allowed: false, owned, requested: want,
       reason: `이 전략 계좌는 ${sym}을 갖고 있지 않습니다 — 거래소에 포지션이 있어도 남의 것입니다` };
   }
   // 부동소수 꼬리는 봐 준다. 거래소가 준 수량을 그대로 넣으면 마지막
   // 자리가 다를 수 있고, 그때 전량청산이 막히면 그것대로 사고다.
-  if (want > owned * (1 + 1e-9)) {
+  if (want > owned! * (1 + 1e-9)) {
     return { allowed: false, owned, requested: want,
       reason: `이 계좌의 몫은 ${owned}인데 ${want}를 닫으려 합니다 — 나머지는 다른 전략의 것입니다` };
   }
@@ -241,6 +266,9 @@ export function applyFill(
 ): SleeveState {
   const sym = String(symbol ?? '').toUpperCase();
   if (!sym) return s;
+  // 바탕 수량을 모르면 **더한 결과도 모른다.** 0으로 보고 더하면
+  // 지어낸 수량이 장부에 박히고, 저장되면 못 읽었다는 사실까지 사라진다.
+  if (unreadableHas(s, sym)) return s;
   const next = { ...s, positions: { ...s.positions } };
   const cur = n0(next.positions[sym]);
   const v = cur + n0(deltaQty);
@@ -290,6 +318,19 @@ export function applyPricedFill(
 
   if (!sym || d === 0) {
     return { state: s, realized: 0, note: '' };
+  }
+  // 실제 주문 후 기록은 applyPricedFill을 쓴다. applyFill만 멈추면 수량은
+  // 그대로인데 새 체결가가 전체 보유의 평균가로 저장되고 경고도 사라진다.
+  // 바탕 수량을 모르면 새 평균가와 실현손익을 계산할 수 없다. 기존 평균가도
+  // 체결 후 전체 보유의 값으로 쓰지 않는다. 확정된 개별 체결 비용은 남긴다.
+  if (unreadableHas(s, sym)) {
+    const avgPrices = { ...(s.avgPrices ?? {}) };
+    delete avgPrices[sym];
+    return {
+      state: applyRealized({ ...s, avgPrices }, 0, fee),
+      realized: 0,
+      note: `${sym} 기존 보유 수량을 읽지 못해 체결 후 수량·평균가·실현손익을 계산하지 못했습니다`,
+    };
   }
   // **가격을 모르면 수량만 옮긴다.** 지어낸 가격으로 손익을 적으면
   // 그 숫자가 낙폭이 되고, 낙폭은 계좌를 멈추는 근거가 된다.
@@ -412,8 +453,8 @@ export function sleeveGate(
 
 export interface SleeveMismatch {
   symbol: string;
-  /** 전략 장부의 합 */
-  ledger: number;
+  /** 전략 장부의 합. **못 읽은 전략이 있으면 null** — 0이 아니다 */
+  ledger: number | null;
   /** 거래소가 보고한 수량. 못 읽었으면 null */
   exchange: number | null;
   reason: string;
@@ -437,19 +478,38 @@ export function reconcileSleeves(
   const ex = exchange ?? {};
 
   const ledger: Record<string, number> = {};
+  // 수량을 못 읽은 전략이 하나라도 있으면 그 심볼의 **합을 낼 수 없다.**
+  // 0으로 더하면 합이 줄고, 그 줄어든 합이 "주인 없는 포지션"이 된다.
+  const unknown = new Set<string>();
   for (const s of list) {
     for (const [sym, q] of Object.entries(s?.positions ?? {})) {
       ledger[sym.toUpperCase()] = (ledger[sym.toUpperCase()] ?? 0) + n0(q);
     }
+    for (const x of s?.unreadablePositions ?? []) {
+      const sym = String(x ?? '').trim().toUpperCase();
+      if (sym) unknown.add(sym);
+    }
   }
 
-  const symbols = new Set([...Object.keys(ledger), ...Object.keys(ex).map(k => k.toUpperCase())]);
+  const symbols = new Set([
+    ...Object.keys(ledger), ...unknown,
+    ...Object.keys(ex).map(k => k.toUpperCase()),
+  ]);
   const out: SleeveMismatch[] = [];
 
   for (const sym of symbols) {
     const l = ledger[sym] ?? 0;
     const raw = ex[sym] ?? ex[sym.toLowerCase()];
     const e = raw === undefined ? null : num(raw);
+
+    // 장부를 못 읽은 것은 **맞음도 불일치도 아니다.** 거래소가 무엇을
+    // 보고했든 여기서 끝낸다 — 특히 거래소도 0/못 읽음일 때 조용히
+    // "맞았다"로 넘기지 않는다.
+    if (unknown.has(sym)) {
+      out.push({ symbol: sym, ledger: null, exchange: e,
+        reason: '전략 장부의 수량을 읽지 못했습니다 — 주인 없는 포지션이라고 단정하지 않습니다' });
+      continue;
+    }
 
     if (e == null) {
       // 장부에 있는데 거래소를 못 읽은 것은 **불일치가 아니라 모름**이다.

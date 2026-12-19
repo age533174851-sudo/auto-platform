@@ -537,4 +537,170 @@ export function runRoundLedgerTests() {
       assert(END_REASON_LABEL[k as keyof typeof END_REASON_LABEL].length > 0, k);
     }
   });
+
+  // ── 읽지 못한 잔고는 0이 아니다 ──────────────────────────
+  //
+  // 2026-12-02 실측(main 5c29f5d2, `appendRound`·`summarize` 직접 실행).
+  // 이 파일의 머리말 1번("되감긴 것은 계좌지 사실이 아니다")과 같은 종류의
+  // 거짓이 **읽기 실패에서** 또 생기고 있었다.
+  //
+  // 같은 파일의 `nextStartEquity`·`roundRunner.injectedFor` 는 이미
+  //   `if (!Number.isFinite(end) || end <= 0) …`
+  // 로 막고 있었다 — 한 장부의 판정이 두 곳에서 갈려 있었다.
+
+  const ROW = { preset: 'RESEARCH' as const, capitalInjected: 1000, trades: 10, wins: 6,
+    reached: false, ruined: false, reason: '시험', simSeconds: 60 };
+
+  test('★ 시작 잔고를 못 읽으면 끝 잔고 전체가 이익이 되지 않는다', () => {
+    // 실측: start=0 · pnl=+1500 · 번 회차 1/1 (100%)
+    __clearRoundLedgerMemory();
+    const book = appendRound('DAILY_HIGH_LEV', 'INDEPENDENT_ROUNDS',
+      { ...ROW, startEquity: NaN as any, endEquity: 1500 });
+    eq(book.rounds[0].startEquity, null);
+    eq(book.rounds[0].pnl, null, '모르는 쪽을 0으로 놓고 빼지 않는다');
+    const sum = summarize(book);
+    eq(sum.profitableRounds, 0, '판정할 수 없는 회차를 번 회차로 세지 않는다');
+    eq(sum.undecidableRounds, 1);
+    eq(sum.profitableRate, null, '분모가 없으면 0%가 아니라 모름이다');
+  });
+
+  test('★ 끝 잔고를 못 읽으면 전액 손실로 적지 않는다', () => {
+    // 실측: end=0 · pnl=−1000 · 총회수 0 · 순손익 −1000 · 중앙잔고 0
+    for (const bad of [undefined, null, '', NaN, 'x']) {
+      __clearRoundLedgerMemory();
+      const book = appendRound('DAILY_HIGH_LEV', 'INDEPENDENT_ROUNDS',
+        { ...ROW, startEquity: 1000, endEquity: bad as any });
+      eq(book.rounds[0].endEquity, null, `끝 잔고 ${String(bad)}`);
+      eq(book.rounds[0].pnl, null, `손익 ${String(bad)}`);
+      const sum = summarize(book);
+      eq(sum.totalFinalEquity, null, '못 읽은 잔고를 0으로 더하지 않는다');
+      eq(sum.totalNetPnl, null, '총 회수를 모르면 순손익도 모른다');
+      eq(sum.medianRoundEquity, null, '못 읽은 것을 0으로 넣어 중앙값을 끌어내리지 않는다');
+      eq(sum.undecidableRounds, 1);
+    }
+  });
+
+  test('★ 0은 그대로 둔다 — 다 날린 것은 사실이다', () => {
+    __clearRoundLedgerMemory();
+    const book = appendRound('DAILY_HIGH_LEV', 'INDEPENDENT_ROUNDS',
+      { ...ROW, startEquity: 1000, endEquity: 0, ruined: true });
+    eq(book.rounds[0].endEquity, 0, '파산을 null 로 지우지 않는다');
+    eq(book.rounds[0].pnl, -1000);
+    const sum = summarize(book);
+    eq(sum.totalFinalEquity, 0);
+    eq(sum.undecidableRounds, 0);
+    eq(sum.profitableRounds, 0);
+    eq(sum.profitableRate, 0, '판정은 됐고 결과가 손실이다 — 모름이 아니다');
+    eq(sum.ruinedRounds, 1);
+  });
+
+  test('★ 연속 복리에서 마지막 잔고를 못 읽으면 "손에 0원"이라고 적지 않는다', () => {
+    // 실측: 총회수 0 · 순손익 −2000. 이 모드는 마지막 잔고 하나가 전부다.
+    __clearRoundLedgerMemory();
+    appendRound('DAILY_HIGH_LEV', 'CONTINUOUS_COMPOUND',
+      { ...ROW, startEquity: 1000, endEquity: 2000, capitalInjected: 1000 });
+    const book = appendRound('DAILY_HIGH_LEV', 'CONTINUOUS_COMPOUND',
+      { ...ROW, startEquity: 2000, endEquity: NaN as any, capitalInjected: 0 });
+    const sum = summarize(book);
+    eq(sum.totalFinalEquity, null);
+    eq(sum.totalNetPnl, null);
+    eq(sum.undecidableRounds, 1);
+    // 앞 회차는 읽혔으므로 그 판정은 남는다.
+    eq(sum.profitableRounds, 1);
+    eq(sum.profitableRate, 1, '분모는 판정 가능한 1건이다');
+    close(sum.medianRoundEquity as number, 2000, 1e-9, '읽은 잔고만 중앙값에 넣는다');
+  });
+
+  test('읽을 수 있는 장부의 숫자는 그대로다 — 관문을 더한 것이 값을 바꾸지 않았다', () => {
+    __clearRoundLedgerMemory();
+    appendRound('DAILY_HIGH_LEV', 'INDEPENDENT_ROUNDS', { ...ROW, startEquity: 1000, endEquity: 1500 });
+    const book = appendRound('DAILY_HIGH_LEV', 'INDEPENDENT_ROUNDS', { ...ROW, startEquity: 1000, endEquity: 800 });
+    const sum = summarize(book);
+    close(sum.totalFinalEquity as number, 2300, 1e-9);
+    close(sum.totalNetPnl as number, 300, 1e-9);
+    eq(sum.undecidableRounds, 0);
+    eq(sum.profitableRounds, 1);
+    eq(sum.profitableRate, 0.5);
+    close(sum.medianRoundEquity as number, 1150, 1e-9);
+  });
+
+  // ── 돈은 변환하지 않는다 ────────────────────────────────
+  //
+  // 2026-12-02 소유자 검수에서 실측된 두 경계. 첫 수정이 `''`만 막고
+  // `Number(v)`를 썼기 때문에 아래가 전부 **숫자로 바뀌어 저장**됐다.
+  // 저장된 뒤에는 원래 입력이 무엇이었는지 알 수 없다.
+  //
+  //     ' \t' · [] · '0x0' → 0      (시작 0 · pnl +1500 · 승률 100%)
+  //     ' \n'              → 0      (끝 0 · pnl −1000)
+  //     [100] → 100 · '0x10' → 16
+  //
+  // #936 에서 봉 값에 같은 지적을 받고 `barPrice`(숫자 타입만)를 둔 것과
+  // 같은 결함이다. 한 저장소에서 같은 실수를 두 번 하지 않기 위해 센다.
+
+  /** 검수 쪽과 같은 바탕: 시작 1000 · 끝 1500 · 투입 1000 */
+  const FULL = { ...ROW, startEquity: 1000, endEquity: 1500, capitalInjected: 1000 };
+  const SAVED = (over: Record<string, unknown>) => {
+    __clearRoundLedgerMemory();
+    appendRound('DAILY_HIGH_LEV', 'INDEPENDENT_ROUNDS', { ...FULL, ...over } as any);
+    const book = loadBook('DAILY_HIGH_LEV', 'INDEPENDENT_ROUNDS');   // 저장→재조회 경로
+    return { row: book.rounds[0], sum: summarize(book) };
+  };
+
+  test('★ 공백·배열·16진수를 잔고로 확정하지 않는다', () => {
+    for (const bad of [' \t', '  ', [], {}, '0x0', '0x10', [100], '1e3', true, false]) {
+      const a = SAVED({ startEquity: bad, endEquity: 1500 });
+      eq(a.row.startEquity, null, `시작 ${JSON.stringify(bad)}`);
+      eq(a.row.pnl, null, `손익 ${JSON.stringify(bad)}`);
+      eq(a.sum.undecidableRounds, 1, `판정불가 ${JSON.stringify(bad)}`);
+      eq(a.sum.profitableRate, null, `수익률 ${JSON.stringify(bad)}`);
+
+      const b = SAVED({ startEquity: 1000, endEquity: bad });
+      eq(b.row.endEquity, null, `끝 ${JSON.stringify(bad)}`);
+      eq(b.sum.totalFinalEquity, null, `총회수 ${JSON.stringify(bad)}`);
+      eq(b.sum.totalNetPnl, null, `순손익 ${JSON.stringify(bad)}`);
+    }
+  });
+
+  test('★ 못 읽은 투입금을 0으로 적지 않는다 — 총 순손익이 전부 이익이 됐다', () => {
+    // 실측: inj=null → 저장 0 · 총투입 0 · **순손익 +1500**.
+    // 총 회수를 알아도 투입을 모르면 순손익은 모르는 값이다.
+    for (const bad of [null, undefined, NaN, '', ' ', [], 'x']) {
+      const { row, sum } = SAVED({ capitalInjected: bad });
+      eq(row.capitalInjected, null, `투입 ${JSON.stringify(bad)}`);
+      eq(sum.totalCapitalInjected, null, `총투입 ${JSON.stringify(bad)}`);
+      eq(sum.totalNetPnl, null, `순손익 ${JSON.stringify(bad)}`);
+      eq(sum.unknownInjectedRounds, 1, `미확인 투입 수 ${JSON.stringify(bad)}`);
+      // 손익 판정은 따로다 — 투입을 몰라도 번 회차인 것은 안다.
+      eq(row.pnl, 500);
+      eq(sum.undecidableRounds, 0);
+      eq(sum.profitableRate, 1);
+    }
+  });
+
+  test('정규 십진 문자열은 읽는다 — 기존 입력을 깨지 않았다', () => {
+    const { row, sum } = SAVED({ startEquity: '1000', endEquity: '1500', capitalInjected: '1000' });
+    eq(row.startEquity, 1000);
+    eq(row.endEquity, 1500);
+    eq(row.pnl, 500);
+    eq(sum.totalCapitalInjected, 1000);
+    close(sum.totalNetPnl as number, 500, 1e-9);
+    const dec = SAVED({ startEquity: ' 1000.5 ', endEquity: '1500.25' });
+    eq(dec.row.startEquity, 1000.5);
+    eq(dec.row.endEquity, 1500.25);
+  });
+
+  test('★ 0은 전부 그대로다 — 파산도, 명시한 "새로 넣은 돈 없음"도 사실이다', () => {
+    const ruin = SAVED({ endEquity: 0, ruined: true });
+    eq(ruin.row.endEquity, 0);
+    eq(ruin.row.pnl, -1000);
+    eq(ruin.sum.totalFinalEquity, 0);
+    eq(ruin.sum.undecidableRounds, 0);
+    eq(ruin.sum.ruinedRounds, 1);
+
+    const noInject = SAVED({ capitalInjected: 0 });
+    eq(noInject.row.capitalInjected, 0);
+    eq(noInject.sum.totalCapitalInjected, 0);
+    eq(noInject.sum.unknownInjectedRounds, 0);
+    close(noInject.sum.totalNetPnl as number, 1500, 1e-9, '0을 넣고 1500을 들고 있으면 순이익 1500이다');
+  });
 }

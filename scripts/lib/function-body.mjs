@@ -82,8 +82,32 @@ export function functionBody(source, name) {
     return { ok: false, reason: `본문이 있는 function ${name} 구현이 ${found.length}개입니다 — 어느 것인지 정할 수 없습니다` };
   }
 
-  const body = found[0].body;
-  return { ok: true, body: src.slice(body.pos, body.end).trimStart(), start: body.pos, end: body.end };
+  return sliceBody(src, file, found[0].body);
+}
+
+/**
+ * 본문을 **여는 중괄호부터** 뜬다.
+ *
+ * 전에는 `src.slice(body.pos, body.end).trimStart()`였다. `node.pos`는
+ * 앞 토큰이 끝난 자리라서 **선행 trivia(주석)를 포함**하고, `trimStart()`는
+ * 공백만 지운다. 그래서 서명과 `{` 사이의 주석이 본문으로 들어왔다 —
+ * 실제로 돌려 확인한 모양:
+ *
+ *   function f(): void /* X *\/ { … }
+ *   const f = useCallback(async () => /* X *\/ { … }, []);
+ *     → 본문 = "/* X *\/ { … }"
+ *
+ * 요구 앵커를 보는 소비자에게는 **주석에 적어 둔 글자가 본문에 있는 것**이
+ * 된다. 지금 소비자 네 곳은 모두 받은 본문에서 주석을 벗기므로 측정된
+ * 노출은 0이지만, 그것은 **소비자가 매번 기억해야 하는 규율**이다. 계약을
+ * 여기서 바로잡는다.
+ *
+ * `getStart(file)`은 trivia를 건너뛴 첫 토큰 자리다. `start`도 같이
+ * 바로잡는다 — 지금 쓰는 소비자는 없지만 틀린 값을 내보내지 않는다.
+ */
+function sliceBody(src, file, body) {
+  const start = body.getStart(file);
+  return { ok: true, body: src.slice(start, body.end), start, end: body.end };
 }
 
 /**
@@ -157,6 +181,6 @@ export function variableFunctionBody(source, name) {
   if (found.length === 0) return { ok: false, reason: `함수를 담은 const ${name} 선언을 찾지 못했습니다` };
   if (found.length > 1) return { ok: false, reason: `const ${name}이 ${found.length}개입니다 — 어느 것인지 정할 수 없습니다` };
 
-  const body = found[0].body;
-  return { ok: true, body: src.slice(body.pos, body.end).trimStart() };
+  const { body, start, end } = sliceBody(src, file, found[0].body);
+  return { ok: true, body, start, end };
 }

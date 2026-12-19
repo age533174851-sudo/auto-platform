@@ -78,3 +78,51 @@ test('late messages from a replaced socket cannot mutate the new session',t=>{
  late({data:JSON.stringify(book())});f.advance(1000);assert.equal(f.state().lastPrice,201);
  assert.equal(f.state().lastMessageAt,f.now()-1000);assert.equal(next.closes,0);
 });
+
+const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};};
+for(const c of [
+ {label:'ticker',method:'pollTicker',field:'changePct',old:{priceChangePercent:'5'},newer:{priceChangePercent:'12'},want:12},
+ {label:'mark',method:'pollMark',field:'markPrice',old:{markPrice:'100'},newer:{markPrice:'200'},want:200},
+]) {
+ test(`${c.label}: a JSON body arriving after destruction cannot publish`,async t=>{
+  const f=fixture(t),body=deferred();let parsing=false,notifications=0;
+  f.hub.subscribe(()=>notifications++);
+  globalThis.fetch=async()=>({ok:true,json:()=>{parsing=true;return body.promise;}});
+  const pending=f.hub[c.method]();await Promise.resolve();assert.equal(parsing,true);
+  f.hub.destroy();const before=notifications;body.resolve(c.newer);await pending;
+  assert.equal(f.state()[c.field],null);assert.equal(f.state().changeAt,null);
+  assert.equal(notifications,before);assert.equal(f.state().lastMessageAt,null);
+ });
+ test(`${c.label}: an older response cannot overwrite a newer receipt`,async t=>{
+  const f=fixture(t),body=deferred();let calls=0;
+  globalThis.fetch=async()=>({ok:true,json:()=>++calls===1?body.promise:Promise.resolve(c.newer)});
+  const older=f.hub[c.method]();await Promise.resolve();assert.equal(calls,1);
+  f.advance(1000);await f.hub[c.method]();const receipt=f.state().changeAt;
+  assert.equal(f.state()[c.field],c.want);
+  f.advance(1000);body.resolve(c.old);await older;
+  assert.equal(f.state()[c.field],c.want);assert.equal(f.state().changeAt,receipt);
+  assert.equal(f.state().lastMessageAt,null);assert.deepEqual(f.state().trades,[]);
+ });
+ test(`${c.label}: a failed newer request does not make an older body fresh`,async t=>{
+  const f=fixture(t),body=deferred();let requests=0,parsing=false;
+  globalThis.fetch=async()=>({ok:true,json:async()=>c.newer});
+  await f.hub[c.method]();const receipt=f.state().changeAt;
+  globalThis.fetch=async()=>++requests===1
+   ?{ok:true,json:()=>{parsing=true;return body.promise;}}
+   :{ok:false};
+  const older=f.hub[c.method]();await Promise.resolve();assert.equal(parsing,true);
+  await f.hub[c.method]();body.resolve(c.old);await older;
+  assert.equal(f.state()[c.field],c.want);assert.equal(f.state().changeAt,receipt);
+  assert.equal(f.state().lastMessageAt,null);
+ });
+}
+
+test('ticker and mark requests have independent receipt lifetimes',async t=>{
+ const f=fixture(t),ticker=deferred(),mark=deferred();
+ globalThis.fetch=async url=>({ok:true,json:()=>String(url).includes('/premiumIndex')?mark.promise:ticker.promise});
+ const pendingMark=f.hub.pollMark(),pendingTicker=f.hub.pollTicker();await Promise.resolve();
+ mark.resolve({markPrice:'200'});await pendingMark;
+ ticker.resolve({priceChangePercent:'12'});await pendingTicker;
+ assert.equal(f.state().markPrice,200);assert.equal(f.state().changePct,12);
+ assert.equal(f.state().lastMessageAt,null);assert.deepEqual(f.state().trades,[]);
+});

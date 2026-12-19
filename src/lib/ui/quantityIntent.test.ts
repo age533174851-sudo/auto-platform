@@ -14,6 +14,7 @@
 import { test, eq, assert } from '../../test/harness';
 import {
   makeIntent, intentStillValid, closePercentOf, executionQuantityOf, closePlanOf,
+  orderCostCell,
 } from './quantityIntent';
 // 확인창 정책은 복제하지 않는다 — 화면이 쓰는 그 함수를 그대로 시험한다.
 import { shouldConfirm, DEFAULTS } from './preferences';
@@ -280,4 +281,47 @@ export function runQuantityIntentTests() {
     eq(display, '34.51');                             // 사람이 읽는 값
     eq(executionQuantityOf(intent, display, Number(display)).qty, raw);
   });
+
+  // ── 증거금 칸: 못 읽은 것을 0으로 적지 않는다 ──
+  //
+  // 주문판의 세 자리가 같은 판정을 따로 했고 확인창만 틀렸다. 아래 숫자는
+  // 기준 main c91b3659 의 실제 함수를 돌려 얻은 값이다:
+  //
+  //   시세를 못 읽은 시장가 · 수량을 코인 개수로 입력 (unitPx 0)
+  //   → convertQuantity/executionQuantityOf 관문을 통과해 확인창에 도달
+  //   → notional 0 · margin 0 · costKnown false
+  //   → 패널 '확인 불가' · 확인창 '증거금    약 0.00 USDT'
+  //
+  // 0은 '공짜'로 읽히는데 그 줄 바로 아래가 "실제 자금이 사용됩니다"다.
+  test('★ 가격·수량을 못 읽었으면 증거금은 금액이 아니다 — 0으로 적지 않는다', () => {
+    // margin 이 무엇이든 costKnown 이 거짓이면 금액으로 적지 않는다
+    for (const m of [0, 0.0, 100, -5, NaN, Infinity, null, undefined, '', 'abc']) {
+      eq(orderCostCell(m as unknown, false).kind, 'unknown');
+    }
+  });
+
+  test('★ 확인창이 적을 글자 — unknown 은 금액 칸을 만들지 않는다', () => {
+    const cell = orderCostCell(0, false);
+    eq(cell.kind, 'unknown');
+    // 금액 분기에만 usd 가 있다. 타입이 그것을 강제한다.
+    assert(!('usd' in cell), 'unknown 에 금액이 들어 있다');
+  });
+
+  test('읽었고 쓸 증거금이 없으면 unknown 이 아니라 none 이다', () => {
+    eq(orderCostCell(0, true).kind, 'none');
+    eq(orderCostCell(-1, true).kind, 'none');
+    // costKnown 이 참이어도 비유한일 수 있다 — 그때도 금액으로 적지 않는다
+    eq(orderCostCell(NaN, true).kind, 'none');
+    eq(orderCostCell(Infinity, true).kind, 'none');
+  });
+
+  test('대조군: 정상 값은 그대로 금액으로 적는다 (기존 표시 보존)', () => {
+    const cell = orderCostCell(123.45, true);
+    eq(cell.kind, 'amount');
+    eq(cell.kind === 'amount' ? cell.usd : null, 123.45);
+    // 문자열 숫자도 읽는다 — 화면이 입력칸 값을 그대로 줄 수 있다
+    const s = orderCostCell('50', true);
+    eq(s.kind === 'amount' ? s.usd : null, 50);
+  });
+
 }

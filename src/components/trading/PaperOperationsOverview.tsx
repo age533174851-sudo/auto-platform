@@ -5,11 +5,18 @@ import { Activity, ArrowUpRight, Coins, TrendingUp, Wallet } from 'lucide-react'
 import { T } from '@/lib/constants';
 import { watchAuthToken } from '@/lib/auth/authToken';
 import { refreshCleared, refreshFailed, refreshOk, refreshStart, type RefreshState } from '@/lib/ui/refreshState';
+import { paperEvalViewOf } from '@/lib/ui/autoOverview';
 
 interface Overview {
   account: { balance: number | string | null; total_pnl: number | string | null } | null;
   runner?: { headline: string };
-  bots?: { enabled: boolean; evaluation?: { at: string; code: string | null; message: string | null } | null }[];
+  /**
+   * 봇 목록. **배열이라고 단정하지 않는다** — 위 fetch 관문은 `positions`만
+   * 배열인지 본다. 예전에는 이 칸을 빈 배열로 접었고, 서버가 문자열을
+   * 보내면 거르지 못해 카드 렌더가 통째로 터졌다(실측).
+   * 판정은 한 곳(`@/lib/ui/autoOverview`)에서 한다.
+   */
+  bots?: unknown;
   positions: { symbol: string; side: string; opened_at: string }[];
 }
 
@@ -72,8 +79,14 @@ export function PaperOperationsOverview({ recentOnly = false, onOpenPaper }: {
   const refresh = view.auth === auth ? view.refresh : null;
   const data = refresh?.data;
   const newest = data?.positions[0];
-  const evaluations = (data?.bots ?? []).filter(bot => bot.enabled && bot.evaluation?.at);
-  const latest = evaluations.map(bot => bot.evaluation!).sort((a,b) => Date.parse(b.at) - Date.parse(a.at))[0];
+  // **못 읽은 것을 '기록 없음'으로 적지 않는다.** 라우트가 봇마다 보내 주는
+  // `evaluationUnreadable`도 여기서 읽힌다 — 봇 관리 화면만 읽고 이 카드는
+  // 안 읽어서 같은 봇이 두 화면에서 다르게 적혔다.
+  const evalView = paperEvalViewOf(data?.bots);
+  const evalDetail = evalView.pick == null
+    ? evalView.note
+    : [time(evalView.pick.at), evalView.pick.code, evalView.pick.message, evalView.note]
+        .filter(Boolean).join(' · ');
   const linkStyle = { display: 'inline-flex', gap: 5, minHeight: 44, alignItems: 'center',
     color: T.acl, background: 'transparent', border: 0, fontWeight: 750, fontSize: 12, cursor: 'pointer' };
 
@@ -99,7 +112,7 @@ export function PaperOperationsOverview({ recentOnly = false, onOpenPaper }: {
           <Metric label="누적 실현 손익" icon={<TrendingUp size={14} aria-hidden="true" />} value={amount(data.account?.total_pnl)} />
           <Metric label="모의 엔진" icon={<Activity size={14} aria-hidden="true" />}
             value={data.runner?.headline ?? '상태 미확인'}
-            detail={latest ? [time(latest.at), latest.code, latest.message].filter(Boolean).join(' · ') : '완료된 평가 기록 없음'} />
+            detail={evalDetail} />
         </>}
         <Metric label="최근 자동 진입" icon={<Coins size={14} aria-hidden="true" />}
           value={newest ? `${newest.symbol} ${newest.side === 'LONG' ? '롱' : newest.side === 'SHORT' ? '숏' : ''}`.trim() : '기록 없음'}

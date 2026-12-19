@@ -15,6 +15,7 @@ import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { parsePositionSignal, withScreenCheck } from '@/lib/signals/positionParse';
 import { scoreTrader, trustTier, type ScoredSignal } from '@/lib/signals/traderScore';
 import { computeConsensus, type ConsensusInput } from '@/lib/signals/consensus';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -65,8 +66,9 @@ export async function GET(req: NextRequest) {
         side: r.side,
         confidence: r.confidence,
         detectedAtMs: Date.parse(String(r.detected_at)) || 0,
-        entryPrice: r.market_price != null ? Number(r.market_price) : null,
-        exitPrice: r.exit_price != null ? Number(r.exit_price) : null,
+        // 조회 응답도 등록과 같은 정본을 쓴다. 미지 값을 가격 1로 바꾸지 않는다.
+        entryPrice: positionAmountOrNull(r.market_price),
+        exitPrice: positionAmountOrNull(r.exit_price),
         exitAtMs: r.exit_at ? Date.parse(String(r.exit_at)) : null,
       }));
 
@@ -131,11 +133,57 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, id: data?.id });
     }
 
+    // ── 채널 삭제 = **기록 삭제**다 ──
+    //
+    // `trader_channels` 한 줄을 지우면 DB 가 그 줄에 걸린 것을 함께
+    // 지운다 — 그 채널의 **발언 이력 전부**와, 그 발언들로 만든
+    // **성적 장부 전부**다.
+    //
+    //   030_trader_signals.sql:45  channel_id REFERENCES trader_channels(id) ON DELETE CASCADE
+    //   037_creator_ledger.sql:70  signal_id  REFERENCES trader_signals(id)  ON DELETE CASCADE
+    //
+    // 격리 PostgreSQL 에 두 마이그레이션을 그대로 적용해 재 본 값:
+    // 삭제 전 「채널 1 · 발언 3 · 장부 3」 → 삭제 후 「0 · 0 · 0」.
+    //
+    // 그러므로 **확인 없이 하지 않는다.** 그리고 **몇 건이 사라지는지
+    // 세지 못하면 지우지 않는다** — 개수를 모르는 채로 지우면 사용자에게
+    // 무엇을 승인시키는지 말할 수 없다. 못 읽은 것을 0건으로 적지 않는다.
+    //
+    // 이력이 0건이면 확인을 요구하지 않는다. 잃을 것이 없는 삭제까지
+    // 한 번 더 묻게 하면 정작 물어야 할 때의 확인창이 무시당한다.
     if (action === 'remove_channel') {
+      const channelId = String(body.id || '');
+      if (!channelId) return NextResponse.json({ ok: false, error: 'id_required' }, { status: 400 });
+
+      const { count, error: countErr } = await (sb as any)
+        .from('trader_signals')
+        .select('id', { count: 'exact', head: true })
+        .eq('channel_id', channelId).eq('user_id', uid);
+      if (countErr) {
+        return NextResponse.json({
+          ok: false, error: 'history_count_unreadable',
+          message: `함께 지워질 발언 이력을 세지 못해 삭제하지 않았습니다 — ${countErr.message}`,
+        }, { status: 503 });
+      }
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+        return NextResponse.json({
+          ok: false, error: 'history_count_unreadable',
+          message: '함께 지워질 발언 이력이 몇 건인지 읽지 못해 삭제하지 않았습니다 — 0건이라는 뜻이 아닙니다',
+        }, { status: 503 });
+      }
+
+      if (count > 0 && body.confirmDeleteHistory !== true) {
+        return NextResponse.json({
+          ok: false, error: 'history_confirm_required', signals: count,
+          message: `이 채널을 지우면 발언 이력 ${count}건과 그 성적 장부가 함께 사라집니다 — 되돌릴 수 없습니다`,
+        }, { status: 409 });
+      }
+
       const { error } = await (sb as any).from('trader_channels')
-        .delete().eq('id', String(body.id || '')).eq('user_id', uid);
+        .delete().eq('id', channelId).eq('user_id', uid);
       if (error) throw new Error(error.message);
-      return NextResponse.json({ ok: true });
+      // 지워진 개수를 적는다. 없으면 사용자는 무엇이 사라졌는지 모른다.
+      return NextResponse.json({ ok: true, removedSignals: count });
     }
 
     // ── 발언 넣기 ──
@@ -193,8 +241,27 @@ export async function POST(req: NextRequest) {
         source_url: String(body.sourceUrl || '').trim() || null,
         // 신호 당시 시장가. 화면이 알면 넘기고, 모르면 null이다 —
         // 나중에 지금 가격으로 채우면 채점이 통째로 틀어진다.
-        market_price: Number.isFinite(Number(body.marketPrice)) && Number(body.marketPrice) > 0
-          ? Number(body.marketPrice) : null,
+        //
+        // **수 읽기는 정본 하나**(`positionAmountOrNull`)를 쓴다. `Number()`는
+        // boolean과 한 칸 배열을 1로 바꾸고, 1은 `> 0`을 지나므로 **가격으로
+        // 저장됐다.** 그 한 칸이 성적을 통째로 뒤집는다 — `scoreTrader`에
+        // 22건(11승 11패)을 넣고 직접 재 본 값:
+        //
+        //   정상 진입가        → 손익비 1.02 · 누적 +0.22%   → 등급 paper
+        //   그중 한 건이 1     → 손익비 909.93 · 누적 +9899% → 등급 semi_auto
+        //   그 한 건이 null    → 손익비 0.93 · 누적 -0.79%   → 등급 notify
+        //
+        // 등급이 두 단계 올라가 "따라가면 잃습니다"가 "확인 후 수동 주문
+        // 까지"가 된다. `scoreTrader`는 `entryPrice <= 0`만 걸러내므로
+        // **1은 그 관문을 통과한다** — 막아야 하는 곳은 저장하는 이 자리다.
+        //
+        // 1 자체를 거부하지는 않는다. 1원짜리 종목이 실제로 있고, 그걸
+        // 막으면 정상 신호가 채점에서 빠진다. 거부하는 것은 **수가 아니었던
+        // 것**뿐이다.
+        market_price: (() => {
+          const px = body.marketPrice != null ? positionAmountOrNull(body.marketPrice) : null;
+          return px != null && px > 0 ? px : null;
+        })(),
         detected_at: new Date().toISOString(),
       });
       if (error) throw new Error(error.message);

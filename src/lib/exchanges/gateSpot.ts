@@ -19,20 +19,83 @@ import { gatePriceDecimals, type GateSpotPrecision } from './gateSpotPrecision';
 
 export interface GateSpotBalance {
   currency: string;
-  free: number;
-  locked: number;
+  /** **못 읽으면 null이다.** 0은 '안 가지고 있다'는 확인된 사실이다 */
+  free: number | null;
+  locked: number | null;
+}
+
+/**
+ * 거래소가 보낸 금액 칸을 숫자로 읽는다. 읽지 못하면 **null**이다.
+ *
+ * 예전에는 `Number(b?.available) || 0`이었다. 그래서 칸이 비어 있거나
+ * 깨져 있으면 **0**이 되었고, 그 0은 '보유 없음'이라는 확인된 사실과
+ * 구분되지 않았다. 이 함수 자신의 머리말이 "빈 배열로 덮으면 '보유 0'과
+ * 구분이 안 된다"고 적어 두었는데, 목록 단위로는 지키고 **칸 단위로는
+ * 지키지 않았다**.
+ *
+ * `Number()` 하나로는 모자란다 — `Number(' ')`와 `Number([])`는 둘 다
+ * **0**이다. 공백만 있는 칸과 배열은 금액이 아니다.
+ *
+ * ⚠ `src/lib/ui/display.ts`의 `numOrNull`이 화면 쪽 정본이지만 지금
+ *   쓰지 않는다: ① 그 파일은 열린 PR #976이 잡고 있다 ② 그 함수도
+ *   `' '`와 `[]`를 0으로 읽어 여기서 필요한 판정을 못 한다.
+ *   #976이 머지되면 두 판정을 한 곳으로 모은다.
+ */
+export function spotAmountOrNull(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v !== 'string') return null;      // null · undefined · 불리언 · 객체 · 배열
+  const t = v.trim();
+  if (t === '') return null;                    // 빈 칸은 0이 아니다
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * 한 통화의 **매도 가능 수량**. 판정을 한 곳에 둔다.
+ *
+ *   목록에 그 통화가 없다  → 0      (받은 목록이 증거다 — 진짜 안 가지고 있다)
+ *   행은 있는데 칸을 못 읽음 → null  (확인하지 못한 것이다)
+ *
+ * 부르는 쪽이 `hit ? hit.free : 0`으로 직접 조립하면 못 읽은 칸이
+ * 0으로 섞여 들어간다. 실제로 그랬다.
+ */
+export function spotFreeOf(rows: GateSpotBalance[], currency: string): number | null {
+  if (!Array.isArray(rows)) return null;
+  const hits = rows.filter(b => b?.currency === currency);
+  // An ambiguous duplicate is not evidence for whichever row arrived first.
+  if (hits.length > 1) return null;
+  const hit = hits[0];
+  if (!hit) return 0;
+  return hit.free;
+}
+
+/** Only a complete, identifiable snapshot can prove a currency is absent. */
+export function spotBalancesFromRaw(raw: unknown): GateSpotBalance[] | null {
+  if (!Array.isArray(raw)) return null;
+  const balances: GateSpotBalance[] = [];
+  const currencies = new Set<string>();
+  for (const row of raw) {
+    if (!row || typeof row.currency !== 'string') return null;
+    const currency = row.currency.trim().toUpperCase();
+    if (!currency || currencies.has(currency)) return null;
+    currencies.add(currency);
+    balances.push({
+      currency,
+      free: spotAmountOrNull(row.available),
+      locked: spotAmountOrNull(row.locked),
+    });
+  }
+  return balances;
 }
 
 /** 현물 잔고. 실패하면 던진다 — 빈 배열로 덮으면 '보유 0'과 구분이 안 된다 */
 export async function getGateSpotBalances(
   key: string, secret: string, testnet = false,
 ): Promise<GateSpotBalance[]> {
-  const rows = await gateReq<any[]>('GET', '/api/v4/spot/accounts', { key, secret, testnet });
-  return (Array.isArray(rows) ? rows : []).map(b => ({
-    currency: String(b?.currency ?? '').toUpperCase(),
-    free: Number(b?.available) || 0,
-    locked: Number(b?.locked) || 0,
-  }));
+  const raw = await gateReq<unknown>('GET', '/api/v4/spot/accounts', { key, secret, testnet });
+  const balances = spotBalancesFromRaw(raw);
+  if (balances === null) throw new Error('Gate 현물 잔고 목록을 확인하지 못했습니다');
+  return balances;
 }
 
 export interface GateSpotPairInfo {

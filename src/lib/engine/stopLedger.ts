@@ -99,6 +99,25 @@ export function stopLedgerVerdict(i: {
   };
 }
 
+/**
+ * 이 줄에 **보호주문 번호가 실제로 있는가.**
+ *
+ * `String(undefined)` · `String(null)`은 `"undefined"` · `"null"`이라는
+ * **글자**가 되고, 그 글자는 truthy다. 번호 칸이 TEXT라서 그대로 저장되고,
+ * 그 뒤로는 번호가 적힌 줄과 구분이 안 된다.
+ *
+ * 같은 질문을 `orphanSweep`이 먼저 이 규칙으로 답하고 있었다(그쪽 주석:
+ * "`String()`으로 만든 빈 값·'null'·'undefined'는 없는 것이다"). 판정이
+ * 두 곳에 있으면 갈리므로 여기 하나로 모으고 양쪽이 이것을 쓴다.
+ *
+ * `'0'`도 번호가 아니다 — 거래소 주문 번호는 양의 정수다.
+ */
+export function hasStopOrderId(v: any): boolean {
+  if (v == null) return false;
+  const s = String(v).trim();
+  return s !== '' && s !== 'null' && s !== 'undefined' && s !== '0';
+}
+
 export interface LedgerRow {
   id?: any;
   client_order_id?: any;
@@ -129,7 +148,7 @@ export function pickStopLedgerRow(
   }
 
   const withStop = list
-    .filter(r => String(r?.sl_order_id ?? '').trim() !== '')
+    .filter(r => hasStopOrderId(r?.sl_order_id))
     .sort((a, b) => msOf(b?.created_at) - msOf(a?.created_at));
   return withStop[0] ?? null;
 }
