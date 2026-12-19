@@ -21,6 +21,7 @@ import {
 } from './futuresExec';
 import { __clearGateSpecCache } from './gateFutures';
 import { planTrail } from '../engine/trailPlan';
+import { roundTrigger, exitFromFill, fillBasis } from '../engine/fillBasedExit';
 
 const GATE_TESTNET = 'api-testnet.gateapi.io';
 const GATE_LIVE = 'api.gateio.ws';
@@ -1021,6 +1022,73 @@ export function runFuturesExecTests() {
       eq(r.ok, true, `익절이 거절됐다: ${r.message}`);
     });
     eq(sent[0], '101.13');
+  });
+
+  // ── 호가 단위가 10의 거듭제곱이 아닐 때 (0.05 · 0.25 · 0.025) ──
+  //
+  // `roundTrigger`는 격자에 맞춘 뒤 자릿수를 `round(-log10(tick))`로 잘랐다.
+  // 0.1 · 0.01에서는 맞지만 0.05 → 1자리, 0.25 → 1자리, 0.025 → 2자리라
+  // 격자에 맞춘 값을 **다시 잘라 한 칸 옮기거나 격자 밖으로 내보냈다**:
+  //
+  //   LONG 손절 100.26 · 호가 0.25 → 100.25로 내렸다가 toFixed(1) → 100.3
+  //
+  // 100.3은 격자 밖이라 거래소가 거절하고(-4014), 원래 손절보다 진입 쪽이다.
+  // Gate 갈래(`gatePlan`)에 같은 식이 있었다 — 경로가 둘인데 한쪽만 고치면
+  // 이 갈래가 남는다. 이 함수는 진입 손절·대조 복구·트레일링이 같이 쓴다.
+  const onGrid = (v: number | null, tick: number) =>
+    v != null && Math.abs(v / tick - Math.round(v / tick)) < 1e-9;
+  const NON_DECIMAL_TICKS: Array<{ side: 'LONG' | 'SHORT'; price: number; tick: number; stop: number; tp: number }> = [
+    { side: 'LONG',  price: 100.26, tick: 0.25,  stop: 100.25, tp: 100.5 },
+    { side: 'SHORT', price: 100.6,  tick: 0.25,  stop: 100.75, tp: 100.5 },
+    { side: 'LONG',  price: 100.37, tick: 0.05,  stop: 100.35, tp: 100.4 },
+    { side: 'SHORT', price: 100.33, tick: 0.05,  stop: 100.35, tp: 100.3 },
+    { side: 'LONG',  price: 1.0374, tick: 0.025, stop: 1.025,  tp: 1.05 },
+    { side: 'SHORT', price: 1.0374, tick: 0.025, stop: 1.05,   tp: 1.025 },
+  ];
+  for (const c of NON_DECIMAL_TICKS) {
+    test(`roundTrigger ${c.side} 손절 ${c.price} · 호가 ${c.tick} → ${c.stop} (격자 위, 진입에서 멀어지는 쪽)`, () => {
+      const r = roundTrigger(c.price, c.side, 'STOP', c.tick);
+      assert(onGrid(r.price, c.tick), `격자 밖: ${r.price}`);
+      eq(r.price, c.stop);
+      assert(c.side === 'LONG' ? r.price! <= c.price : r.price! >= c.price,
+        `손절이 진입 쪽으로 옮겨졌다: ${c.price} → ${r.price}`);
+    });
+    test(`roundTrigger ${c.side} 익절 ${c.price} · 호가 ${c.tick} → ${c.tp} (격자 위, 불리한 쪽)`, () => {
+      const r = roundTrigger(c.price, c.side, 'TAKE_PROFIT', c.tick);
+      assert(onGrid(r.price, c.tick), `격자 밖: ${r.price}`);
+      eq(r.price, c.tp);
+      assert(c.side === 'LONG' ? r.price! >= c.price : r.price! <= c.price,
+        `익절이 진입 쪽으로 옮겨졌다: ${c.price} → ${r.price}`);
+    });
+  }
+
+  test('roundTrigger 10의 거듭제곱 호가(0.1 · 0.01 · 0.0001)는 그대로다 — 회귀 대조군', () => {
+    eq(roundTrigger(60123.47, 'LONG', 'STOP', 0.1).price, 60123.4);
+    eq(roundTrigger(60123.41, 'SHORT', 'STOP', 0.1).price, 60123.5);
+    eq(roundTrigger(3.4561, 'LONG', 'TAKE_PROFIT', 0.01).price, 3.46);
+    eq(roundTrigger(3.4569, 'SHORT', 'TAKE_PROFIT', 0.01).price, 3.45);
+    eq(roundTrigger(3.477979, 'LONG', 'STOP', 0.0001).price, 3.4779);
+  });
+
+  test('exitFromFill 호가 0.25 — 체결가 기준 손절도 격자 위·진입에서 멀어지는 쪽', () => {
+    // 100.4 × (1 − 0.14%) = 100.25944 → 0.25 격자 내림 100.25.
+    // 예전 식은 toFixed(1)로 100.3을 만들었다(격자 밖, 진입 쪽).
+    const e = exitFromFill({ side: 'LONG', basis: fillBasis({ avgPrice: 100.4, filledQty: 1 }),
+      stopPct: 0.14, tickSize: 0.25 });
+    eq(e.ok, true, e.reason);
+    eq(e.stop, 100.25);
+  });
+
+  netTest('바이낸스 LONG 손절 100.26 · 호가 0.25 → 100.25로 나간다 — 거절(-4014)되지 않는다', async () => {
+    const sent: string[] = [];
+    const t: ExecTarget = { exchange: 'binance', key: 'k', secret: 's', testnet: true };
+    await withFetch(tickStub('TRLQUSDT', '0.25', sent), async () => {
+      const r = await futuresSetTpsl(t, { symbol: 'TRLQUSDT', positionSide: 'LONG',
+        tpPrice: null, slPrice: 100.26, refPrice: null });
+      eq(r.ok, true, `손절이 거절됐다: ${r.message}`);
+    });
+    eq(sent.length, 1);
+    eq(sent[0], '100.25');
   });
 
   netTest('규격을 못 읽으면 가격을 지어내지 않고 그대로 보낸다 — 손절 자체는 막지 않는다', async () => {
