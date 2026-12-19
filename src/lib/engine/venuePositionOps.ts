@@ -150,7 +150,11 @@ export async function closeSymbolPosition(
   c: VenueCreds, symbol: string,
   /** 바이낸스는 어느 쪽 포지션을 닫는지 알아야 한다. Gate는 auto_size가 정한다 */
   positionSide?: 'LONG' | 'SHORT' | null,
-): Promise<{ attempted: boolean; ok: boolean; error: string | null; ambiguous?: boolean }> {
+): Promise<{
+  attempted: boolean; ok: boolean; error: string | null; ambiguous?: boolean;
+  /** ACK diagnostics only. Authenticated account trades must still prove fills. */
+  exchangeOrderId?: string | null; executedQty?: number | null; reportedAvgPrice?: number | null;
+}> {
   try {
     // ── ★ 계좌의 포지션 모드를 **먼저 읽는다** ──
     //
@@ -190,8 +194,12 @@ export async function closeSymbolPosition(
     const r: any = await bf.closePositionPercent(c.apiKey, c.apiSecret, symbol, positionSide, 100, c.testnet);
     const ok = r?.success === true || r?.ok === true;
     const msg = ok ? null : String(r?.message || r?.error || '청산 주문 실패');
+    const reported = (v: unknown): number | null =>
+      typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
     return { attempted: true, ok, error: msg,
-      ambiguous: ok ? false : await isAmbiguousSend(msg) };
+      ambiguous: ok ? false : await isAmbiguousSend(msg),
+      exchangeOrderId: orderIdOf({ orderId: r?.exchangeOrderId }) || null,
+      executedQty: reported(r?.executedQty), reportedAvgPrice: reported(r?.reportedAvgPrice) };
   } catch (e: any) {
     // **예외를 '안 보냈다'로도 '거부됐다'로도 적지 않는다.** 보내고
     // 응답을 못 받았을 수도 있다 — 그 구분은 재조회가 한다.

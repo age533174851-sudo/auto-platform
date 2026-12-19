@@ -230,6 +230,7 @@ export async function cancelNow(
 
   // ── 4. 청산 → 보호주문 정리 ──
   const r = await settleAttempt(sb, { ...live, state: 'CLOSING' }, {
+    claimedAt: new Date(nowMs).toISOString(),
     cancel: true,
     cancelNote: '사람이 지금 테스트 종료를 눌렀습니다 — 유지 시간을 채우지 않았습니다',
     onPhase: async (p) => { await setRunState(sb, runId, { state: p }); },
