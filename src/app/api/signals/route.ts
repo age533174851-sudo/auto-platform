@@ -133,11 +133,57 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, id: data?.id });
     }
 
+    // ── 채널 삭제 = **기록 삭제**다 ──
+    //
+    // `trader_channels` 한 줄을 지우면 DB 가 그 줄에 걸린 것을 함께
+    // 지운다 — 그 채널의 **발언 이력 전부**와, 그 발언들로 만든
+    // **성적 장부 전부**다.
+    //
+    //   030_trader_signals.sql:45  channel_id REFERENCES trader_channels(id) ON DELETE CASCADE
+    //   037_creator_ledger.sql:70  signal_id  REFERENCES trader_signals(id)  ON DELETE CASCADE
+    //
+    // 격리 PostgreSQL 에 두 마이그레이션을 그대로 적용해 재 본 값:
+    // 삭제 전 「채널 1 · 발언 3 · 장부 3」 → 삭제 후 「0 · 0 · 0」.
+    //
+    // 그러므로 **확인 없이 하지 않는다.** 그리고 **몇 건이 사라지는지
+    // 세지 못하면 지우지 않는다** — 개수를 모르는 채로 지우면 사용자에게
+    // 무엇을 승인시키는지 말할 수 없다. 못 읽은 것을 0건으로 적지 않는다.
+    //
+    // 이력이 0건이면 확인을 요구하지 않는다. 잃을 것이 없는 삭제까지
+    // 한 번 더 묻게 하면 정작 물어야 할 때의 확인창이 무시당한다.
     if (action === 'remove_channel') {
+      const channelId = String(body.id || '');
+      if (!channelId) return NextResponse.json({ ok: false, error: 'id_required' }, { status: 400 });
+
+      const { count, error: countErr } = await (sb as any)
+        .from('trader_signals')
+        .select('id', { count: 'exact', head: true })
+        .eq('channel_id', channelId).eq('user_id', uid);
+      if (countErr) {
+        return NextResponse.json({
+          ok: false, error: 'history_count_unreadable',
+          message: `함께 지워질 발언 이력을 세지 못해 삭제하지 않았습니다 — ${countErr.message}`,
+        }, { status: 503 });
+      }
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+        return NextResponse.json({
+          ok: false, error: 'history_count_unreadable',
+          message: '함께 지워질 발언 이력이 몇 건인지 읽지 못해 삭제하지 않았습니다 — 0건이라는 뜻이 아닙니다',
+        }, { status: 503 });
+      }
+
+      if (count > 0 && body.confirmDeleteHistory !== true) {
+        return NextResponse.json({
+          ok: false, error: 'history_confirm_required', signals: count,
+          message: `이 채널을 지우면 발언 이력 ${count}건과 그 성적 장부가 함께 사라집니다 — 되돌릴 수 없습니다`,
+        }, { status: 409 });
+      }
+
       const { error } = await (sb as any).from('trader_channels')
-        .delete().eq('id', String(body.id || '')).eq('user_id', uid);
+        .delete().eq('id', channelId).eq('user_id', uid);
       if (error) throw new Error(error.message);
-      return NextResponse.json({ ok: true });
+      // 지워진 개수를 적는다. 없으면 사용자는 무엇이 사라졌는지 모른다.
+      return NextResponse.json({ ok: true, removedSignals: count });
     }
 
     // ── 발언 넣기 ──
