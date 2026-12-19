@@ -5,6 +5,7 @@
 // 허용 오차 경계를 명확히 고정한다.
 import { test, assert, eq } from '../../test/harness';
 import { reconcileState, type PositionView } from './stateReconcile';
+import { netTest, withFetch } from '../../test/netStub';
 
 const pos = (over: Partial<PositionView> = {}): PositionView => ({
   symbol: 'BTCUSDT', side: 'LONG', qty: 0.5,
@@ -264,5 +265,132 @@ export function runStateReconcileTests() {
       eq(v.blockNewOrders,true);assert(v.mismatches.some(x=>x.code==='POSITION_SNAPSHOT_AMBIGUOUS'));
       eq(v.mismatches.some(x=>x.code==='PROTECTIVE_ORDER_MISSING'),stops.includes(false));
     }
+  });
+
+  // ── 수집 계층(reconcileCheck)이 손절·미체결을 **정본 판별표로** 읽는가 ──
+  //
+  // `gatherAndReconcile`의 바이낸스 분기는 `getFuturesOpenOrders`의 돌려받은
+  // 값을 배열로 읽었다. 그 함수는 `{success, orders}` **객체**를 준다. 그래서
+  // `Array.isArray(open) ? open : []`가 언제나 `[]`였다 — 바이낸스 포지션은
+  // 손절이 걸려 있어도 매번 「손절 없음」이었고, 미체결 목록은 조회가
+  // 실패해도 「거래소 미체결 0건」으로 대조됐다.
+  //
+  // Gate 분기는 조건부 주문이 **하나라도** 있으면 손절이 있다고 적었다.
+  // 익절만 걸린 포지션이 「손절 있음」이 된다. 판별표는
+  // `readbackProtective`(→ gateProtectiveKind · binanceProtectiveKind)
+  // 한 곳에 있고, 사고 점검(`readGuardSnapshot`)은 이미 그것을 쓴다.
+  console.log('[상태 대조 — 수집 계층이 보호주문을 정본 판별표로 읽는다]');
+
+  const BIN_T = 'https://demo-fapi.binance.com';
+  const GATE_T = 'https://api-testnet.gateapi.io';
+
+  /**
+   * 질의 모양을 보고 답을 고르는 가짜 DB.
+   * `.in('status', ['SENT','ACKED'])` → 앱 미체결, `.eq('status','UNKNOWN')` → 미확정.
+   */
+  const fakeDb = (exchangeId: string, openRows: any[] = []) => {
+    const conn = { id: 'c1', exchange_id: exchangeId, api_key: 'k', api_secret_enc: '', has_withdrawal: false };
+    const q = (st: { statuses: string[] }): any => new Proxy(function () {}, {
+      get: (_t, p) => {
+        if (p === 'then') {
+          const data = st.statuses.includes('SENT') ? openRows : [];
+          return (res: any) => res({ data, error: null });
+        }
+        if (p === 'maybeSingle') return () => Promise.resolve({ data: conn, error: null });
+        if (p === 'in') return (col: string, vals: string[]) =>
+          q(col === 'status' ? { statuses: vals } : st);
+        if (p === 'eq') return (col: string, v: string) =>
+          q(col === 'status' ? { statuses: [v] } : st);
+        return () => q(st);
+      },
+    });
+    return { from: () => q({ statuses: [] }) };
+  };
+
+  const binPos = [{ symbol: 'BTCUSDT', positionAmt: '0.010', entryPrice: '100000',
+    markPrice: '100000', unRealizedProfit: '0', leverage: '100',
+    liquidationPrice: '99500', marginType: 'isolated' }];
+  const binStop = (over: any = {}) => ({ orderId: 11, symbol: 'BTCUSDT', type: 'STOP_MARKET',
+    side: 'SELL', stopPrice: '99600', closePosition: true, reduceOnly: true,
+    clientOrderId: 'sl-1', origQty: '0', price: '0', status: 'NEW', time: 1, ...over });
+
+  const runBinance = async (openOrders: any | { status: number }) => {
+    let r: any = null;
+    await withFetch((url) => {
+      if (!url.startsWith(BIN_T)) return null;
+      if (url.includes('/fapi/v2/positionRisk')) return { body: binPos };
+      if (url.includes('/fapi/v1/openOrders')) {
+        return Array.isArray(openOrders) ? { body: openOrders } : { status: openOrders.status, body: {} };
+      }
+      return { body: [] };
+    }, async () => {
+      r = await gatherAndReconcileLazy(fakeDb('binance', [{ client_order_id: 'cid-1', symbol: 'BTCUSDT' }]));
+    });
+    return r;
+  };
+  const gatherAndReconcileLazy = async (sb: any) => {
+    const { gatherAndReconcile } = await import('./reconcileCheck');
+    return gatherAndReconcile(sb, 'u1', true, 'c1');
+  };
+
+  netTest('바이낸스: 청산 전용 손절이 걸린 포지션을 「손절 없음」으로 읽지 않는다', async () => {
+    const r = await runBinance([binStop()]);
+    eq(r.reachable, true, r.error);
+    eq(r.exchangePositions.length, 1);
+    eq(r.exchangePositions[0].hasProtectiveStop, true,
+      '거래소에 걸린 손절을 대조가 못 봤다 — {success, orders} 객체를 배열로 읽었다');
+  });
+
+  netTest('바이낸스: 청산 전용 표시가 없는 STOP은 손절로 세지 않는다', async () => {
+    const r = await runBinance([binStop({ closePosition: false, reduceOnly: false })]);
+    eq(r.exchangePositions[0].hasProtectiveStop, false);
+  });
+
+  netTest('바이낸스: 거래소에 있는 미체결을 「거래소에 없다」로 대조하지 않는다', async () => {
+    const r = await runBinance([binStop({ clientOrderId: 'cid-1' })]);
+    const missing = (r.verdict?.mismatches ?? []).filter((m: any) => m.code === 'ORDER_MISSING_ON_EXCHANGE');
+    eq(missing.length, 0, `있는 주문을 없다고 적었다: ${JSON.stringify(missing)}`);
+  });
+
+  netTest('바이낸스: 미체결 조회 실패를 「거래소 미체결 0건」으로 대조하지 않는다', async () => {
+    const r = await runBinance({ status: 500 });
+    eq(r.exchangePositions[0].hasProtectiveStop, false, '못 읽은 손절을 있다고 적었다');
+    const missing = (r.verdict?.mismatches ?? []).filter((m: any) => m.code === 'ORDER_MISSING_ON_EXCHANGE');
+    eq(missing.length, 0, `조회 실패를 빈 목록으로 대조했다: ${JSON.stringify(missing)}`);
+  });
+
+  const runGate = async (priceOrders: any[] | null) => {
+    let r: any = null;
+    await withFetch((url) => {
+      if (!url.startsWith(GATE_T)) return null;
+      if (url.includes('/futures/usdt/positions')) {
+        return { body: [{ contract: 'BTC_USDT', size: 1, leverage: '100', entry_price: '100000', liq_price: '99500' }] };
+      }
+      if (url.includes('/futures/usdt/price_orders')) {
+        return priceOrders ? { body: priceOrders } : { status: 503, body: {} };
+      }
+      return { body: [] };
+    }, async () => { r = await gatherAndReconcileLazy(fakeDb('gate')); });
+    return r;
+  };
+  const gateRow = (rule: 1 | 2) => ({ id: rule, contract: 'BTC_USDT', status: 'open',
+    initial: { contract: 'BTC_USDT', size: 0, price: '0', reduce_only: true, auto_size: 'close_long' },
+    trigger: { price: rule === 2 ? '99600' : '101000', rule } });
+
+  netTest('Gate: 익절만 걸린 롱을 「손절 있음」으로 읽지 않는다', async () => {
+    const r = await runGate([gateRow(1)]);
+    eq(r.reachable, true, r.error);
+    eq(r.exchangePositions[0].hasProtectiveStop, false,
+      '익절 하나를 손절로 셌다 — 조건부 주문 개수만 봤다');
+  });
+
+  netTest('Gate: 롱을 닫는 손절이 있으면 손절 있음이다', async () => {
+    const r = await runGate([gateRow(2), gateRow(1)]);
+    eq(r.exchangePositions[0].hasProtectiveStop, true);
+  });
+
+  netTest('Gate: 조건부 주문 조회 실패는 있다고 가정하지 않는다', async () => {
+    const r = await runGate(null);
+    eq(r.exchangePositions[0].hasProtectiveStop, false);
   });
 }

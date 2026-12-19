@@ -93,6 +93,9 @@ export async function gatherAndReconcile(
   // 없음'으로 대조**해 버린다 — 앱에는 있는데 거래소에는 없다는 결론이
   // 나오고, 그건 가장 위험한 거짓말이다.
   const { futuresExchangeOf } = await import('@/lib/exchanges/futuresAdapter');
+  // 손절 판별표는 한 곳에 있다 — 사고 점검(`readGuardSnapshot`)과 같은 것을 쓴다.
+  const { readbackProtective } = await import('./protectiveReadback');
+  const { confirmedBinanceOpenOrders } = await import('./venuePositionOps');
   const exResolved = futuresExchangeOf((conn as any).exchange_id);
   if (!exResolved) {
     return { reachable: false, verdict: null,
@@ -130,14 +133,17 @@ export async function gatherAndReconcile(
       // 가정하지 않는다** — 없는 것으로 보면 대조가 '손절 소실'을 띄우고
       // 주문이 막히는데, 그게 있다고 보는 것보다 안전하다.
       const priceOrders = await gf.getPriceOrdersGateFutures(key, secret, p.contract, testnet);
+      const side: 'LONG' | 'SHORT' = r.positionAmt < 0 ? 'SHORT' : 'LONG';
       exchangePositions.push({
         // Gate 계약명을 앱 심볼 모양으로 되돌린다 — 대조는 심볼로 짝을 맞춘다
         symbol: String(p.contract || '').replace('_', ''),
-        side: r.positionAmt < 0 ? 'SHORT' : 'LONG',
+        side,
         qty: Math.abs(r.positionAmt),
         leverage: r.leverage,
         marginType: r.marginType,
-        hasProtectiveStop: priceOrders == null ? false : priceOrders.length > 0,
+        // **개수가 아니라 판별표로 센다.** 조건부 주문 하나가 익절이면 그
+        // 포지션에는 손절이 없다 — 개수로 세면 「손절 있음」이 된다.
+        hasProtectiveStop: protectiveStopSeen(readbackProtective, priceOrders, side, 'gate'),
         liquidationPrice: r.liquidationPrice,
       });
     }
@@ -166,16 +172,23 @@ export async function gatherAndReconcile(
     }
 
     for (const p of (posRes.positions as any[])) {
-      let hasStop = false;
+      // ── `getFuturesOpenOrders`는 배열이 아니라 `{success, orders}`다 ──
+      //
+      //   예전에는 돌려받은 값을 `Array.isArray(open) ? open : []`로 읽었다.
+      //   객체이므로 **언제나 `[]`** — 손절이 걸려 있어도 바이낸스 포지션은
+      //   매번 「손절 없음」이었다. 성공한 조회만 목록으로 쓰고
+      //   (`confirmedBinanceOpenOrders`), 손절 판별은 Gate와 같은 판별표로
+      //   한다 — 청산 전용이 아닌 STOP은 손절이 아니다.
+      const side: 'LONG' | 'SHORT' = p.side === 'SHORT' ? 'SHORT' : 'LONG';
+      let orders: any[] | null = null;
       try {
-        const open = await bf.getFuturesOpenOrders(key, secret, testnet, p.symbol);
-        hasStop = (Array.isArray(open) ? open : []).some((o: any) =>
-          String(o?.type || '').toUpperCase() === 'STOP_MARKET');
-      } catch { hasStop = false; }
+        orders = confirmedBinanceOpenOrders(await bf.getFuturesOpenOrders(key, secret, testnet, p.symbol));
+      } catch { orders = null; }
+      const hasStop = protectiveStopSeen(readbackProtective, orders, side, 'binance');
 
       exchangePositions.push({
         symbol: p.symbol,
-        side: p.side === 'SHORT' ? 'SHORT' : 'LONG',
+        side,
         qty: Math.abs(Number(p.amount)),
         leverage: Number(p.leverage) || null,
         marginType: p.marginType || null,
@@ -186,9 +199,11 @@ export async function gatherAndReconcile(
       });
     }
 
+    // 같은 이유로 미체결 목록도 언제나 `[]`였다 — 조회가 **실패해도**
+    // 「거래소 미체결 0건」으로 대조됐다. 못 읽었으면 대조하지 않는다.
     try {
-      const open = await bf.getFuturesOpenOrders(key, secret, testnet);
-      exchangeOpenOrders = (Array.isArray(open) ? open : []).map((o: any) => ({
+      const open = confirmedBinanceOpenOrders(await bf.getFuturesOpenOrders(key, secret, testnet));
+      exchangeOpenOrders = open == null ? undefined : open.map((o: any) => ({
         clientOrderId: String(o.clientOrderId || ''), symbol: String(o.symbol || ''),
       }));
     } catch { exchangeOpenOrders = undefined; }
@@ -392,4 +407,22 @@ export async function assertStateConsistent(
     };
   }
   return { allowed: true, verdict: r.verdict, gather: r };
+}
+
+/**
+ * 이 포지션을 닫는 손절이 거래소에 있는가 — 대조용 한 비트.
+ *
+ * 판별은 `readbackProtective`가 한다. 여기서는 그 결과를 **대조의 기존
+ * 규칙**으로 옮길 뿐이다: 못 읽었거나(`orders == null`) 판별할 수 없는
+ * 줄 때문에 확인이 안 되면 **있다고 가정하지 않는다** — `false`다. 없는
+ * 것으로 보면 대조가 「손절 소실」을 띄우고 주문이 막히는데, 그게 있다고
+ * 보는 것보다 안전하다.
+ */
+function protectiveStopSeen(
+  readback: typeof import('./protectiveReadback').readbackProtective,
+  orders: any[] | null, positionSide: 'LONG' | 'SHORT', venue: 'gate' | 'binance',
+): boolean {
+  if (orders == null) return false;
+  const rb = readback({ orders, positionSide, venue });
+  return rb.stop.readOk && rb.stop.found;
 }
