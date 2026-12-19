@@ -442,15 +442,17 @@ export async function POST(req: NextRequest) {
   // 두 번째가 비어 있는 것이 목표다.
   let recovery: any = null;
   try {
-    const { recoveryView } = await import('@/lib/ops/recoveryCenter');
-    let heals: any[] = [];
+    const { recoveryView, healRowsOf } = await import('@/lib/ops/recoveryCenter');
+    // **못 읽은 이력을 0건으로 적지 않는다.** `error`를 버리면 낫지 않은
+    // 자동 복구가 사라지고 요약이 「하실 일은 없습니다」가 된다.
+    let healRead = healRowsOf(null);
     try {
-      const { data } = await (sb as any).from('self_heal_runs')
+      const { data, error } = await (sb as any).from('self_heal_runs')
         .select('trigger, action, outcome, verified, detail')
         .order('started_at', { ascending: false }).limit(5);
-      heals = Array.isArray(data) ? data : [];
-    } catch { /* [] */ }
-    recovery = recoveryView({ ...raw, heals });
+      healRead = healRowsOf({ data, error });
+    } catch { /* UNREADABLE 그대로 */ }
+    recovery = recoveryView({ ...raw, heals: healRead.heals, healsUnreadable: healRead.unreadable });
   } catch (e: any) {
     // 복구 화면이 고장 나도 점검 결과는 나와야 한다. 다만 조용히 넘기지 않는다.
     recovery = { handled: [], decisions: [], canTrade: false,
