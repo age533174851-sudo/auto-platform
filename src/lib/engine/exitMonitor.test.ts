@@ -103,6 +103,46 @@ export function runExitMonitorTests() {
     eq(out.length, 0, '손절가를 모르는데 판단했다');
   });
 
+  // **방향을 모르는 거래를 롱으로 읽지 않는다.**
+  //
+  // `ladder_daily_trades.side`는 `text`이고 NOT NULL도 CHECK도 없다
+  // (`017_ladder_cycles.sql`). 예전 판정은 `'SHORT'`와의 비교 한 줄이라
+  // 그 글자가 아닌 모든 값(null · '' · 'SELL' …)이 롱이 됐다. 그 판정이
+  // 그대로 시간 청산·트레일링·포지션 점검의 방향으로 쓰인다 — 숏을 롱으로
+  // 보고 손절을 「올리고」, 롱 쪽으로 닫는 주문을 짓는다.
+  //
+  // 정본은 `exitRules.exitSide`다(종이 청산이 같은 이유로 이미 쓴다).
+  // 같은 판단을 두 곳에 두지 않는다.
+  for (const bad of [null, undefined, '', 'SELL', 'BUY', 0]) {
+    test(`방향이 ${JSON.stringify(bad)}인 거래는 시간 청산도 롱으로 판정하지 않는다`, async () => {
+      const old = { ...OPEN_ROW, side: bad,
+        created_at: new Date(Date.now() - 10 * 86400_000).toISOString() };
+      const out = await decideExits(sbWith([old]) as any, {
+        testnet: true, maxHoldMs: 5 * 86400_000, limit: 5,
+      });
+      eq(out.length, 0, `방향을 모르는데 판정했다: ${JSON.stringify(out.map(d => [d.action, d.side]))}`);
+    });
+  }
+
+  test('방향을 모르는 거래는 계좌·시세 조회 단계로도 넘어가지 않는다', async () => {
+    let asked = 0;
+    const out = await decideExits(sbWith([{ ...OPEN_ROW, side: null }]) as any, {
+      testnet: true, limit: 5,
+      venueFor: async () => { asked++; return { actionable: false, connection: null, code: 'X', reason: 'x' } as any; },
+    });
+    eq(out.length, 0, '방향을 모르는 거래가 판정 목록(=포지션 점검 대상)에 올랐다');
+    eq(asked, 0, '방향을 모르는데 계좌를 골랐다');
+  });
+
+  test('대소문자·공백만 다른 방향은 그대로 읽는다 — 보호받던 포지션이 보호를 잃지 않는다', async () => {
+    const old = (side: string) => ({ ...OPEN_ROW, side,
+      created_at: new Date(Date.now() - 10 * 86400_000).toISOString() });
+    const out = await decideExits(sbWith([old(' short '), old('long')]) as any, {
+      testnet: true, maxHoldMs: 5 * 86400_000, limit: 5,
+    });
+    eq(out.map(d => `${d.action}:${d.side}`).join(','), 'CLOSE:SHORT,CLOSE:LONG');
+  });
+
   test('열린 거래가 없으면 빈 결과다', async () => {
     const out = await decideExits(sbWith([]) as any, { testnet: true, limit: 5 });
     eq(out.length, 0);
