@@ -275,6 +275,59 @@ export function runGatePlanTests() {
     eq(s.ok, false);
   });
 
+  // ── 호가 단위가 10의 거듭제곱이 아닐 때 ─────────────
+  //
+  // 예전에는 자릿수를 `round(-log10(tick))`로 냈다. 0.1·0.01에서는 맞지만
+  // 0.05 → 1자리, 0.25 → 1자리, 0.025 → 2자리가 된다. 격자에 맞춘 값을
+  // 그 자릿수로 다시 자르면 **한 칸 옮겨지거나 격자 밖으로 나간다**:
+  //
+  //   LONG 손절 100.26 · 호가 0.25 → 100.25로 내렸다가 toFixed(1) → 100.3
+  //
+  // 100.3은 0.25의 배수가 아니고(거래소가 거부할 수 있다), 원래 손절보다
+  // **진입 쪽으로** 올라가 있다 — 이 함수가 지키려는 방향의 정반대다.
+  console.log('[Gate — 10의 거듭제곱이 아닌 호가 단위]');
+
+  const onGrid = (v: number | null, tick: number) =>
+    v != null && Math.abs(v / tick - Math.round(v / tick)) < 1e-9;
+
+  const CASES: Array<{ side: 'LONG' | 'SHORT'; price: number; tick: number; stop: number; tp: number }> = [
+    // 손절은 진입에서 멀어지는 쪽, 익절은 불리한 쪽(덜 닿는 쪽)으로 맞춘다
+    { side: 'LONG',  price: 100.26, tick: 0.25,  stop: 100.25, tp: 100.5 },
+    { side: 'SHORT', price: 100.6,  tick: 0.25,  stop: 100.75, tp: 100.5 },
+    { side: 'LONG',  price: 100.37, tick: 0.05,  stop: 100.35, tp: 100.4 },
+    { side: 'SHORT', price: 100.33, tick: 0.05,  stop: 100.35, tp: 100.3 },
+    { side: 'LONG',  price: 1.0374, tick: 0.025, stop: 1.025,  tp: 1.05 },
+    { side: 'SHORT', price: 1.0374, tick: 0.025, stop: 1.05,   tp: 1.025 },
+  ];
+
+  for (const c of CASES) {
+    test(`${c.side} 손절 ${c.price} · 호가 ${c.tick} → ${c.stop} (격자 위, 진입에서 멀어지는 쪽)`, () => {
+      const s = gateStopSpec(c.side, c.price, null, { orderPriceRound: c.tick } as any);
+      eq(s.ok, true, s.reason);
+      assert(onGrid(s.triggerPrice, c.tick), `격자 밖: ${s.triggerPrice}`);
+      eq(s.triggerPrice, c.stop);
+      // LONG 손절은 원래 값보다 위로, SHORT 손절은 아래로 가면 안 된다
+      assert(c.side === 'LONG' ? s.triggerPrice! <= c.price : s.triggerPrice! >= c.price,
+        `손절이 진입 쪽으로 옮겨졌다: ${c.price} → ${s.triggerPrice}`);
+    });
+
+    test(`${c.side} 익절 ${c.price} · 호가 ${c.tick} → ${c.tp} (격자 위, 불리한 쪽)`, () => {
+      const t = gateTakeProfitSpec(c.side, c.price, null, { orderPriceRound: c.tick } as any);
+      eq(t.ok, true, t.reason);
+      assert(onGrid(t.triggerPrice, c.tick), `격자 밖: ${t.triggerPrice}`);
+      eq(t.triggerPrice, c.tp);
+      assert(c.side === 'LONG' ? t.triggerPrice! >= c.price : t.triggerPrice! <= c.price,
+        `익절이 진입 쪽으로 옮겨졌다: ${c.price} → ${t.triggerPrice}`);
+    });
+  }
+
+  test('10의 거듭제곱 호가(0.1 · 0.01)는 그대로다 — 회귀 대조군', () => {
+    eq(gateStopSpec('LONG', 60123.47, null, { orderPriceRound: 0.1 } as any).triggerPrice, 60123.4);
+    eq(gateStopSpec('SHORT', 60123.41, null, { orderPriceRound: 0.1 } as any).triggerPrice, 60123.5);
+    eq(gateTakeProfitSpec('LONG', 3.4561, null, { orderPriceRound: 0.01 } as any).triggerPrice, 3.46);
+    eq(gateTakeProfitSpec('SHORT', 3.4569, null, { orderPriceRound: 0.01 } as any).triggerPrice, 3.45);
+  });
+
   // ── 기초자산 수량 ↔ 계약 수 ─────────────────────────
   //
   // **이게 없어서 Gate 주문은 BTC에서 한 번도 나가지 못했다.**

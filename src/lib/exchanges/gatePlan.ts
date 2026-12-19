@@ -20,6 +20,7 @@
 // 1·4의 방향 계산과 검증 규칙을 여기 모아 테스트를 붙인다. 네트워크는 타지 않는다.
 
 import type { SymbolFilters } from './quantize';
+import { decimalsOf } from './quantize';
 
 /** getGateContractSpec가 돌려주는 모양 중 계산에 필요한 부분만 */
 export interface GateSpecLike {
@@ -242,7 +243,10 @@ export function gateStopSpec(
     const k = side === 'LONG' ? Math.floor(n + eps) : Math.ceil(n - eps);
     // 소수 자릿수를 tick에서 뽑아 잘라 낸다. k*tick이 62653.90000000001이
     // 되면 거래소가 또 거부한다.
-    const dec = Math.max(0, Math.min(12, Math.round(-Math.log10(tick))));
+    // 자릿수는 **단위의 글자에서** 읽는다(`decimalsOf`, 수량 격자와 같은 정본).
+    // `round(-log10(tick))`은 0.05·0.25·0.025에서 한 자리를 덜 줘서, 격자에
+    // 맞춘 값을 다시 잘라 한 칸 옮기거나 격자 밖으로 내보냈다.
+    const dec = Math.min(12, decimalsOf(tick));
     sp = Number((k * tick).toFixed(dec));
     if (!(sp > 0)) {
       return { ...base, ok: false,
@@ -426,7 +430,10 @@ export function gateTakeProfitSpec(
     // LONG 익절은 위에 있으므로 올림, SHORT는 아래이므로 내림 —
     // 손절과 반대 방향이다.
     const k = side === 'LONG' ? Math.ceil(n - eps) : Math.floor(n + eps);
-    const dec = Math.max(0, Math.min(12, Math.round(-Math.log10(tick))));
+    // 자릿수는 **단위의 글자에서** 읽는다(`decimalsOf`, 수량 격자와 같은 정본).
+    // `round(-log10(tick))`은 0.05·0.25·0.025에서 한 자리를 덜 줘서, 격자에
+    // 맞춘 값을 다시 잘라 한 칸 옮기거나 격자 밖으로 내보냈다.
+    const dec = Math.min(12, decimalsOf(tick));
     p = Number((k * tick).toFixed(dec));
     if (!(p > 0)) {
       return { ...base, ok: false,
