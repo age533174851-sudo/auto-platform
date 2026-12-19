@@ -29,6 +29,33 @@ export interface ManualAccount {
 
 const KEY = 'tg_manual_accounts_v1';
 
+/**
+ * 수동 계좌 **현금 입력 슬라이더 범위** — 통화별.
+ *
+ * 왜 상수로 빼는가 — DCA_DEFAULTS와 같은 이유.
+ * 화면이 자기 사본을 들면 언젠가 둘이 어긋나고, 틀린 기본값이 보인다.
+ *
+ * 왜 통화별로 따로인가 — 10,000 KRW 와 10,000 USD 는 서로 다른 돈이다.
+ * 한 범위를 양쪽에 돌려쓰면 한 쪽에서는 슬라이더가 못 움직이고
+ * 다른 쪽에서는 자릿수 하나 어긋나도 clamp 가 안 걸린다.
+ *
+ * 왜 max 를 이 값으로 잡았나 — **clamp 가 자릿수 하나 어긋난 입력을 잡는
+ * 것**이 이 교체의 주 이유다 (PR #948 참고). 1,000만원을 1억으로 적는 일이
+ * 생길 때 화면이 그대로 받으면 사용자는 자기 숫자가 들어간 줄 안다.
+ * 넉넉히 잡되 전형적인 자릿수 오타(0 하나 더)는 잡히게. 1억 (KRW) · 10만
+ * (USD/USDT) 이 그 경계다. 10억 KRW · 100만 USD 를 넘는 잔고는 수동
+ * 등록보다 거래소 API 연결을 쓰는 게 자연스럽다 — 그래서 상한을 그에
+ * 맞춰 잡는다. 바깥은 **거부가 아니라 clamp** 한다 (`SliderField`의 설계).
+ *
+ * min 0 인 이유 — 선물·대차 계좌는 현금 0 으로 시작할 수 있다. 0 을 막으면
+ * 빈 계좌 등록이 안 된다.
+ */
+export const MANUAL_ACCOUNT_CASH_DEFAULTS: Record<ManualAccount['currency'], { min: number; max: number; step: number }> = {
+  KRW:  { min: 0, max: 1_000_000_000, step: 10_000 },
+  USD:  { min: 0, max: 1_000_000,     step: 10 },
+  USDT: { min: 0, max: 1_000_000,     step: 10 },
+};
+
 export const ACCOUNT_TYPE_LABEL: Record<ManualAccountType, string> = {
   bank: '은행', toss: '토스', stock: '증권',
   coin_spot: '코인 현물', coin_futures: '코인 선물', etc: '기타',
