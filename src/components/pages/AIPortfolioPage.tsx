@@ -13,20 +13,16 @@ import { formatKRW } from '@/lib/format';
 import {
   generatePortfolio,
   RISK_LABEL, THEME_LABEL, HORIZON_LABEL,
+  AI_PORTFOLIO_DEFAULTS,
 } from '@/lib/accounts/aiPortfolio';
 import type { AIPortfolioInput, AIPortfolioResult, RiskProfile, Theme, Horizon } from '@/lib/accounts/aiPortfolio';
+import { SliderField } from '@/components/ui/SettingField';
 import { IconBox, IC_SIZE, IC_STROKE } from '@/components/ui/Icon';
 import { cardStyle, buttonStyle, F, SP, R, PAGE_STYLE } from '@/components/ui/tokens';
 
 const CAT_COLOR: Record<string, string> = {
   us_stock: '#60A5FA', us_etf: '#3B82F6', kr_stock: '#F59E0B', kr_etf: '#FB923C',
   crypto: '#F0B90B', cash: 'var(--t-sub)', bond: '#10B981',
-};
-
-const inp: React.CSSProperties = {
-  width: '100%', padding: '12px 14px', minHeight: 48,
-  background: T.alt, border: `1px solid ${T.border}`, borderRadius: R.md,
-  color: T.txt, fontSize: 14, boxSizing: 'border-box',
 };
 
 function Donut({ items, size = 180 }: { items: { weight: number; color: string }[]; size?: number }) {
@@ -81,12 +77,14 @@ const THEMES: Theme[]        = ['ai_semi','us_tech','dividend','crypto','broad_e
 const HORIZONS: Horizon[]    = ['1y','3y','5y','10y'];
 
 function AIPortfolioInner({ prices = {}, currency = 'KRW' }: { prices?: Record<string, number>; currency?: string }) {
-  const [goal,    setGoal]    = useState(100_000_000);
+  // `as const`로 좁혀진 숫자 리터럴 타입을 useState가 그대로 받으면
+  // setState에 다른 숫자를 넘길 수 없다. number로 넓혀서 받는다.
+  const [goal,    setGoal]    = useState<number>(AI_PORTFOLIO_DEFAULTS.goalAmount);
   const [horizon, setHorizon] = useState<Horizon>('5y');
-  const [monthly, setMonthly] = useState(1_000_000);
+  const [monthly, setMonthly] = useState<number>(AI_PORTFOLIO_DEFAULTS.monthly);
   const [risk,    setRisk]    = useState<RiskProfile>('aggressive');
   const [themes,  setThemes]  = useState<Theme[]>(['ai_semi','us_tech','crypto']);
-  const [riskTol, setRiskTol] = useState(60);
+  const [riskTol, setRiskTol] = useState<number>(AI_PORTFOLIO_DEFAULTS.riskTolerance);
   const [result,  setResult]  = useState<AIPortfolioResult | null>(null);
 
   const toggleTheme = (t: Theme) => {
@@ -123,9 +121,20 @@ function AIPortfolioInner({ prices = {}, currency = 'KRW' }: { prices?: Record<s
 
       {/* 입력 폼 */}
       <div style={cardStyle({ marginBottom: SP.md })}>
+        {/* 목표 금액·월 투자금 — 돈이 얼마나 들어가는지 정하는 두 숫자다.
+            슬라이더만 있으면 폰에서 1픽셀 안 맞아 "아무 값이나" 들어가고,
+            숫자칸만 있으면 기본값에서 얼마나 벗어났는지가 안 보인다.
+            SliderField는 둘을 같이 보여주고, 범위 밖 입력(0을 하나 더 친
+            경우)도 자동으로 clamp해서 넣는다. */}
         <Field Icon={Target} label="목표 금액 (KRW)">
-          <input type="number" value={goal} onChange={e => setGoal(Number(e.target.value)||0)} style={inp} />
-          <div style={{ ...F.muted, marginTop: 4 }}>{formatKRW(goal)}</div>
+          <SliderField
+            label={formatKRW(goal)}
+            value={goal}
+            base={AI_PORTFOLIO_DEFAULTS.goalAmount}
+            min={1_000_000} max={10_000_000_000} step={1_000_000}
+            onChange={setGoal}
+            hint="100만원 ~ 100억원. 더 큰 목표는 숫자칸에 직접 쓴다 — 범위 밖이면 clamp."
+          />
         </Field>
 
         <Field Icon={Calendar} label="투자 기간">
@@ -134,8 +143,14 @@ function AIPortfolioInner({ prices = {}, currency = 'KRW' }: { prices?: Record<s
         </Field>
 
         <Field Icon={BadgeDollarSign} label="월 투자금 (KRW)">
-          <input type="number" value={monthly} onChange={e => setMonthly(Number(e.target.value)||0)} style={inp} />
-          <div style={{ ...F.muted, marginTop: 4 }}>{formatKRW(monthly)}</div>
+          <SliderField
+            label={formatKRW(monthly)}
+            value={monthly}
+            base={AI_PORTFOLIO_DEFAULTS.monthly}
+            min={100_000} max={100_000_000} step={100_000}
+            onChange={setMonthly}
+            hint="10만원 ~ 1억원. 월 투자금이 이 범위를 벗어나면 성향·분산 가정이 흔들린다."
+          />
         </Field>
 
         <Field Icon={SlidersHorizontal} label="투자 성향">

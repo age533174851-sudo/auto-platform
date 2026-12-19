@@ -98,6 +98,19 @@ export const RISK_LABEL: Record<RiskProfile, string> = {
   extreme:      '초공격형',
 };
 
+// ── 입력 기본값 ─────────────────────────────────────────
+// 화면에서 "지금 값"과 "기본값"을 같이 보여주려면 기본값이 **상수로**
+// 있어야 한다. `useState(100_000_000)`처럼 컴포넌트 안에 숫자를 박아 두면
+// "되돌리기"를 만들 때 또 다른 자리에 같은 숫자를 적어야 하고, 둘이 언젠가
+// 갈라진다. 그래서 숫자는 여기 한 곳에 둔다.
+//
+// 금액 단위는 KRW. 1억 목표 · 월 100만원은 "5~10년 계획"의 기본 가정.
+export const AI_PORTFOLIO_DEFAULTS = {
+  goalAmount: 100_000_000, // 1억원
+  monthly:    1_000_000,   // 100만원
+  riskTolerance: 60,       // 0~100, 중간보다 약간 공격
+} as const;
+
 export const THEME_LABEL: Record<Theme, string> = {
   ai_semi:    'AI / 반도체',
   us_tech:    '미국 빅테크',
