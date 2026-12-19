@@ -60,7 +60,12 @@ async function rawSend(channel: Channel, text: string): Promise<{ ok: boolean; e
       body: JSON.stringify({ chat_id: chat, text, parse_mode: 'HTML', disable_web_page_preview: true }),
       signal: AbortSignal.timeout(5000),
     });
-    if (!r.ok) { const e = await r.json().catch(() => ({})); return { ok: false, error: e?.description || `HTTP ${r.status}` }; }
+    const body = await r.json().catch(() => null);
+    // HTTP 수신만으로 Telegram 접수를 확정하지 않는다. 본문을 못 읽거나
+    // 명시적인 ok:true가 없으면 sent/감사로그에도 성공으로 적지 않는다.
+    if (!r.ok || body?.ok !== true) {
+      return { ok: false, error: body?.description || (r.ok ? 'telegram_unconfirmed' : `HTTP ${r.status}`) };
+    }
     return { ok: true };
   } catch (e: any) { return { ok: false, error: e?.message || 'telegram_error' }; }
 }

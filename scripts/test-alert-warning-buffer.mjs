@@ -180,3 +180,40 @@ test('대조 — INFO 는 여전히 실시간 발송하지 않는다 (바뀌지 
     assert.equal(r.sent, false);
   });
 });
+
+for (const severity of ['warning', 'critical']) {
+  for (const reply of [
+    { name: 'application rejection', status: 200, body: { ok: false, description: 'fixture rejection' }, error: 'fixture rejection' },
+    { name: 'nonboolean acceptance', status: 200, body: { ok: 'true' }, error: 'telegram_unconfirmed' },
+    { name: 'missing acceptance', status: 200, body: {}, error: 'telegram_unconfirmed' },
+    { name: 'unreadable JSON', status: 200, raw: '{', error: 'telegram_unconfirmed' },
+    { name: 'HTTP rejection', status: 503, body: { ok: false, description: 'fixture unavailable' }, error: 'fixture unavailable' },
+  ]) {
+    test(`${severity}: ${reply.name} cannot be recorded as sent`, async () => {
+      const dispatchAlert = loadDispatch(deadRedis());
+      const rows = [], requests = [];
+      const sb = { from(table) {
+        assert.equal(table, 'telegram_alert_log');
+        return { insert: async row => { rows.push(row); return { error: null }; } };
+      } };
+      const real = global.fetch;
+      global.fetch = async (url) => {
+        requests.push(String(url));
+        return new Response(reply.raw ?? JSON.stringify(reply.body), { status: reply.status });
+      };
+      try {
+        const r = await dispatchAlert({ ...WARN, severity }, sb);
+        assert.equal(requests.length, 1);
+        assert.equal(r.ok, false);
+        assert.equal(r.sent, false);
+        assert.notEqual(r.buffered, true);
+        // Critical's public result historically omits the optional error;
+        // its audit row must still preserve the failure reason.
+        if (severity === 'warning') assert.equal(r.error, reply.error);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].sent, false);
+        assert.equal(rows[0].error, reply.error);
+      } finally { global.fetch = real; }
+    });
+  }
+}
