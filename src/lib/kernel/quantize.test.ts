@@ -66,6 +66,14 @@ export function runQuantizeTests() {
     eq(decimalsOf(0.1), 1);
   });
 
+  test('지수 표기 격자의 가수 자리수를 보존한다 (#327 회귀)', () => {
+    eq(decimalsOf(5e-7), 7);
+    eq(decimalsOf(2.5e-7), 8);
+    eq(decimalsOf(1e-8), 8);
+    eq(floorToStep(7.5e-7, 2.5e-7), 7.5e-7);
+    eq(floorToStep(1.5e-6, 5e-7), 1.5e-6);
+  });
+
   // ── 가격 ────────────────────────────────────────────────
   test('가격은 가까운 쪽으로 반올림한다', () => {
     // 지정가는 내려도 올려도 되고, 가까운 쪽이 의도에 맞다.

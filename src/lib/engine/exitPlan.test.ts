@@ -58,6 +58,72 @@ export function runExitPlanTests() {
     }
   });
 
+  // ★ 부동소수 경계에서 **한 칸 덜** 내리지 않는다.
+  //
+  //   1 × 30% = 0.3, 0.3 / 0.1 = 2.9999999999999996 → floor 2 → 0.2
+  //   0.29 × 30% = 0.087, 0.087 / 0.001 = 86.99999999999999 → 0.086
+  //
+  //   단위에 딱 맞는 분할이 한 단위 작게 나가 익절이 계획보다 덜 닫히고,
+  //   그만큼 트레일링 잔량이 늘어난다. 같은 고장을 현물 매도(#966)·
+  //   선물 청산(#963)에서 이미 밟았다. 내림 규칙은 `kernel/quantize`의
+  //   `floorToStep` 한 벌을 쓴다.
+  test('★ 단위에 딱 맞는 분할을 부동소수 경계에서 한 칸 덜 내리지 않는다', () => {
+    const cases: Array<[number, number, number]> = [
+      // [보유량, 단위, 30% 분할의 기대 수량]
+      [1, 0.1, 0.3],
+      [0.29, 0.001, 0.087],
+      [0.19, 0.001, 0.057],
+      [0.58, 0.001, 0.174],
+    ];
+    for (const [quantity, qtyStep, want] of cases) {
+      const p = buildExitPlan({ ...base, quantity, qtyStep });
+      const partials = p.orders.filter(o => o.kind === 'PARTIAL_TP');
+      eq(partials.length, 2, `보유 ${quantity}·단위 ${qtyStep}에서 분할이 2건이 아니다`);
+      for (const o of partials) {
+        eq(o.quantity, want,
+          `보유 ${quantity}의 30%를 단위 ${qtyStep}로 내리면 ${want}인데 ${o.quantity}가 나갔다`);
+      }
+    }
+  });
+
+  test('★ 단위보다 작은 꼬리는 여전히 내린다 — 올리지 않는다', () => {
+    // 0.37 × 30% = 0.111 → 단위 0.01이면 0.11 (0.12로 올리면 계획보다 많이 닫는다)
+    const p = buildExitPlan({ ...base, quantity: 0.37, qtyStep: 0.01 });
+    for (const o of p.orders.filter(x => x.kind === 'PARTIAL_TP')) eq(o.quantity, 0.11);
+  });
+
+  test('분수 단위 0.005의 분할 수량은 0.105다 (#323 회귀)', () => {
+    const p = buildExitPlan({ ...base, quantity: 0.355, qtyStep: 0.005 });
+    const partials = p.orders.filter(o => o.kind === 'PARTIAL_TP');
+    eq(partials.length, 2);
+    for (const o of partials) eq(o.quantity, 0.105);
+  });
+
+  test('분수 및 지수 단위에서도 분할은 격자에 맞고 요청량을 넘지 않는다 (#323 회귀)', () => {
+    for (const qtyStep of [0.0025, 5e-7]) {
+      const p = buildExitPlan({ ...base, quantity: 0.37, qtyStep });
+      for (const o of p.orders.filter(o => o.kind === 'PARTIAL_TP')) {
+        const q = o.quantity!;
+        assert(q <= 0.37 * 0.3 + 1e-12, '분할 요청량을 올렸다');
+        close(q / qtyStep, Math.round(q / qtyStep), 1e-6);
+      }
+    }
+  });
+
+  test('과학 표기 단위가 30% 분할을 40%로 바꾸지 않는다', () => {
+    for (const [quantity, qtyStep, expected] of [[2.5e-6, 2.5e-7, 7.5e-7], [5e-6, 5e-7, 1.5e-6]]) {
+      const p = buildExitPlan({ ...base, quantity, qtyStep });
+      const qs = p.orders.filter(o => o.kind === 'PARTIAL_TP').map(o => o.quantity!);
+      eq(qs.length, 2);
+      for (const q of qs) {
+        eq(q, expected);
+        close(q / qtyStep, Math.round(q / qtyStep), 1e-6);
+      }
+      assert(qs.reduce((a, q) => a + q, 0) < quantity);
+      close(qs.reduce((a, q) => a + q, 0) + p.trailingQty, quantity, 1e-15);
+    }
+  });
+
   test('최소 주문 수량 미만인 분할은 건너뛰고 이유를 남긴다', () => {
     // 0.003 * 30% = 0.0009 < minQty 0.001
     const p = buildExitPlan({ ...base, quantity: 0.003, qtyStep: 0.001, minQty: 0.001 });
