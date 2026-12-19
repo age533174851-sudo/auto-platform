@@ -211,6 +211,13 @@ export default function AutoTradeEngine() {
                 const rawEvents = (cd.data || cd.events || []).map((e: any) => ({
                   id: e.id, title: e.event || e.title, impact: e.impact,
                   date: e.date, time: e.time, at: e.dateTime ? new Date(e.dateTime).getTime() : undefined,
+                  // **`time_known`을 같이 넘긴다.** 이게 빠지면 FRED 행이
+                  // 점 이벤트가 된다 — 라우트는 "시각을 모른다"고 표시해
+                  // 주는데(`time_known: false`), 저장된 timestamp 는
+                  // `<날짜>T00:00:00Z` 라서 회피 창이 자정에 걸리고 정작
+                  // 발표 시각에는 열린다. 표시를 여기서 버리면 그 표시를
+                  // 만든 이유가 통째로 사라진다.
+                  time_known: e.time_known,
                 }));
                 const read = parseCalendarEventsRead(rawEvents);
                 // **확인하지 못한 것을 '회피 대상 없음'으로 넘기지 않는다.**
