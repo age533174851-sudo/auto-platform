@@ -18,7 +18,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { timingSafeEqual } from 'crypto';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { incomeToEvents, nextIngestFrom, type IncomeRow } from '@/lib/ledger/incomeIngest';
-import { ingestTargetsOf } from '@/lib/ledger/ingestTargets';
+import { ingestTargetsOf, ingestUserIdsOf } from '@/lib/ledger/ingestTargets';
 import { ingestStatePatchOf } from '@/lib/ledger/ingestState';
 
 export const dynamic = 'force-dynamic';
@@ -46,8 +46,19 @@ export async function POST(req: NextRequest) {
   let userIds: string[] = [];
   if (uid) userIds = [uid];
   else if (admin) {
-    const { data } = await (sb as any).from('exchange_connections').select('user_id');
-    userIds = Array.from(new Set((Array.isArray(data) ? data : []).map((r: any) => String(r.user_id))));
+    // **못 읽은 것을 "사용자 0명"으로 적지 않는다.** 예전에는 `error`를
+    // 버리고 `[]`로 넘어가 `ok:true · users:0`을 답했다 — 워커는 그것을
+    // 성공으로 읽고 아무 로그도 남기지 않는다. 판정은 `ingestUserIdsOf`에
+    // 있고 시험이 붙어 있다.
+    const { data, error: usersErr } = await (sb as any).from('exchange_connections').select('user_id');
+    const ids = ingestUserIdsOf(data, usersErr);
+    if (ids == null) {
+      return NextResponse.json({
+        ok: false, error: 'users_unreadable',
+        message: '수집할 사용자 목록을 읽지 못했습니다 — 사용자가 없다는 뜻이 아닙니다',
+      }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+    }
+    userIds = ids;
   } else {
     return NextResponse.json({ ok: false, error: 'auth_required' }, { status: 401 });
   }

@@ -11,7 +11,7 @@
 // 그리고 그 반대편 — 수집 증거가 없는데 0을 적는 것 — 은 더 나쁘다.
 // 두 방향을 다 여기서 막는다.
 import { test, eq, assert, close } from '../../test/harness';
-import { ingestTargetsOf } from './ingestTargets';
+import { ingestTargetsOf, ingestUserIdsOf } from './ingestTargets';
 import { ingestStatePatchOf } from './ingestState';
 import { ledgerWindowOf, LEDGER_LAG_STALE_MS } from './coverageWindow';
 import { ingestHealthOf, sanitizeReason } from './ingestHealth';
@@ -26,6 +26,36 @@ const NOW = DAY_START + 10 * HOUR;
 
 export function runIngestPipelineTests() {
   console.log('\n🧪 원장 수집 파이프라인 (돈 만큼만 말한다)');
+
+  // ══ ⓪ 워커가 부르는 "모든 사용자" 목록을 못 읽은 것은 "사용자 0명"이 아니다 ══
+  //
+  //   워커는 `/api/ledger/sync`를 본문 `{}`로 부른다 — 관리자 경로가
+  //   `exchange_connections`에서 사용자 목록을 만든다. 예전 그 자리는
+  //   `error`를 버리고 `[]`로 넘어가, DB가 실패하면 `ok:true · users:0`을
+  //   답했다. 워커는 그것을 성공으로 읽고 아무 로그도 남기지 않는다.
+  test('사용자 목록 조회 오류는 null이다 — 빈 목록으로 바꾸지 않는다', () => {
+    eq(ingestUserIdsOf(null, { message: 'connection reset' }), null);
+    // 오류가 있으면 같이 온 값도 믿지 않는다.
+    eq(ingestUserIdsOf([{ user_id: 'u1' }], { message: 'partial' }), null);
+  });
+
+  test('목록이 아닌 응답도 null이다', () => {
+    eq(ingestUserIdsOf(null, null), null);
+    eq(ingestUserIdsOf(undefined, null), null);
+    eq(ingestUserIdsOf({ user_id: 'u1' } as any, null), null);
+  });
+
+  test('읽은 목록은 중복 없이, 빈 사용자 id 없이 돌려준다', () => {
+    const ids = ingestUserIdsOf([
+      { user_id: 'u1' }, { user_id: 'u2' }, { user_id: 'u1' },
+      { user_id: null }, { user_id: '' }, {},
+    ], null)!;
+    eq(ids.join(','), 'u1,u2');
+  });
+
+  test('정말 연결이 없으면 빈 목록이다 — 그건 실패가 아니다', () => {
+    eq(ingestUserIdsOf([], null)!.length, 0);
+  });
 
   // ══ ① 새 연결이 자동으로 수집 대상이 된다 ══
   test('새 TESTNET 연결은 등록 없이 수집 대상이 된다', () => {
