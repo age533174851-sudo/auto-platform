@@ -8,7 +8,7 @@ import {
   Edit3, History, TriangleAlert, Lock, Unlock, RotateCcw, Save, X,
 } from 'lucide-react';
 import { T } from '@/lib/constants';
-import { DefaultHint } from '@/components/ui/SettingField';
+import { DefaultHint, SliderField } from '@/components/ui/SettingField';
 import { ErrorBoundary } from './ErrorBoundary';
 import { IconBox, IC_SIZE, IC_STROKE } from '@/components/ui/Icon';
 import { cardStyle, buttonStyle, F, SP, R, PAGE_STYLE } from '@/components/ui/tokens';
@@ -385,50 +385,48 @@ function EditModal({
             </div>
           </div>
 
-          {/* 항목별 편집 */}
+          {/* 항목별 편집
+              ──────────────
+              돈·레버리지를 정하는 칸이다. 지금 값만 보이면 내가 바꾼 것인지
+              원래 그랬던 것인지 모르고, 숫자칸만 있으면 한도까지 어느만큼 올렸는지
+              감이 안 온다. 그래서 라벨 옆에 기본값, 아래에 슬라이더+숫자칸을
+              같이 둔다 — SliderField가 그 묶음이다. 폰에서 1픽셀 어긋나서 아무
+              값이나 적어 두는 일은 숫자칸이 받아 잡는다.
+              '제한 없음'(null) 상태는 슬라이더로 넣을 수 없으므로 그대로 두고,
+              숫자 쪽으로 넘어오려면 아래 quick 버튼 중 숫자 하나를 고르면 된다. */}
           {fields.map(f => {
             const value = draft[f.key];
             const isNull = value === null;
-            const displayValue = isNull ? '' : String(value ?? '');
+            const base = (RISK_PRESETS as any)[draft.mode]?.[f.key as any];
+            const baseNum = typeof base === 'number' ? base : undefined;
             return (
               <div key={String(f.key)} style={{ marginBottom: SP.md }}>
-                {/* 지금 고른 모드의 권장값을 **라벨 줄 안에** 적는다.
-                    줄을 따로 쓰면 항목마다 한 줄씩 늘어나고, 스크롤이
-                    길어질수록 "내가 뭘 바꿨더라"가 더 안 보인다. */}
-                <div style={{ display: 'flex', justifyContent: 'space-between',
-                              alignItems: 'baseline', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
-                  <span style={{ ...F.caption, color: T.sub, display: 'inline-flex',
-                                 alignItems: 'baseline', gap: 7, flexWrap: 'wrap' }}>
-                    {f.label}
-                    <DefaultHint
-                      now={value}
-                      base={(RISK_PRESETS as any)[draft.mode]?.[f.key as any]}
-                      unit={f.suffix || ''}
-                      onReset={() => update(f.key, (RISK_PRESETS as any)[draft.mode]?.[f.key as any])}/>
-                  </span>
-                  <span style={{ color: isNull ? T.red : T.acl, fontWeight: 800, fontSize: 13 }}>
-                    {isNull ? '제한 없음' : `${displayValue}${f.suffix || ''}`}
-                  </span>
-                </div>
-                <input
-                  type="number"
-                  value={displayValue}
-                  min={f.min} max={f.max} step={f.step ?? 1}
-                  disabled={isNull}
-                  onChange={e => {
-                    const n = parseFloat(e.target.value);
-                    if (Number.isFinite(n)) update(f.key, n as any);
-                  }}
-                  style={{
-                    // 여섯 자리 숫자에 화면 전체 너비를 주지 않는다. 칸이
-                    // 크다고 더 정확해지지 않고, 한 화면에 보이는 항목만 줄어든다.
-                    width: `${String(f.max).length + 4}ch`, minWidth: 96, maxWidth: '100%',
-                    boxSizing: 'border-box',
-                    background: T.bg, color: isNull ? T.muted : T.txt,
-                    border: `1px solid ${T.border}`, borderRadius: R.sm,
-                    padding: '7px 10px', fontSize: 13, fontFamily: 'monospace',
-                    outline: 'none', marginBottom: 6, display: 'block',
-                  }}/>
+                {isNull ? (
+                  // '제한 없음' — SliderField는 숫자만 받으므로 여기서는 기존 모양을 유지한다.
+                  // DefaultHint는 그대로 보여, 이 모드의 권장값이 null인지(같음) 아닌지(바뀜) 구분한다.
+                  <div style={{ display: 'flex', justifyContent: 'space-between',
+                                alignItems: 'baseline', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
+                    <span style={{ ...F.caption, color: T.sub, display: 'inline-flex',
+                                   alignItems: 'baseline', gap: 7, flexWrap: 'wrap' }}>
+                      {f.label}
+                      <DefaultHint
+                        now={value}
+                        base={base}
+                        unit={f.suffix || ''}
+                        onReset={() => update(f.key, base)}/>
+                    </span>
+                    <span style={{ color: T.red, fontWeight: 800, fontSize: 13 }}>제한 없음</span>
+                  </div>
+                ) : (
+                  <SliderField
+                    label={f.label}
+                    value={value as number}
+                    base={baseNum}
+                    unit={f.suffix}
+                    min={f.min} max={f.max} step={f.step ?? 1}
+                    onChange={v => update(f.key, v as any)}
+                  />
+                )}
                 {f.quick && (
                   <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                     {f.quick.map(q => (
