@@ -228,6 +228,10 @@ export function runPositionScopeTests() {
       '@/lib/engine/paperScope': require('../engine/paperScope'),
       '@/lib/engine/paperChallengeScope': require('../engine/paperChallengeScope'),
       '@/lib/engine/paperAvailable': require('../engine/paperAvailable'),
+      // 라우트가 장부 칸을 수로 읽는 정본. **허용목록은 관문이다** —
+      // 여기에 없는 import 는 시험이 막는다. 라우트가 정본을 쓰게 되면
+      // 이 줄을 더해 주는 것이 맞고, 관문을 지우는 것이 아니다.
+      '@/lib/engine/closeEvidence': require('../engine/closeEvidence'),
       '@/lib/trading/ledgerLiquidation': require('./ledgerLiquidation'),
       '@/lib/portfolio/paperAccount': require('../portfolio/paperAccount'),
       '@/lib/portfolio/stats': require('../portfolio/stats'),

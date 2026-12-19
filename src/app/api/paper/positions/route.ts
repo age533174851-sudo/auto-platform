@@ -14,6 +14,9 @@ import { paperReturnVerdict } from '@/lib/portfolio/paperAccount';
 import { paperClosedRowView } from '@/lib/portfolio/stats';
 import { paperClosedWindowStats, PAPER_CLOSED_WINDOW }
   from '@/lib/portfolio/paperClosedWindow';
+// **장부 칸을 수로 읽는 판정은 한 곳이다.** `Number()`를 직접 쓰면
+// `'0x10'`→16 · `true`→1 · `''`→0 처럼 **깨진 칸이 측정값이 된다**.
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -148,15 +151,23 @@ export async function GET(req: NextRequest) {
       ok: true,
       challengeId: rawChallengeId || null,
       account: {
-        balance: Number(account.balance),
+        // **깨진 칸을 잔고로 적지 않는다.** 바로 아래 `available`은 이미
+        // 정본(`availableView`)으로 "모르면 null + 사유"를 내보내는데, 이
+        // 줄만 `Number()`였다. 같은 응답 안에서 한쪽은 "증거금을 읽지
+        // 못했습니다"라고 말하면서 다른 쪽은 `balance: 16`(칸이 `'0x10'`)을
+        // 측정값으로 적고 있었다 — 실행으로 확인한 모양이다.
+        balance: positionAmountOrNull(account.balance),
+        balanceUnknownReason: positionAmountOrNull(account.balance) == null
+          ? '계좌 잔고 칸을 수로 읽지 못했습니다 — 잔고가 0이라는 뜻이 아닙니다'
+          : null,
         // **못 읽었으면 null이다.** 0은 "돈이 없다"로 읽힌다.
         available: av.available,
         availableUnknownReason: av.unknownReason,
         usedMargin: av.usedMargin,
-        initialBalance: Number(account.initial_balance),
-        totalPnl: Number(account.total_pnl),
-        totalFees: Number(account.total_fees),
-        tradeCount: Number(account.trade_count),
+        initialBalance: positionAmountOrNull(account.initial_balance),
+        totalPnl: positionAmountOrNull(account.total_pnl),
+        totalFees: positionAmountOrNull(account.total_fees),
+        tradeCount: positionAmountOrNull(account.trade_count),
         // **판정 한 곳을 쓴다.** 예전에는 이 줄이 직접 계산했고 두 가지가
         // 틀렸다: ① 충전액을 수익으로 셌고 ② 종잣돈이 0이면 **0%로
         // 적었다** — 모르는 것을 0으로 적는 자리였다(#592).
@@ -181,10 +192,17 @@ export async function GET(req: NextRequest) {
       },
       openPositions: (Array.isArray(open) ? open : []).map((p: any) => ({
         id: p.id, symbol: p.symbol, side: p.side, bucket: p.bucket,
-        fillPrice: Number(p.fill_price), quantity: Number(p.quantity),
-        notional: Number(p.notional), leverage: Number(p.leverage), margin: Number(p.margin),
-        stopLoss: p.stop_loss != null ? Number(p.stop_loss) : null,
-        takeProfit: p.take_profit != null ? Number(p.take_profit) : null,
+        // 바로 아래 `liquidationPrice`만 "모르는 값은 null"을 지키고 있었다.
+        // 이 줄들은 `Number()`라 `'0x64'`→100 · `true`→1 · `''`→0 이 그대로
+        // 수량·진입가·증거금이 됐다. `!= null` 가드는 **깨진 글자를 막지
+        // 못한다** — `'0x10'`은 null이 아니다.
+        fillPrice: positionAmountOrNull(p.fill_price),
+        quantity: positionAmountOrNull(p.quantity),
+        notional: positionAmountOrNull(p.notional),
+        leverage: positionAmountOrNull(p.leverage),
+        margin: positionAmountOrNull(p.margin),
+        stopLoss: positionAmountOrNull(p.stop_loss),
+        takeProfit: positionAmountOrNull(p.take_profit),
         // **모르는 청산가는 null이다.** 현물은 장부에 0이 저장된다(`liq ?? 0`)
         // — `Number(...)`로 내보내면 포지션 줄이 "청산가 0.00"을 그린다.
         liquidationPrice: ledgerLiquidationPrice(p),
