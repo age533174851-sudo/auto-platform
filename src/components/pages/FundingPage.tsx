@@ -12,6 +12,34 @@ import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
          DonutChart, MiniBar, GlobalSearch, getLeverageRec,
          LiquidationCalc, PositionSizer, RiskDashboard,
          InlineTVChart } from './SharedUI';
+import { SliderField } from '@/components/ui/SettingField';
+
+
+// ── 입력 기본값 ─────────────────────────────────────────
+// 돈을 움직이는 칸은 **기본값이 보여야** 한다. 지금 값만 보이면 내가 바꾼 것인지
+// 원래 그랬던 것인지 모르고, 10만원을 100만원으로 적은 것도 그대로 통과한다.
+// SliderField가 기본값·슬라이더·숫자칸을 같이 보여주려면 기본값이 상수로 있어야
+// 하므로 여기 한 곳에 둔다 — 화면이 자기 사본을 또 들면 둘이 언젠가 갈라진다.
+//
+// 환전은 통화에 따라 자릿수가 다르다. 10,000 USD 와 10,000 KRW 는 다른 돈이다 —
+// 그래서 min/max/step/base를 통화별로 따로 둔다. 모르는 통화는 보수적으로 잡는다.
+const FUNDING_FORM_DEFAULTS = {
+  deposit: {
+    base: 100_000,       // 10만원 — 흔한 첫 이체금액(빠른선택 첫 항목과 같다)
+    min:  10_000,        // 1만원
+    max:  10_000_000,    // 1,000만원 (빠른선택 '전액' 524만원 포함)
+    step: 10_000,
+  },
+  // 통화별 환전 범위. 알 수 없는 통화는 USD 기준으로 접는다.
+  fx: {
+    KRW: { base: 100_000,    min: 10_000, max: 10_000_000, step: 10_000 },
+    USD: { base: 100,        min: 10,     max: 10_000,     step: 10 },
+    JPY: { base: 10_000,     min: 1_000,  max: 1_000_000,  step: 1_000 },
+    EUR: { base: 100,        min: 10,     max: 10_000,     step: 10 },
+    GBP: { base: 100,        min: 10,     max: 10_000,     step: 10 },
+    _default: { base: 100,   min: 10,     max: 10_000,     step: 10 },
+  } as Record<string, { base: number; min: number; max: number; step: number }>,
+} as const;
 
 
 const EXCHANGE_FUNDING:ExchangeFunding[] = [
@@ -35,9 +63,13 @@ function FundingPage({currency}:{currency:string}) {
   const [tab,setTab]=useState<FundingTab>('hub');
   const [fromAcc,setFromAcc]=useState('bank1');
   const [toAcc,setToAcc]=useState('binance');
-  const [amount,setAmount]=useState('');
+  // ── 이체 금액 ──
+  // NaN = **아직 안 넣은 상태**. 0을 쓰면 SliderField가 숫자칸에 "0"을 적고,
+  // "이체 확인" 버튼이 활성화된 것 같아 보이는 UX 변화가 생긴다. NaN은
+  // Number.isFinite 로 걸러서 숫자칸이 비워진 채로 보이고, 버튼도 꺼져 있다.
+  const [amount,setAmount]=useState<number>(NaN);
   const [fxPair,setFxPair]=useState(FX_PAIRS[0]);
-  const [fxAmount,setFxAmount]=useState('');
+  const [fxAmount,setFxAmount]=useState<number>(NaN);
   const [obTab,setObTab]=useState<'accounts'|'deposit'|'withdraw'>('accounts');
   const [linkedBanks]=useState<LinkedBank[]>([
     {id:'bank1',bankName:'카카오뱅크',accountNum:'3333-****-1234',holder:'홍길동',balance:5240000,isMain:true},
@@ -57,8 +89,15 @@ function FundingPage({currency}:{currency:string}) {
     {id:'kr_broker',label:'국내 증권사',icon:'🇰🇷'},
   ];
 
-  const fxConverted = fxAmount ? (+fxAmount * fxPair.rate).toFixed(fxPair.to==='KRW'?0:4) : '';
-  const fxFee = fxAmount ? (+fxAmount * fxPair.fee / 100).toFixed(2) : '';
+  // NaN·0 둘 다 falsy로 접기 전에 isFinite 로 걸러낸다 — SliderField가 NaN을
+  // 초기 상태로 쓰기 때문이다.
+  const hasFxAmount = Number.isFinite(fxAmount) && fxAmount > 0;
+  const fxConverted = hasFxAmount ? (fxAmount * fxPair.rate).toFixed(fxPair.to==='KRW'?0:4) : '';
+  const fxFee = hasFxAmount ? (fxAmount * fxPair.fee / 100).toFixed(2) : '';
+  const hasDepositAmount = Number.isFinite(amount) && amount > 0;
+  // 지금 선택한 통화에 맞는 환전 범위. 통화를 바꿔도 금액은 유지되므로,
+  // 새 범위를 벗어난 값은 다음 조작에서 SliderField가 clamp 한다.
+  const fxCfg = FUNDING_FORM_DEFAULTS.fx[fxPair.from] ?? FUNDING_FORM_DEFAULTS.fx._default;
 
   return (
     <div>
@@ -94,13 +133,36 @@ function FundingPage({currency}:{currency:string}) {
                 {DESTS.map(d=><button key={d.id} onClick={()=>setToAcc(d.id)} style={{background:toAcc===d.id?T.acg:T.alt,color:toAcc===d.id?T.acl:T.txt,border:`1px solid ${toAcc===d.id?T.acl:T.border}`,borderRadius:8,padding:'7px 10px',fontSize:11,fontWeight:600,cursor:'pointer'}}>{d.icon} {d.label}</button>)}
               </div>
             </div>
-            <input type="number" value={amount} onChange={e=>setAmount(e.target.value)} placeholder="금액 입력 (₩)" style={{width:'100%',background:T.alt,border:`1px solid ${T.border}`,borderRadius:8,padding:'10px 12px',color:T.txt,fontSize:14,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums',fontWeight:700,outline:'none',marginBottom:10}}/>
-            <div style={{display:'flex',gap:5,marginBottom:12}}>
-              {['10만','50만','100만','전액'].map(v=><button key={v} onClick={()=>setAmount(v==='전액'?'5240000':v==='10만'?'100000':v==='50만'?'500000':'1000000')} style={{flex:1,background:T.alt,color:T.sub,border:`1px solid ${T.border}`,borderRadius:6,padding:'5px',fontSize:10,fontWeight:700,cursor:'pointer'}}>{v}</button>)}
+            {/* 이체 금액은 돈이다 — 슬라이더로 "얼마쯤"을 잡고, 숫자칸으로 정확히
+                적는다. 1만원 ~ 1,000만원 범위를 벗어난 입력(0을 하나 더 친 경우)은
+                SliderField가 자동으로 clamp 해서 잘못 큰 금액이 그대로 들어가지 않는다.
+                빠른선택 버튼은 세팅된 금액을 한 번에 넣는 지름길로 그대로 둔다. */}
+            <div style={{marginBottom:10}}>
+              <SliderField
+                label="금액 (₩)"
+                value={amount}
+                base={FUNDING_FORM_DEFAULTS.deposit.base}
+                unit="원"
+                min={FUNDING_FORM_DEFAULTS.deposit.min}
+                max={FUNDING_FORM_DEFAULTS.deposit.max}
+                step={FUNDING_FORM_DEFAULTS.deposit.step}
+                onChange={setAmount}
+                hint="1만원 ~ 1,000만원. 더 큰 금액이 필요하면 숫자칸에 직접 쓴다 — 범위를 넘으면 자동 clamp."
+              />
             </div>
-            {amount&&(
+            <div style={{display:'flex',gap:5,marginBottom:12}}>
+              {([
+                ['10만', 100_000],
+                ['50만', 500_000],
+                ['100만', 1_000_000],
+                ['전액', 5_240_000],
+              ] as const).map(([label,val])=>(
+                <button key={label} onClick={()=>setAmount(val)} style={{flex:1,background:T.alt,color:T.sub,border:`1px solid ${T.border}`,borderRadius:6,padding:'5px',fontSize:10,fontWeight:700,cursor:'pointer'}}>{label}</button>
+              ))}
+            </div>
+            {hasDepositAmount&&(
               <div style={{background:T.alt,borderRadius:8,padding:'10px 12px',marginBottom:12,border:`1px solid ${T.border}`}}>
-                {[{l:'이체 금액',v:'₩'+fmt(+amount)},{l:'이체 수수료',v:'무료 (모의)'},{l:'처리 시간',v:'즉시~10분 (예상)'},{l:'최종 입금액',v:'₩'+fmt(+amount)}].map((r,i)=>(
+                {[{l:'이체 금액',v:'₩'+fmt(amount)},{l:'이체 수수료',v:'무료 (모의)'},{l:'처리 시간',v:'즉시~10분 (예상)'},{l:'최종 입금액',v:'₩'+fmt(amount)}].map((r,i)=>(
                   <div key={i} style={{display:'flex',justifyContent:'space-between',marginBottom:i<3?4:0}}>
                     <span style={{color:T.muted,fontSize:11}}>{r.l}</span>
                     <span style={{color:T.txt,fontSize:11,fontWeight:700}}>{r.v}</span>
@@ -108,7 +170,7 @@ function FundingPage({currency}:{currency:string}) {
                 ))}
               </div>
             )}
-            <button onClick={()=>amount&&setShowConfirm(true)} style={{width:'100%',padding:'12px',background:amount?`linear-gradient(135deg,${T.acc},${T.prp})`:'var(--t-border2)',color:'#fff',border:'none',borderRadius:12,fontWeight:700,fontSize:13,cursor:'pointer'}}>
+            <button onClick={()=>hasDepositAmount&&setShowConfirm(true)} disabled={!hasDepositAmount} style={{width:'100%',padding:'12px',minHeight:48,background:hasDepositAmount?`linear-gradient(135deg,${T.acc},${T.prp})`:'var(--t-border2)',color:'#fff',border:'none',borderRadius:12,fontWeight:700,fontSize:13,cursor:hasDepositAmount?'pointer':'not-allowed'}}>
               이체 확인 (모의)
             </button>
           </Card>
@@ -208,11 +270,23 @@ function FundingPage({currency}:{currency:string}) {
               <div style={{color:T.txt,fontSize:18,fontWeight:900,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums'}}>1 {fxPair.from} = {fxPair.rate.toFixed(4)} {fxPair.to}</div>
               <div style={{color:T.muted,fontSize:10,marginTop:2}}>수수료 {fxPair.fee}% · 실시간 (모의)</div>
             </div>
+            {/* 환전 금액. 통화에 따라 자릿수가 다르므로 min/max/step/base는 통화별
+                설정(FUNDING_FORM_DEFAULTS.fx)에서 가져온다. 통화를 바꿔도 금액 숫자는
+                그대로 남지만, 다음 조작에서 SliderField가 새 범위로 clamp 한다. */}
             <div style={{marginBottom:10}}>
-              <div style={{color:T.muted,fontSize:11,fontWeight:700,marginBottom:4}}>환전 금액 ({fxPair.from})</div>
-              <input type="number" value={fxAmount} onChange={e=>setFxAmount(e.target.value)} placeholder={`금액 입력 (${fxPair.from})`} style={{width:'100%',background:T.alt,border:`1px solid ${T.border}`,borderRadius:8,padding:'10px 12px',color:T.txt,fontSize:14,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums',fontWeight:700,outline:'none'}}/>
+              <SliderField
+                label={`환전 금액 (${fxPair.from})`}
+                value={fxAmount}
+                base={fxCfg.base}
+                unit={fxPair.from}
+                min={fxCfg.min}
+                max={fxCfg.max}
+                step={fxCfg.step}
+                onChange={setFxAmount}
+                hint={`${fxCfg.min.toLocaleString()} ~ ${fxCfg.max.toLocaleString()} ${fxPair.from}. 범위를 넘는 입력은 자동 clamp 된다.`}
+              />
             </div>
-            {fxAmount&&(
+            {hasFxAmount&&(
               <div style={{background:T.acg,border:`1px solid ${A(T.acl,'30')}`,borderRadius:10,padding:'12px 14px',marginBottom:12}}>
                 <div style={{color:T.muted,fontSize:10,marginBottom:4}}>환전 후 ({fxPair.to})</div>
                 <div style={{color:T.acl,fontSize:22,fontWeight:900,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums'}}>{Number(fxConverted).toLocaleString()} {fxPair.to}</div>
@@ -220,9 +294,9 @@ function FundingPage({currency}:{currency:string}) {
               </div>
             )}
             <button type="button"
-              onClick={() => notifySuccess(fxAmount ? `모의 환전이 완료되었습니다 (실제 환전은 거래소 연결 페이지에서 가능)` : '환전 금액을 먼저 입력해주세요')}
-              disabled={!fxAmount}
-              style={{width:'100%',padding:'13px',minHeight:48,background:fxAmount?`linear-gradient(135deg,${T.acc},${T.prp})`:'var(--t-border2)',color:'#fff',border:'none',borderRadius:12,fontWeight:700,fontSize:13,cursor:fxAmount?'pointer':'not-allowed'}}>
+              onClick={() => notifySuccess(hasFxAmount ? `모의 환전이 완료되었습니다 (실제 환전은 거래소 연결 페이지에서 가능)` : '환전 금액을 먼저 입력해주세요')}
+              disabled={!hasFxAmount}
+              style={{width:'100%',padding:'13px',minHeight:48,background:hasFxAmount?`linear-gradient(135deg,${T.acc},${T.prp})`:'var(--t-border2)',color:'#fff',border:'none',borderRadius:12,fontWeight:700,fontSize:13,cursor:hasFxAmount?'pointer':'not-allowed'}}>
               환전 실행 (모의 — 실제 환전 미실행)
             </button>
           </Card>
@@ -281,7 +355,7 @@ function FundingPage({currency}:{currency:string}) {
               <div style={{color:T.ylw,fontWeight:700,fontSize:11}}>⚠️ 현재는 모의 이체입니다</div>
               <div style={{color:T.sub,fontSize:10,marginTop:2}}>실제 자금이 이동하지 않습니다. 오픈뱅킹 연동 후 실제 이체가 가능합니다.</div>
             </div>
-            {[{l:'출금 계좌',v:'카카오뱅크 ****1234'},{l:'입금 대상',v:DESTS.find(d=>d.id===toAcc)?.label||toAcc},{l:'이체 금액',v:'₩'+fmt(+amount)},{l:'수수료',v:'무료 (모의)'},{l:'예상 처리',v:'즉시'}].map((r,i)=>(
+            {[{l:'출금 계좌',v:'카카오뱅크 ****1234'},{l:'입금 대상',v:DESTS.find(d=>d.id===toAcc)?.label||toAcc},{l:'이체 금액',v:'₩'+fmt(amount)},{l:'수수료',v:'무료 (모의)'},{l:'예상 처리',v:'즉시'}].map((r,i)=>(
               <div key={i} style={{display:'flex',justifyContent:'space-between',padding:'9px 0',borderBottom:`1px solid ${T.border}`}}><span style={{color:T.muted,fontSize:13}}>{r.l}</span><span style={{color:T.txt,fontWeight:700,fontSize:13}}>{r.v}</span></div>
             ))}
             <div style={{display:'flex',gap:10,marginTop:16}}>
