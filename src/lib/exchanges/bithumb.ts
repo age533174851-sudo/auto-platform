@@ -2,7 +2,9 @@
 // Docs: https://apidocs.bithumb.com/
 import { createHmac } from 'crypto';
 import { parseLossless } from './losslessJson';
+import { exchangeBalanceIsConfirmedEmpty, exchangeBalanceTotal } from './types';
 import type { TestResult, ExchangeBalance } from './types';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 const BASE = 'https://api.bithumb.com';
 
@@ -39,9 +41,8 @@ export async function testBithumb(key: string, secret: string): Promise<TestResu
   try {
     const data = await bithumbFetch('/info/balance', key, secret);
     const balances: ExchangeBalance[] = [];
-    if (data?.available_krw) {
-      balances.push({ currency: 'KRW', free: parseFloat(data.available_krw), locked: parseFloat(data.in_use_krw||'0'), total: parseFloat(data.total_krw||data.available_krw) });
-    }
+    const row = rowOf(data);
+    if (row) balances.push(row);
     return { success: true, message: `연결 성공 · KRW 잔고 확인`, balances,
       permissions: { read: true, trading: false, withdrawal: false }, latencyMs: Date.now()-t0 };
   } catch (e: any) {
@@ -49,8 +50,28 @@ export async function testBithumb(key: string, secret: string): Promise<TestResu
   }
 }
 
+/**
+ * KRW 잔고 한 줄을 읽는 **정본**. 연결 시험과 잔고 조회가 같은 응답을
+ * 같게 읽는다.
+ *
+ * `in_use_krw`를 `|| '0'`으로 메우면 수가 아닌 칸이 「잠금 0」이 되고,
+ * `total_krw || available_krw`는 합계를 못 읽었을 때 **가용 잔고를
+ * 합계로 적는다** — 잠긴 돈이 사라진 금액이 화면에 적힌다.
+ *
+ * 응답에 칸 자체가 하나도 없으면 줄을 만들지 않는다(연결은 됐지만 잔고
+ * 정보가 없는 것). 칸이 있는데 못 읽은 것은 `null`로 남긴다.
+ */
+function rowOf(data: any): ExchangeBalance | null {
+  if (data?.available_krw === undefined || data?.available_krw === null) return null;
+  const free = positionAmountOrNull(data.available_krw);
+  const locked = positionAmountOrNull(data.in_use_krw);
+  const total = positionAmountOrNull(data.total_krw) ?? exchangeBalanceTotal(free, locked);
+  const row: ExchangeBalance = { currency: 'KRW', free, locked, total };
+  return exchangeBalanceIsConfirmedEmpty(row) ? null : row;
+}
+
 export async function getBalancesBithumb(key: string, secret: string): Promise<ExchangeBalance[]> {
   const data = await bithumbFetch('/info/balance', key, secret);
-  if (!data?.available_krw) return [];
-  return [{ currency: 'KRW', free: parseFloat(data.available_krw), locked: parseFloat(data.in_use_krw||'0'), total: parseFloat(data.total_krw||data.available_krw) }];
+  const row = rowOf(data);
+  return row ? [row] : [];
 }
