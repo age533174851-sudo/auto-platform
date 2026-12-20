@@ -3,7 +3,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { T } from '@/lib/constants';
 import { Brain, TrendingUp, TrendingDown, Check, RefreshCw } from 'lucide-react';
-import { buildLearningMatrix, saveLearning, extractInsights, auditToLearnedTrades, type LearnedTrade } from '@/lib/autotrade/learning';
+import { buildLearningMatrix, saveLearning, extractInsights, auditToLearnedTrades, learningEvidence } from '@/lib/autotrade/learning';
+import { legacyLedgerInfo } from '@/lib/trading/legacyLedger';
 import { loadAudit } from '@/lib/autotrade/auditLog';
 import { ordersToClosedTrades } from '@/lib/autotrade/retrospect';
 import { notifySuccess } from '@/lib/notify/center';
@@ -20,42 +21,40 @@ const FAMS = [
   { key: 'scalp', label: 'Scalp' }, { key: 'dca', label: 'DCA' },
 ] as const;
 
-// 데모 학습 데이터: 횡보장 Trend 손실, 상승장 Trend 성공 등 (실배포 시 감사로그로 대체)
-function demoTrades(): LearnedTrade[] {
-  const out: LearnedTrade[] = [];
-  const add = (regime: any, family: any, wins: number, losses: number, avgWin: number, avgLoss: number) => {
-    for (let i = 0; i < wins; i++) out.push({ regime, family, win: true, pnl: avgWin });
-    for (let i = 0; i < losses; i++) out.push({ regime, family, win: false, pnl: -avgLoss });
-  };
-  add('RANGE', 'trend', 2, 6, 80000, 100000);      // 횡보 Trend 실패 (승률 25%)
-  add('RANGE', 'grid', 7, 3, 60000, 50000);        // 횡보 Grid 성공 (70%)
-  add('TREND_UP', 'trend', 8, 2, 150000, 80000);   // 상승 Trend 성공 (80%)
-  add('TREND_UP', 'meanrev', 3, 5, 50000, 90000);  // 상승 MeanRev 실패 (37%)
-  return out;
-}
+// **데모 매매를 두지 않는다.** 예전에는 실제 매매가 모자라면 여기 박힌
+// 데모(「횡보 Trend 승률 25%」 등)로 표·인사이트를 그렸고, 화면에 데모
+// 표시가 없었으며, 「Tactical에 반영」이 그 표를 AI Tactical 비중에 넣었다.
+// 근거가 없으면 없다고 적는다 — 판정은 `learningEvidence` 한 곳에 있다.
 
 export default function LearningPanel() {
   const [matrix, setMatrix] = useState<any>({});
   const [applied, setApplied] = useState(false);
 
-  const trades = useMemo(() => {
-    // 실제 감사로그+주문 우선, 없으면 데모
+  const evidence = useMemo(() => {
+    // 이 패널이 읽는 기록은 옛 원화 장부다. 그 장부가 통계 근거인지는
+    // **정본이 정한다**(`legacyLedger.ts` — 지금은 false). 여기서 다시
+    // 판단하면 두 곳이 언젠가 갈린다.
+    const usableForStats = legacyLedgerInfo('LOCAL_KRW_PAPER')?.usableForStats === true;
+    let learned: unknown = null;
     try {
       const raw = localStorage.getItem('tg_paper_account_v1');
-      const orders = raw ? JSON.parse(raw)?.orders : null;
-      if (Array.isArray(orders) && orders.length >= 5) {
-        const learned = auditToLearnedTrades(loadAudit() as any, ordersToClosedTrades(orders));
-        if (learned.length >= 5) return learned;
-      }
-    } catch {}
-    return demoTrades();
+      const orders = raw ? JSON.parse(raw)?.orders : [];
+      learned = Array.isArray(orders)
+        ? auditToLearnedTrades(loadAudit() as any, ordersToClosedTrades(orders))
+        : null;
+    } catch { learned = null; }
+    return learningEvidence(learned, { usableForStats });
   }, []);
+  const trades = evidence.trades;
+  const canApply = evidence.code === 'LEDGER';
 
   useEffect(() => { setMatrix(buildLearningMatrix(trades)); }, [trades]);
 
   const insights = useMemo(() => extractInsights(matrix), [matrix]);
 
   const apply = () => {
+    // 근거 없는 표(빈 표 포함)를 저장하지 않는다 — 저장하면 Tactical이 읽는다.
+    if (!canApply) return;
     saveLearning(matrix);
     setApplied(true);
     notifySuccess('학습 적용됨', 'AI Tactical 비중에 반영되었어요');
@@ -88,7 +87,9 @@ export default function LearningPanel() {
           ))}
         </div>
       ) : (
-        <div style={{ color: T.muted, fontSize: 12, textAlign: 'center', padding: '16px 0' }}>매매가 쌓이면 국면별 학습 인사이트가 나타나요.</div>
+        <div style={{ color: T.muted, fontSize: 12, textAlign: 'center', padding: '16px 0', lineHeight: 1.5 }}>
+          {canApply ? '아직 뚜렷한 국면별 차이가 없어요.' : `학습하지 않았습니다 — ${evidence.reason}`}
+        </div>
       )}
 
       {/* 국면×전략 승률 매트릭스 */}
@@ -123,8 +124,8 @@ export default function LearningPanel() {
         </table>
       </div>
 
-      <button onClick={apply}
-        style={{ width: '100%', minHeight: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 7, background: `linear-gradient(135deg,#8B5CF6,#6D28D9)`, color: '#fff', border: 'none', borderRadius: 12, fontWeight: 800, fontSize: 13, cursor: 'pointer' }}>
+      <button onClick={apply} disabled={!canApply}
+        style={{ width: '100%', minHeight: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 7, background: canApply ? `linear-gradient(135deg,#8B5CF6,#6D28D9)` : T.alt, color: canApply ? '#fff' : T.muted, border: 'none', borderRadius: 12, fontWeight: 800, fontSize: 13, cursor: canApply ? 'pointer' : 'not-allowed' }}>
         {applied ? <><Check size={15} /> 적용됨</> : <><RefreshCw size={15} /> 학습을 Tactical에 반영</>}
       </button>
 
