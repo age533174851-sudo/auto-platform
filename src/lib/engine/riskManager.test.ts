@@ -228,6 +228,34 @@ export function runRiskManagerTests() {
     eq(p.rejectCode, 'DAILY_PNL_UNKNOWN', '못 읽은 숫자를 근거로 판정했다');
   });
 
+  // ── **못 읽은 열린 위험을 "보유 0"으로 세지 않는다** ──
+  //
+  // TOTAL_RISK_LIMIT은 `보유 + 신규 > 한도`다. 보유를 못 읽어 0으로 두면
+  // 이미 한도를 채운 계좌에서도 상한이 열린다.
+  test('열린 위험을 확인하지 못했으면 진입하지 않는다', () => {
+    const p = planPosition(signal(), cfg({ openRiskKnown: false }), 0);
+    eq(p.approved, false, '보유 위험을 모르는 채로 통과했다');
+    eq(p.rejectCode, 'OPEN_RISK_UNKNOWN');
+  });
+
+  test('열린 위험을 확인했고 0이면 통과한다', () => {
+    const p = planPosition(signal(), cfg({ openRiskKnown: true }), 0);
+    assert(p.rejectCode !== 'OPEN_RISK_UNKNOWN', '확인한 0을 막았다');
+  });
+
+  test('열린 위험 확인 여부를 안 넘기면 예전대로다', () => {
+    const p = planPosition(signal(), cfg(), 0);
+    assert(p.rejectCode !== 'OPEN_RISK_UNKNOWN', 'undefined를 false로 읽었다');
+  });
+
+  test('열린 위험 숫자가 유한하지 않으면 한도를 판정하지 않는다', () => {
+    for (const v of [NaN, Infinity, -Infinity]) {
+      const p = planPosition(signal(), cfg({ openRiskKnown: true }), v);
+      eq(p.approved, false, `보유 위험 ${v}로 통과했다`);
+      eq(p.rejectCode, 'OPEN_RISK_UNKNOWN');
+    }
+  });
+
   test('손절 거리가 0이면 위험 계산이 불가하므로 거부한다', () => {
     const p = planPosition(signal({ stopLoss: 100_000 }), cfg());
     eq(p.approved, false);
