@@ -637,7 +637,10 @@ const evalStr = (v: unknown): string | null => {
 
 /** 시각은 **유한한 epoch으로 파싱될 때만** 쓴다. `Date.parse` 실패는 후보에서 뺀다 */
 const evalAtMs = (v: unknown): number | null => {
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'number') {
+    const atMs = new Date(v).getTime();
+    return Number.isFinite(atMs) ? atMs : null;
+  }
   if (typeof v !== 'string') return null;
   const n = Date.parse(v);
   return Number.isFinite(n) ? n : null;
@@ -678,7 +681,8 @@ export function paperEvalViewOf(bots: unknown): PaperEvalView {
     //    자리에 남는 것을 실제로 재현했다.
     if (atMs == null) { untimedEvals++; continue; }
     if (best == null || atMs > best.atMs) {
-      best = { atMs, at: String(row.at), code: evalStr(row.code), message: evalStr(row.message) };
+      best = { atMs, at: typeof row.at === 'number' ? new Date(atMs).toISOString() : String(row.at),
+        code: evalStr(row.code), message: evalStr(row.message) };
     }
   }
 

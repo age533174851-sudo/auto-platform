@@ -483,6 +483,31 @@ export function runAutoOverviewTests() {
     assert(v.note.includes('최신인지 고르지 않았습니다'), v.note);
   });
 
+  test('숫자 epoch 평가 시각은 화면도 읽을 수 있는 ISO로 전달한다', () => {
+    for (const at of [0, -1, 1700000000000]) {
+      const v = paperEvalViewOf([EV(at, 'WAIT', '숫자 시각')]);
+      eq(v.kind, 'LATEST');
+      eq(v.pick!.atMs, at);
+      eq(v.pick!.at, new Date(at).toISOString());
+      eq(Date.parse(v.pick!.at), at);
+    }
+  });
+
+  test('날짜 범위 밖의 유한수가 확인된 평가보다 최신으로 선택되지 않는다', () => {
+    for (const at of [1e300, -1e300, 8640000000000001, -8640000000000001]) {
+      const alone = paperEvalViewOf([EV(at, 'BAD', '표시할 수 없는 시각')]);
+      eq(alone.kind, 'NO_TIME');
+      eq(alone.pick, null);
+      eq(alone.untimedEvals, 1);
+      const mixed = paperEvalViewOf([
+        EV('2026-12-04T18:00:00Z', 'WAIT', '확인된 시각'),
+        EV(at, 'BAD', '표시할 수 없는 시각'),
+      ]);
+      eq(mixed.pick!.code, 'WAIT');
+      eq(mixed.untimedEvals, 1);
+    }
+  });
+
   test('★ "완료된 평가 기록 없음"은 정말 없을 때만 적는다 (대조군)', () => {
     // 이 한 줄이 관문을 더한 것이 기능을 없앤 것이 아님을 고정한다.
     const v = paperEvalViewOf([{ enabled: true, evaluation: null }]);
