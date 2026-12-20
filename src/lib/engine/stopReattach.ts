@@ -21,6 +21,8 @@
 // 사용자가 고른 적 없는 자리에 STOP_MARKET이 걸리고, 100배에서 그 자리는
 // 청산선 근처다. 그래서 값(`stop_loss`)이 아니라 **정책**을 먼저 본다.
 
+import { hasStopOrderId } from './stopLedger';
+
 export type StopReattachCode =
   /** 걸어도 된다 */
   | 'ATTACH'
@@ -28,6 +30,11 @@ export type StopReattachCode =
   | 'REDUCE_ONLY'
   /** 이미 걸려 있다 */
   | 'ALREADY_ATTACHED'
+  /**
+   * 장부 칸에 무언가 적혀 있지만 **번호가 아니다**(`"undefined"`·`"null"`·
+   * `"0"`·공백). 걸렸는지 모른다 — 걸지도, 걸렸다고 적지도 않는다 (#1089)
+   */
+  | 'STOP_ID_UNREADABLE'
   /** 고정 손절을 쓰지 않는 프로필의 주문이다 */
   | 'NO_FIXED_SL'
   /** 계획에 손절가가 없다 — 없는 값을 지어내지 않는다 */
@@ -65,10 +72,24 @@ export function stopReattachVerdict(o: {
     ({ attach: false, code, note, stopPrice: null });
 
   if (o?.reduce_only) return no('REDUCE_ONLY');
-  if (o?.sl_order_id) return no('ALREADY_ATTACHED');
+  // **번호가 있는가는 정본 `hasStopOrderId` 하나로 묻는다.** 예전에는
+  // truthy 여부만 봤다 — `String(undefined)`로 저장된 `"undefined"` 글자도
+  // truthy라 **확인하지 않은 손절이 「이미 걸림」으로 조용히** 넘어갔다.
+  if (hasStopOrderId(o?.sl_order_id)) return no('ALREADY_ATTACHED');
 
   if (String(o?.stop_policy || '') === 'NO_FIXED_SL') {
     return no('NO_FIXED_SL', '손절 복구 안 함 — 고정 손절을 쓰지 않는 프로필의 주문입니다');
+  }
+
+  // 칸이 비어 있지 않은데 번호가 아니다. 예전에 「이미 걸림」으로 넘기던
+  // **바로 그 줄들만** 여기 온다 — 그래서 새로 나가는 주문은 0건이다.
+  // 보내지 않는 이유: 그 글자는 거래소에 손절이 실제로 걸렸는데 번호만
+  // 못 받은 자리일 수 있다(#1089, Binance Algo 응답). 그 위에 다시 걸면
+  // 손절이 둘이 된다. 대신 **확인하지 못했다는 사실**을 남긴다.
+  if (o?.sl_order_id) {
+    return no('STOP_ID_UNREADABLE',
+      `손절 복구 확인 불가 — 장부의 손절 번호가 번호가 아닙니다 (${String(o.sl_order_id).trim().slice(0, 16) || '공백'})`
+      + ' · 손절이 거래소에 걸렸는지 확인하지 않았습니다 · 새 손절을 보내지 않았습니다');
   }
 
   const stop = Number(o?.stop_loss);
