@@ -166,6 +166,8 @@ test('readAuditLogsResponse: 실패 응답을 빈 목록으로 바꾸지 않는�
     [true, { logs: 'x' }],
     [true, null],
     [false, { logs: [] }],     // 상태가 실패면 몸통에 무엇이 있든 실패다
+    [true, { ok: false, logs: [], message: '감사 로그 조회 실패' }],
+    [true, { ok: false, logs: [ROW] }], // HTTP 200도 명시한 실패를 덮지 않는다
   ]) {
     const r = readAuditLogsResponse(ok, body);
     assert.equal(r.ok, false, JSON.stringify([ok, body]));

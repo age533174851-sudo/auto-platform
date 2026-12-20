@@ -20,7 +20,7 @@ export type AuditLogsRead =
  */
 export function readAuditLogsResponse(httpOk: boolean, body: unknown): AuditLogsRead {
   const b = (body && typeof body === 'object') ? body as Record<string, unknown> : null;
-  if (httpOk && b && Array.isArray(b.logs)) return { ok: true, logs: b.logs };
+  if (httpOk && b && b.ok !== false && Array.isArray(b.logs)) return { ok: true, logs: b.logs };
   const said = b && typeof b.message === 'string' && b.message.trim()
     ? b.message
     : b && typeof b.error === 'string' && b.error.trim() ? b.error : '';
