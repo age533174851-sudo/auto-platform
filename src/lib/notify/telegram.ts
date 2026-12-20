@@ -17,7 +17,11 @@ export async function sendTelegram(text: string, opts?: { buttons?: TgButton[][]
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(5000),
     });
-    if (!r.ok) { const e = await r.json().catch(() => ({})); return { ok: false, error: e?.description || `HTTP ${r.status}` }; }
+    const res = await r.json().catch(() => null);
+    // HTTP 수신만으로 Telegram 접수를 확정하지 않는다 — 200 + {"ok":false} 는 거절이다.
+    if (!r.ok || (res as any)?.ok !== true) {
+      return { ok: false, error: (res as any)?.description || (r.ok ? 'telegram_unconfirmed' : `HTTP ${r.status}`) };
+    }
     return { ok: true };
   } catch (e: any) { return { ok: false, error: e?.message || 'telegram_error' }; }
 }
