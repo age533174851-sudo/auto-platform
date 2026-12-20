@@ -28,7 +28,7 @@ export async function sendTelegram(text: string, opts?: { buttons?: TgButton[][]
 
 const APP_URL = process.env.NEXT_PUBLIC_APP_URL || 'https://auto-platform-zeta.vercel.app';
 
-// 매수 완료 카드 — 수익률 + [일시정지][전량청산][웹열기] 버튼
+// PAPER 웹훅의 신호 기록 카드 — paper_logged는 체결 영수증이 아니다.
 export function entryCard(p: { symbol: string; side: string; price: number; amount: number; leverage?: number; mode: string; pnlPct?: number; connectionId?: string }): { text: string; buttons: TgButton[][] } {
   const sideKr = /sell|short|숏/i.test(p.side) ? '매도' : '매수';
   // **여기 들어오는 값은 외부가 보낸 본문이다.**
@@ -46,14 +46,15 @@ export function entryCard(p: { symbol: string; side: string; price: number; amou
   const amount = positionAmountOrNull(p.amount);
   const pnlPct = positionAmountOrNull(p.pnlPct);
   const pnlLine = pnlPct != null
-    ? `\n수익률: <b>${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%</b>`
-    : p.pnlPct != null ? '\n수익률: <b>확인 불가</b>' : '';
+    ? `\n입력 수익률: <b>${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%</b>`
+    : p.pnlPct != null ? '\n입력 수익률: <b>확인 불가</b>' : '';
   const text =
-    `🟢 <b>${sideKr} 완료</b> [${p.mode}]\n` +
+    `📝 <b>${sideKr} 신호 기록</b> [${p.mode}]\n` +
+    `체결·포지션 생성 미확인\n` +
     `━━━━━━━━━━━━━\n` +
     `종목: <b>${p.symbol}</b>${p.leverage ? ` · ${p.leverage}x` : ''}\n` +
-    `체결가: ${price != null ? price.toLocaleString() : '확인 불가'}\n` +
-    `금액: ${amount != null ? `${amount.toLocaleString()}원` : '확인 불가'}${pnlLine}\n` +
+    `입력가: ${price != null ? price.toLocaleString() : '확인 불가'}\n` +
+    `입력 금액: ${amount != null ? `${amount.toLocaleString()}원` : '확인 불가'}${pnlLine}\n` +
     `━━━━━━━━━━━━━`;
   const cid = p.connectionId || '';
   const buttons: TgButton[][] = [[

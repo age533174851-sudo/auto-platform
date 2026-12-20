@@ -86,7 +86,9 @@ for (const [label, pnlPct] of [
   test(`pnlPct 가 ${label} 여도 카드를 만든다`, () => {
     let card;
     assert.doesNotThrow(() => { card = fromBody({ ...BASE, pnlPct }); });
-    assert.match(card.text, /매수 완료/);
+    assert.match(card.text, /매수 신호 기록/);
+    assert.doesNotMatch(card.text, /(?:매수|매도) 완료/);
+    assert.match(card.text, /체결·포지션 생성 미확인/);
     assert.equal(card.buttons.length, 2, '버튼도 그대로 붙는다');
   });
 }
@@ -95,7 +97,7 @@ test('읽을 수 있는 숫자 문자열은 살려서 적는다 — 전에는 �
   // `positionAmountOrNull` 의 계약: 십진 문자열은 읽는다. 그래서 TradingView 가
   // `"pnlPct": "5.2"` 로 보내도 **카드가 사라지지 않고 올바른 값이 적힌다.**
   assert.equal(field(fromBody({ ...BASE, pnlPct: '5.2' }).text, /수익률: <b>(.*)<\/b>/), '+5.20%');
-  assert.equal(field(fromBody({ ...BASE, price: '50000' }).text, /체결가: (.*)/), (50000).toLocaleString());
+  assert.equal(field(fromBody({ ...BASE, price: '50000' }).text, /입력가: (.*)/), (50000).toLocaleString());
 });
 
 test('정말 못 읽는 pnlPct 는 「확인 불가」로 적는다 — 0% 로 적지 않는다', () => {
@@ -119,27 +121,27 @@ test('정상 pnlPct 는 그대로 적는다 (기존 동작)', () => {
 test('체결가가 수가 아니면 「확인 불가」 — "abc" 를 그대로 적지 않는다', () => {
   for (const price of ['abc', true, {}, []]) {
     const t = fromBody({ ...BASE, price }).text;
-    assert.equal(field(t, /체결가: (.*)/), '확인 불가', `price=${JSON.stringify(price)}`);
+    assert.equal(field(t, /입력가: (.*)/), '확인 불가', `price=${JSON.stringify(price)}`);
   }
 });
 
 test('금액이 수가 아니면 「확인 불가」 — [object Object] 를 적지 않는다', () => {
   const t = fromBody({ ...BASE, amount: {} }).text;
-  assert.equal(field(t, /금액: (.*)/), '확인 불가');
+  assert.equal(field(t, /입력 금액: (.*)/), '확인 불가');
   assert.doesNotMatch(t, /\[object Object\]/);
 });
 
 test('정상 체결가·금액은 그대로 적는다 (기존 동작)', () => {
   const t = fromBody({ ...BASE }).text;
-  assert.equal(field(t, /체결가: (.*)/), (50000).toLocaleString());
-  assert.equal(field(t, /금액: (.*)/), `${(100000).toLocaleString()}원`);
+  assert.equal(field(t, /입력가: (.*)/), (50000).toLocaleString());
+  assert.equal(field(t, /입력 금액: (.*)/), `${(100000).toLocaleString()}원`);
 });
 
 test('본문이 값을 안 보내면 라우트가 0 을 넣으므로 0 으로 적는다 (기존 동작)', () => {
   // `body.price || 0` 은 라우트의 선택이다 — 이 시험은 그 선택을 고정한다.
   const t = fromBody({ symbol: 'BTCUSDT' }).text;
-  assert.equal(field(t, /체결가: (.*)/), '0');
-  assert.equal(field(t, /금액: (.*)/), '0원');
+  assert.equal(field(t, /입력가: (.*)/), '0');
+  assert.equal(field(t, /입력 금액: (.*)/), '0원');
 });
 
 test('판정은 저장소 정본 하나를 쓴다 — 사본이 없다', () => {
