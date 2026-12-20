@@ -230,17 +230,52 @@ export async function POST(req: NextRequest) {
   }
 
   // ── Kill switch (admin only) ──────────────────────────────
+  //
+  // **긴급 정지 기록은 살아남아야 한다.**
+  //
+  // `activateKillSwitch`/`deactivateKillSwitch`는 `logAudit`만 부른다. 그
+  // 장부는 `src/lib/safety/index.ts`의 **모듈 수준 배열**이라 Vercel
+  // 서버리스에서는 인스턴스마다 따로고 콜드 스타트마다 사라진다 —
+  // `auditStore.ts`가 머리말에 적어 둔 그대로다:
+  //
+  //   "사고가 나서 원인을 찾을 때쯤이면 그 기록은 이미 없다."
+  //
+  // 그래서 `audit_events`를 읽는 **관리자 감사 화면은 긴급 정지를 한 번도
+  // 보여 주지 못한다.** 형제 경로인 `/api/risk/kill-switch/trigger`는 같은
+  // 일을 하면서 `recordAudit`으로 DB에도 남긴다 — 같은 판단이 두 곳에
+  // 있는데 한쪽만 영구 기록을 했다 (`CLAUDE.md`의 고장 ②).
+  //
+  // `recordAudit`은 던지지 않고 기다리지도 않는다(fire-and-forget). 그리고
+  // 메모리 장부에도 같이 남기므로, 화면이 방금 한 일을 바로 보여 주는
+  // 경로는 그대로다 — 둘 중 하나를 고르는 것이 아니라 **둘 다 남긴다.**
+  const persistAudit = async (auditAction: string, detail: Record<string, unknown>) => {
+    try {
+      const [{ getSupabaseAdmin }, { recordAudit }] = await Promise.all([
+        import('@/lib/supabase/admin'),
+        import('@/lib/safety/auditStore'),
+      ]);
+      recordAudit(getSupabaseAdmin(), {
+        userId: uid, action: auditAction, resource: 'system', detail, result: 'success',
+      });
+    } catch {
+      // 기록이 안 됐다고 긴급 정지 자체가 실패하면 안 된다. 삼킨다.
+    }
+  };
+
   if (action === 'kill-switch-on') {
     if (!isAdmin(req)) return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
     const { reason } = body;
     if (!reason) return NextResponse.json({ error: 'reason required' }, { status: 400 });
     activateKillSwitch(reason, uid);
+    await persistAudit('GLOBAL_KILL_SWITCH_ON', { reason: String(reason).slice(0, 300) });
     return NextResponse.json({ ok: true, state: getKillSwitchState() });
   }
 
   if (action === 'kill-switch-off') {
     if (!isAdmin(req)) return NextResponse.json({ error: 'Unauthorized' }, { status: 403 });
+    const prev = getKillSwitchState();
     deactivateKillSwitch(uid);
+    await persistAudit('GLOBAL_KILL_SWITCH_OFF', { prevReason: prev?.reason ?? null });
     return NextResponse.json({ ok: true, state: getKillSwitchState() });
   }
 
