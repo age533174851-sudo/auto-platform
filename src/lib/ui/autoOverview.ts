@@ -72,6 +72,7 @@ export const ENV_LABEL: Record<RunEnv, string> = {
 /** 화면이 색으로 옮길 의미. 이 파일은 색을 모른다 — **정의는 display.ts 하나뿐이다** */
 export type { Tone } from './display';
 import type { Tone } from './display';
+import { numOrNull } from './display';
 
 export const ENV_TONE: Record<RunEnv, Tone> = {
   MOCK: 'muted', TESTNET: 'warn', LIVE: 'live',
@@ -636,7 +637,10 @@ const evalStr = (v: unknown): string | null => {
 
 /** 시각은 **유한한 epoch으로 파싱될 때만** 쓴다. `Date.parse` 실패는 후보에서 뺀다 */
 const evalAtMs = (v: unknown): number | null => {
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'number') {
+    const atMs = new Date(v).getTime();
+    return Number.isFinite(atMs) ? atMs : null;
+  }
   if (typeof v !== 'string') return null;
   const n = Date.parse(v);
   return Number.isFinite(n) ? n : null;
@@ -677,7 +681,8 @@ export function paperEvalViewOf(bots: unknown): PaperEvalView {
     //    자리에 남는 것을 실제로 재현했다.
     if (atMs == null) { untimedEvals++; continue; }
     if (best == null || atMs > best.atMs) {
-      best = { atMs, at: String(row.at), code: evalStr(row.code), message: evalStr(row.message) };
+      best = { atMs, at: typeof row.at === 'number' ? new Date(atMs).toISOString() : String(row.at),
+        code: evalStr(row.code), message: evalStr(row.message) };
     }
   }
 
@@ -699,4 +704,23 @@ export function paperEvalViewOf(bots: unknown): PaperEvalView {
   }
   // 여기까지 와서야 "없다"가 사실이다.
   return { kind: 'NONE', pick: null, ...counts, note: '완료된 평가 기록 없음' };
+}
+
+// ── 모의 개요 카드의 금액 ─────────────────────────────────────
+
+const PAPER_AMOUNT_FMT = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 2 });
+
+/**
+ * **「기본 모의 계좌」 카드의 가상 잔고·누적 실현 손익 한 칸.**
+ *
+ * 예전 카드는 `Number(raw)`로 읽었다. `Number`는 공백·빈 배열·`false`를
+ * **0**으로, 진법 글자·한 칸 배열·`true`를 **수로** 돌려준다(실측:
+ * `' '` → "0 USDT", `'0x32'` → "50 USDT", `true` → "1 USDT"). 못 읽은
+ * 잔고가 「0 USDT」로 적히면 계좌가 비었다는 사실 주장이 된다.
+ *
+ * 읽기는 정본 `numOrNull` 하나다. 못 읽으면 `확인 불가`.
+ */
+export function paperAmountText(raw: unknown): string {
+  const n = numOrNull(raw);
+  return n == null ? '확인 불가' : `${PAPER_AMOUNT_FMT.format(n)} USDT`;
 }

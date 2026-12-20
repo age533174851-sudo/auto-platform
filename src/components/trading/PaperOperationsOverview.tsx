@@ -5,7 +5,7 @@ import { Activity, ArrowUpRight, Coins, TrendingUp, Wallet } from 'lucide-react'
 import { T } from '@/lib/constants';
 import { watchAuthToken } from '@/lib/auth/authToken';
 import { refreshCleared, refreshFailed, refreshOk, refreshStart, type RefreshState } from '@/lib/ui/refreshState';
-import { paperEvalViewOf } from '@/lib/ui/autoOverview';
+import { paperAmountText, paperEvalViewOf } from '@/lib/ui/autoOverview';
 
 interface Overview {
   account: { balance: number | string | null; total_pnl: number | string | null } | null;
@@ -20,14 +20,8 @@ interface Overview {
   positions: { symbol: string; side: string; opened_at: string }[];
 }
 
-const currency = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 2 });
 const clock = new Intl.DateTimeFormat('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit',
   minute: '2-digit', timeZone: 'Asia/Seoul', hour12: false });
-
-function amount(raw: number | string | null | undefined) {
-  if (raw == null || raw === '' || !Number.isFinite(Number(raw))) return '확인 불가';
-  return `${currency.format(Number(raw))} USDT`;
-}
 
 function time(raw: string | undefined) {
   const at = raw == null ? NaN : Date.parse(raw);
@@ -107,9 +101,9 @@ export function PaperOperationsOverview({ recentOnly = false, onOpenPaper }: {
       <dl style={{ display: 'grid', gap: 7, margin: 0,
         gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 8rem), 1fr))' }}>
         {!recentOnly && <>
-          <Metric label="가상 잔고" icon={<Wallet size={14} aria-hidden="true" />} value={amount(data.account?.balance)}
+          <Metric label="가상 잔고" icon={<Wallet size={14} aria-hidden="true" />} value={paperAmountText(data.account?.balance)}
             detail={!data.account ? '시작한 기본 계좌 없음' : null} />
-          <Metric label="누적 실현 손익" icon={<TrendingUp size={14} aria-hidden="true" />} value={amount(data.account?.total_pnl)} />
+          <Metric label="누적 실현 손익" icon={<TrendingUp size={14} aria-hidden="true" />} value={paperAmountText(data.account?.total_pnl)} />
           <Metric label="모의 엔진" icon={<Activity size={14} aria-hidden="true" />}
             value={data.runner?.headline ?? '상태 미확인'}
             detail={evalDetail} />
