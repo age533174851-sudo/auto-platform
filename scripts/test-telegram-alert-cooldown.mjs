@@ -72,10 +72,14 @@ async function withStub(opts, fn) {
     process.env.TELEGRAM_SYSTEM_CHAT_ID = 'probe-chat';
   }
   const tries = [];
+  // **진짜 Response 처럼 `json()` 을 준다.** `alert()` 는 이제 HTTP 상태만이
+  // 아니라 Telegram 본문의 `ok:true` 까지 확인한다 — 200 {"ok":false} 거절을
+  // 성공으로 적고 쿨다운까지 걸던 것을 막기 위해서다. 이 스텁의 `ok` 는
+  // 「접수됐다」는 뜻이므로 상태와 본문 양쪽에 같은 값을 싣는다.
   globalThis.fetch = async (u) => {
     tries.push(String(u).replace(/bot[^/]*/, 'bot<redacted>'));
     if (throws) throw new Error('network down');
-    return { ok };
+    return { ok, json: async () => ({ ok }) };
   };
   try {
     return await fn(tries);
@@ -186,9 +190,10 @@ for (const outcome of ['success', 'failure', 'throw']) {
         if (calls === 1) {
           await pending;
           if (outcome === 'throw') throw new Error('network down');
-          return { ok: outcome === 'success' };
+          const accepted = outcome === 'success';
+          return { ok: accepted, json: async () => ({ ok: accepted }) };
         }
-        return { ok: true };
+        return { ok: true, json: async () => ({ ok: true }) };
       };
       const first = tg.alert('money', 'critical', '동시 발송');
       let during;
