@@ -18,10 +18,12 @@
 //
 // 실행기(`executeOrder`)와 대조(`reconcilePendingOrders`) 자체는 거래소
 // 모듈을 `await import('@/…')`로 불러서 이 러너(CommonJS, 경로 별칭 없음)
-// 안에서는 돌 수 없다. 그래서 **그 두 함수가 실제로 쓰는 판정 함수들을
-// 같은 순서로 이어 붙여** 돌린다. 판정이 하나라도 뒤집히면 여기가 빨개진다.
+// 안에서는 돌 수 없었다. 앞의 시나리오는 **그 두 함수가 실제로 쓰는
+// 판정 함수들을 같은 순서로 이어 붙여** 돌린다. 마지막 HTTP 회귀는
+// 공용 netTest 체인에서 실제 futuresPlaceOrder → fapiSigned까지 실행한다.
 import { test, eq, assert } from '../../test/harness';
-import { unknownResultVerdict, reconcileDecision } from '../exchanges/futuresExec';
+import { netTest, withFetch } from '../../test/netStub';
+import { unknownResultVerdict, reconcileDecision, futuresPlaceOrder, __clearPositionModeCache } from '../exchanges/futuresExec';
 import { resolveUnknown, resolveAcked, REFLECT_GRACE_MS } from './unknownResolver';
 import { ledgerStatusOf, ledgerStatusOfBinance, withFillEvidence } from './reconcileLedgerStatus';
 import { RECONCILE_TARGET_STATUSES, RECONCILE_QUERY_STATUSES } from './pendingReconcile';
@@ -387,8 +389,8 @@ export function runFailureRecoveryTests() {
 
   // ── 바이낸스 5xx 본문에 code가 있으면 HTTP 상태가 사라진다 ──
   //
-  //   binanceFutures.ts의 오류 문구는 본문에 msg가 있으면
-  //   `[${code}] ${msg}`만 남기고 **HTTP 상태를 버린다.** 그래서 바이낸스
+  //   기존 binanceFutures.ts의 오류 문구는 본문에 msg가 있으면
+  //   `[${code}] ${msg}`만 남기고 **HTTP 상태를 버렸다.** 그래서 바이낸스
   //   5xx가 `{code:-1000, msg}`를 실어 오면 5xx 규칙(`HTTP 503` → 모름)은
   //   닿지 않고 `[-1000] …`이 "거절 모양"으로 읽혔다 → REJECTED → 재시도.
   //   바이낸스 공식 문서: 5XX는 "execution status is UNKNOWN and could have
@@ -417,7 +419,7 @@ export function runFailureRecoveryTests() {
   });
 
   test('★ 503 + [-1000]을 받은 주문은 대조 전까지 다시 보내지 않는다', () => {
-    // futuresPlaceOrder가 실제로 받는 문구 그대로다 (binanceFutures.ts의 `[code] msg`).
+    // HTTP 상태가 없던 기존 `[code] msg` 기록도 계속 보수적으로 읽는다.
     const v = unknownResultVerdict('[-1000] An unknown error occured while processing the request.');
     eq(v.unknown, true, 'REJECTED로 읽히면 재시도가 열린다');
     // 대조 조회가 실패하면 여전히 다시 보내지 않는다.
@@ -425,4 +427,70 @@ export function runFailureRecoveryTests() {
     // 이미 나가 있었으면 다시 보내지 않는다 — 5xx 뒤 실제로 접수된 경우.
     eq(reconcileDecision({ ok: true, found: true }).mayResend, false);
   });
+
+  test('★ 미확정 HTTP 상태는 본문 거절 코드·미전송 문구보다 우선한다', () => {
+    for (const http of [408, 425, 429, 500, 502, 503, 504]) {
+      for (const body of ['[-2019] Margin is insufficient.', '[-1111] Precision error', '최소 수량 미달']) {
+        const verdict = unknownResultVerdict(`${body} HTTP ${http}`);
+        eq(verdict.unknown, true, `${http}: ${body}`);
+        eq(verdict.evidence, 'AMBIGUOUS_STATUS');
+      }
+    }
+    eq(unknownResultVerdict('[-2019] Margin is insufficient. HTTP 400').unknown, false);
+    eq(unknownResultVerdict('최소 수량 미달').evidence, 'NOT_SENT');
+  });
+
+  // Use the shared serial fetch chain: ordinary async test() would race the
+  // Gate transport fixtures registered by other files. All responses below
+  // are synthetic; no credentials, account state or exchange order is read.
+  for (const fixture of [
+    { http: 503, code: -2019, msg: 'Margin is insufficient.', expected: 'UNKNOWN' },
+    { http: 502, code: -1111, msg: 'Precision error', expected: 'UNKNOWN' },
+    { http: 504, code: -4164, msg: 'Notional too small', expected: 'UNKNOWN' },
+    { http: 408, code: -2019, msg: 'Margin is insufficient.', expected: 'UNKNOWN' },
+    { http: 425, code: -2019, msg: 'Margin is insufficient.', expected: 'UNKNOWN' },
+    { http: 429, code: -2019, msg: 'Margin is insufficient.', expected: 'UNKNOWN' },
+    { http: 503, code: -2019, msg: '최소 수량 미달', expected: 'UNKNOWN' },
+    { http: 400, code: -2019, msg: 'Margin is insufficient.', expected: 'REJECTED' },
+    { http: 400, code: -1000, msg: 'Internal error', expected: 'UNKNOWN' },
+  ]) {
+    netTest(`★ 실제 Binance 전송 오류 HTTP ${fixture.http}/${fixture.code}/${fixture.msg} → ${fixture.expected}`, async () => {
+      __clearPositionModeCache();
+      let posts = 0;
+      try {
+        await withFetch((raw, init) => {
+          const url = new URL(raw);
+          assert(url.hostname === 'demo-fapi.binance.com', 'unexpected fixture host');
+          if (url.pathname === '/fapi/v1/positionSide/dual') return { body: { dualSidePosition: false } };
+          if (url.pathname === '/fapi/v1/exchangeInfo') return { body: { symbols: [{ symbol: 'BTCUSDT', filters: [
+            { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '100' },
+            { filterType: 'MARKET_LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '100' },
+            { filterType: 'MIN_NOTIONAL', notional: '5' },
+            { filterType: 'PRICE_FILTER', tickSize: '0.1' },
+          ] }] } };
+          if (url.pathname === '/fapi/v1/premiumIndex') return { body: { symbol: 'BTCUSDT', markPrice: '63000', time: Date.now() } };
+          if (url.pathname === '/fapi/v1/ticker/price') return { body: { symbol: 'BTCUSDT', price: '63000' } };
+          if (url.pathname === '/fapi/v1/order' && init.method === 'POST') {
+            posts++;
+            eq(url.searchParams.get('newClientOrderId'), 'fixture-http-unknown');
+            return { status: fixture.http, body: { code: fixture.code, msg: fixture.msg } };
+          }
+          throw new Error('UNEXPECTED_FIXTURE_PATH ' + url.pathname);
+        }, async () => {
+          const result = await futuresPlaceOrder({ exchange: 'binance', key: 'synthetic-only', secret: 'synthetic-only', testnet: true },
+            { symbol: 'BTCUSDT', side: 'BUY', type: 'MARKET', quantity: 0.05, clientOrderId: 'fixture-http-unknown' });
+          eq(posts, 1, 'one fake POST only; never resend an ambiguous response');
+          eq(result.status, fixture.expected);
+          eq(result.ok, false);
+          eq(result.filledQty, null);
+          eq(result.orderId, null);
+          eq(result.clientOrderId, 'fixture-http-unknown');
+          assert(result.error?.includes(`HTTP ${fixture.http}`), 'HTTP status was lost');
+          assert(result.error?.includes(`[${fixture.code}]`), 'original body code was lost');
+          eq(reconcileDecision({ ok: false, found: false }).mayResend, false);
+          eq(reconcileDecision({ ok: true, found: true }).mayResend, false);
+        });
+      } finally { __clearPositionModeCache(); }
+    });
+  }
 }

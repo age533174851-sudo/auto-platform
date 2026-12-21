@@ -12,7 +12,7 @@
 // 실제 라우트 핸들러 + 가짜 Supabase. 실제 DB·키·외부 호출 없음.
 import { test, eq, assert } from '../harness';
 
-type Fail = { keys?: boolean; usage?: boolean; upsert?: boolean; del?: boolean };
+type Fail = { keys?: boolean; usage?: boolean; upsert?: boolean; del?: boolean; usageRows?: any[] };
 
 const FAKE_UID = '00000000-0000-4000-8000-0000000000a1';
 const FAKE_KEY = 'sk-' + 'x'.repeat(40);   // 형식만 맞춘 가짜 값
@@ -47,7 +47,9 @@ export async function runAiKeysRouteIntegrationTests(): Promise<void> {
           eq() { return q; },
           then(res: any, rej: any) {
             const bad = table === 'ai_keys' ? fail.keys : fail.usage;
-            return Promise.resolve(bad ? { data: null, error: err } : { data: [], error: null })
+            // `usageRows` 를 주면 그 줄들이 오늘 사용 기록이 된다 (깨진 칸 시험용)
+            const rows = table === 'ai_usage' && fail.usageRows ? fail.usageRows : [];
+            return Promise.resolve(bad ? { data: null, error: err } : { data: rows, error: null })
               .then(res, rej);
           },
           upsert() {
@@ -145,5 +147,43 @@ export async function runAiKeysRouteIntegrationTests(): Promise<void> {
     eq(r.status, 200, '200');
     eq(r.body.ok, true, 'ok:true');
     assert(Array.isArray(r.body.keys) && r.body.keys.length === 0, '키 0개 — 읽어서 확인한 0이다');
+  });
+
+  // ── GET: 줄은 읽혔는데 **칸**을 못 읽은 경우 ──
+  //
+  // 조회 자체가 실패하는 경로는 이미 막혀 있었다. 막히지 않은 것은
+  // `credits` 칸 하나가 깨진 경우다 — `Number(null) === 0` 이라 그 줄이
+  // "안 썼다"로 더해지고, 화면의 「오늘 사용 n · 잔여 m」이 실제보다
+  // 적게·많게 그려진다. 못 읽은 것은 0 이 아니다.
+  test('★ ai/keys GET: 깨진 credits 칸을 "0 사용"으로 세지 않는다', async () => {
+    for (const bad of [null, undefined, '', 'abc', {}, [], true, NaN]) {
+      const r = await call('GET', { usageRows: [{ credits: 3, used_own_key: false, cache_hit: false },
+                                                { credits: bad, used_own_key: false, cache_hit: false }] });
+      eq(r.body.ok, false, `${JSON.stringify(bad)} 를 숫자로 셌다`);
+      eq(r.status, 503, '503');
+      eq(r.body.usage, undefined, '지어낸 사용량을 싣지 않는다');
+    }
+  });
+
+  test('ai/keys GET: 읽을 수 있는 줄은 그대로 더한다', async () => {
+    const r = await call('GET', { usageRows: [
+      { credits: 3, used_own_key: false, cache_hit: false },
+      { credits: '2', used_own_key: false, cache_hit: true },
+      { credits: 0, used_own_key: false, cache_hit: true },
+    ] });
+    eq(r.status, 200, '200');
+    eq(r.body.usage.creditsUsed, 5, '3 + 2 + 0');
+    eq(r.body.usage.cacheHits, 2);
+    eq(r.body.usage.callCount, 3);
+  });
+
+  test('★ ai/keys GET: 개인 키로 쓴 줄의 깨진 칸은 플랫폼 합계를 막지 않는다', async () => {
+    // 플랫폼 크레딧에 더하지 않는 줄이므로 그 칸을 못 읽어도 합계는 안다.
+    const r = await call('GET', { usageRows: [
+      { credits: 1, used_own_key: false, cache_hit: false },
+      { credits: 'abc', used_own_key: true, cache_hit: false },
+    ] });
+    eq(r.status, 200, '200');
+    eq(r.body.usage.creditsUsed, 1);
   });
 }

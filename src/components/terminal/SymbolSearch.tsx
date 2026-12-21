@@ -14,6 +14,8 @@
 //  - 즐겨찾기는 사용자별로 저장한다. 매번 찾게 하면 검색이 무용지물이다.
 //  - 검색은 입력 즉시 거르되 네트워크를 다시 부르지 않는다. 한 번 받은
 //    목록 안에서 거른다 — 타이핑마다 요청하면 레이트리밋에 걸린다.
+import { numOrNull } from '@/lib/ui/display';
+
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { C, FS, NUM, fmtPrice, pnlColor, tabStyle } from './theme';
 import type { TerminalSymbol } from './TerminalContext';
@@ -101,10 +103,16 @@ export async function fetchMarkets(): Promise<MarketRow[]> {
     .sort((a, b) => (b.volumeUsd ?? 0) - (a.volumeUsd ?? 0));
 }
 
-function numOrNull(v: any): number | null {
-  const n = parseFloat(v);
-  return Number.isFinite(n) ? n : null;
-}
+// 수 읽기는 **정본 하나**를 쓴다 (`@/lib/ui/display` 의 `numOrNull`).
+// 예전 이 자리에는 `parseFloat(v)` 사본이 있었고, 같은 값을 화면 두 곳이
+// 다르게 적었다 — main 9568d19a 에서 나란히 돌려 잰 값:
+//
+//   `'0x32'`  → 이 사본 **0**  · display 사본 50  (둘 다 틀렸다)
+//   `'99abc'` → 이 사본 **99** · display 사본 null
+//   `' '`     → 이 사본 null   · display 사본 0
+//
+// 판정을 베끼지 않는다 — `CLAUDE.md` 의 "로직을 복제하지 말고 같은 파일을
+// 컴파일해서 쓴다".
 
 type Filter = '즐겨찾기' | '전체';
 

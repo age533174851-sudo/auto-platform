@@ -17,6 +17,27 @@ const mm = (code: any, severity: any = 'critical', extra: Partial<Mismatch> = {}
 
 export function runMismatchRecoveryTests() {
   console.log('[불일치 복구 — 지우는 것은 확인을 받는다]');
+  test('스냅샷이 모호하면 신규 주문만 막고 자동 들여오기·보호 변경을 만들지 않는다', () => {
+    const p=recoveryPlan([mm('POSITION_SNAPSHOT_AMBIGUOUS')]);
+    eq(p.blocksNewOrders,true);eq(p.autoSteps.length,0);eq(p.destructiveSteps.length,0);
+    eq(p.steps[0].authority,'UNKNOWN');eq(p.steps[0].action,'MANUAL_ONLY');
+    assert(p.steps[0].why.includes('재조회'));
+  });
+  test('같은 종목의 모호함을 다른 불일치의 자동 복구로 우회하지 않는다', () => {
+    const p=recoveryPlan([mm('POSITION_SNAPSHOT_AMBIGUOUS'),
+      mm('PROTECTIVE_ORDER_MISSING'),mm('POSITION_MISSING_IN_APP'),mm('POSITION_QTY_DIFFERS','warn')]);
+    eq(p.autoSteps.length,0);assert(p.steps.every(s=>!s.safeToAutomate));
+  });
+  test('모호함은 같은 종목 표기만 묶고 다른 종목의 보호 복구를 막지 않는다', () => {
+    const p=recoveryPlan([mm('POSITION_SNAPSHOT_AMBIGUOUS','critical',{symbol:'BTC/USDT'}),
+      mm('PROTECTIVE_ORDER_MISSING'),mm('PROTECTIVE_ORDER_MISSING','critical',{symbol:'ETHUSDT'})]);
+    eq(p.autoSteps.length,1);eq(p.autoSteps[0].symbol,'ETHUSDT');
+  });
+  test('Claude #6: 모호한 항목의 종목이 없으면 특정 종목을 추정해 자동 복구하지 않는다', () => {
+    const p=recoveryPlan([mm('POSITION_SNAPSHOT_AMBIGUOUS','critical',{symbol:undefined}),
+      mm('PROTECTIVE_ORDER_MISSING','critical',{symbol:'ETHUSDT'}),mm('BALANCE_DIFFERS','info',{symbol:undefined})]);
+    eq(p.autoSteps.length,0);eq(p.blocksNewOrders,true);
+  });
 
   test('앱에만 있는 포지션은 자동으로 안 지운다', () => {
     // 정말 닫힌 것일 수도 있지만, 조회가 그 심볼을 못 봤을 수도 있다.

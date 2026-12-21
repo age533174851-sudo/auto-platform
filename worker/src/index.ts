@@ -748,6 +748,62 @@ async function pollSmokeTests(): Promise<void> {
 // **다음 회차를 열어도 되는지는 서버가 판정한다.** 직전 회차가 PASS이고
 // 포지션 0 · 잔여 보호주문 0이 증명됐을 때만 열린다 — 그 판정을 워커에도
 // 한 벌 두면 둘이 갈리고, 그때 정리 안 된 계좌 위로 다음 회차가 열린다.
+// ── 잔여 노출의 두 번째 관측을 이 워커가 보낸다 ──────────────────
+//
+// **사람이 화면을 10분 열어 둘 필요를 없앤다.**
+//
+// 레거시 노출 사후 확인은 간격을 둔 관측 두 번이 필요하다. 첫 번째는
+// 사용자의 명령이고(화면의 `잔여 노출 확인` 버튼), 두 번째는 자동이어야
+// 한다. 그런데 그 자동이 **브라우저에만** 배선돼 있었다 —
+// `SmokeExposureRecovery.tsx` 가 `planAutoAttest` 를 부르는 유일한
+// 곳이었다. 그래서 화면을 닫으면 차단이 풀리지 않고, 첫 관측은 6시간 뒤
+// 만료되므로 다음 날 열면 처음부터였다. 테스트넷 실주문 검증이
+// 2026-08-15 부터 그 모양으로 멈춰 있었다.
+//
+// **판정은 여기에 두지 않는다.** 어느 줄이 지금 차례인지는 서버의
+// `planWorkerAttest` 가 정한다(화면과 같은 `planAutoAttest` 를 쓰고, 거기에
+// 워커만의 거절을 한 겹 더 얹는다 — 만료된 첫 관측에 쏘면 그것이 새 첫
+// 관측이 되고, 사용자가 시키지 않은 거래소 조회가 된다).
+//
+// 여기서는 **깨우기만** 한다.
+let lastAttestMs: number | null = null;
+async function pollSmokeAttest(): Promise<void> {
+  if (!APP_URL || !APP_ADMIN_SECRET) return;   // 위에서 이미 한 번 경고했다
+
+  const nowMs = Date.now();
+  if (!shouldPollNow(lastAttestMs, nowMs, POLL_INTERVAL_MS)) return;
+  lastAttestMs = nowMs;
+
+  try {
+    const r = await fetch(`${APP_URL}/api/autotrade/smoke-test/attest-continue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-admin-secret': APP_ADMIN_SECRET },
+      body: JSON.stringify({}),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const j: any = await r.json().catch(() => null);
+    // 아직 배포되지 않은 환경에서는 404 다. 그건 오류가 아니라 '아직'이다.
+    if (r.status === 404) return;
+    if (!r.ok || j?.ok !== true) {
+      console.error(`[smoke] 노출 두 번째 관측 실패 — ${r.status} ${j?.code ?? ''} ${j?.reason ?? ''}`.trim());
+      return;
+    }
+    // **아무 일도 없던 회차는 조용히 넘긴다.** 매분 "할 일 없음"을 적으면
+    // 정작 중요한 줄이 덮인다.
+    if (j.acted !== true) {
+      if (j.code === 'FIRST_EXPIRED') {
+        console.log(`[smoke] 노출 확인이 만료됐습니다 — ${j.reason} (화면에서 한 번 더 눌러야 합니다)`);
+      }
+      return;
+    }
+    console.log(`[smoke] 노출 두 번째 관측 ${j.symbol ?? j.testId} → ${j.phase} / ${j.code}`
+      + ` (포지션 ${j.currentPositionCount} · 주문 ${j.currentRegularOpenOrderCount}`
+      + ` · 조건부 ${j.currentConditionalAlgoOrderCount}) — ${j.reason}`);
+  } catch (e: any) {
+    console.error('[smoke] 노출 두 번째 관측 요청 실패:', e?.message || e);
+  }
+}
+
 let lastAdvanceMs: number | null = null;
 async function pollSmokeRuns(): Promise<void> {
   if (!APP_URL || !APP_ADMIN_SECRET) return;   // 위에서 이미 한 번 경고했다
@@ -1266,6 +1322,9 @@ async function tick() {
   // **사람이 누른 "지금 테스트 종료"를 끝까지 처리한다.**
   // 브라우저를 닫아도 청산과 보호주문 정리가 끝나야 한다.
   await pollSmokeCancels();
+  // **잔여 노출의 두 번째 관측.** 청산·다음 회차 뒤에 둔다 — 방금 닫힌
+  // 회차가 먼저 정리되어야 그 줄이 후보로 올라온다.
+  await pollSmokeAttest();
   // **계단식 청산 감시를 이 워커가 깨운다.**
   //
   // 주문은 여전히 Vercel(hnd1)이 낸다 — Binance가 이 서버의 IP 지역을

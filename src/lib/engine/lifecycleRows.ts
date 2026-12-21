@@ -104,6 +104,47 @@ export interface LifecycleRowsResult {
   error: string | null;
 }
 
+/**
+ * 오류가 없었는데 **목록이 배열이 아니다** — 읽은 것이 아니다.
+ *
+ * 왜 따로 막는가
+ * ──────────────
+ * 이 함수의 오류 경로는 전부 `projection: null`을 돌려주고, 호출자
+ * (`exit-monitor`)는 바로 그것으로 회차를 멈춘다:
+ *
+ *     if (loaded.error || loaded.projection == null) { ...회차 중단... }
+ *
+ * 그런데 **오류가 없으면서 `data`가 배열이 아닌** 조합에서는
+ * `projection`이 채워지고 `error`가 `null`이라, 그 관문이 **발동할 수
+ * 없다.** 호출자는 "장부를 성공적으로 읽었고 열린 주문이 0건"으로 읽고,
+ * 청산·보호·복구가 그 회차에 **한 건도 돌지 않는다.** 화면에는 정상
+ * 회차로 남는다 — 이 파일 머리말이 막겠다고 적어 둔 바로 그 사고다.
+ *
+ * 그 조합은 멀리 있지 않다. 호출자가 이렇게 쓴다:
+ *
+ *     return { data: r?.data, error: r?.error };
+ *
+ * `r`이 nullish면 `{ data: undefined, error: undefined }`가 되고
+ * `!error`가 참이 된다. 실측(이 회차):
+ *
+ *     data: null       → projection=RISK, error=null, rows=0  (관문 발동 못 함)
+ *     data: undefined  → projection=RISK, error=null, rows=0  (관문 발동 못 함)
+ *     data: {}         → projection=RISK, error=null, rows=0  (관문 발동 못 함)
+ *     data: []         → projection=RISK, error=null, rows=0  ← **이건 옳다**
+ *     data: [1행]      → projection=RISK, error=null, rows=1  ← **이건 옳다**
+ *
+ * **진짜 빈 목록(`[]`)은 막지 않는다.** 0건과 못 읽음은 다른 사실이고,
+ * 그 둘을 가르는 것이 이 함수가 하는 일이다.
+ */
+function readRows(data: any, projection: LifecycleProjection): LifecycleRowsResult {
+  if (!Array.isArray(data)) {
+    return { rows: [], projection: null,
+      error: '주문 장부를 받지 못했습니다 (목록이 배열이 아닙니다)'
+        + ' — 열린 주문이 0건이라는 뜻이 아닙니다' };
+  }
+  return { rows: data, projection, error: null };
+}
+
 /** "그런 칼럼 없음" 모양의 실패인가. 칼럼 이름은 보지 않는다 */
 function missingColumnShape(err: any): { yes: boolean; text: string } {
   if (!err) return { yes: false, text: '' };
@@ -168,7 +209,7 @@ export async function loadLifecycleRows(
     zero = { data: null, error: e };
   }
   if (!zero.error) {
-    return { rows: Array.isArray(zero.data) ? zero.data : [], projection: 'RISK', error: null };
+    return readRows(zero.data, 'RISK');
   }
   if (!isMissingRiskSnapshotColumn(zero.error) && !isMissingIdentityColumn(zero.error)) {
     return { rows: [], projection: null,
@@ -186,7 +227,7 @@ export async function loadLifecycleRows(
   }
 
   if (!first.error) {
-    return { rows: Array.isArray(first.data) ? first.data : [], projection: 'IDENTITY', error: null };
+    return readRows(first.data, 'IDENTITY');
   }
   if (!isMissingIdentityColumn(first.error)) {
     // **다른 고장은 후퇴하지 않는다.** 권한·연결·다른 칼럼 오류를
@@ -200,7 +241,7 @@ export async function loadLifecycleRows(
     if (second.error) {
       return { rows: [], projection: null, error: String(second.error?.message ?? second.error).slice(0, 200) };
     }
-    return { rows: Array.isArray(second.data) ? second.data : [], projection: 'LEGACY', error: null };
+    return readRows(second.data, 'LEGACY');
   } catch (e: any) {
     return { rows: [], projection: null, error: String(e?.message || e).slice(0, 200) };
   }

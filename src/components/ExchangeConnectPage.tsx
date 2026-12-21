@@ -859,10 +859,14 @@ export default function ExchangeConnectPage() {
                 <div key={i} style={{ display:'flex', justifyContent:'space-between', alignItems:'center', padding:'8px 0', borderBottom: i < balances.length-1 ? `1px solid ${T.border}` : 'none' }}>
                   <div>
                     <div style={{ color:T.txt, fontWeight:700, fontSize:12 }}>{b.currency}</div>
-                    {b.locked > 0 && <div style={{ color:T.muted, fontSize:9 }}>잠금 {b.locked.toFixed(6)}</div>}
+                    {b.locked == null
+                      ? <div style={{ color:T.muted, fontSize:9 }}>잠금 확인 불가</div>
+                      : b.locked > 0 && <div style={{ color:T.muted, fontSize:9 }}>잠금 {b.locked.toFixed(6)}</div>}
                   </div>
                   <div style={{ textAlign:'right' }}>
-                    <div style={{ color:T.txt, fontSize:12, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>{b.total.toFixed(b.total > 1000 ? 0 : b.total > 1 ? 2 : 6)}</div>
+                    {/* 거래소가 수량을 수로 주지 않았으면 **0을 적지 않는다.**
+                        0은 "확인된 0"이고, 못 읽은 것은 모르는 것이다. */}
+                    <div style={{ color: b.total == null ? T.muted : T.txt, fontSize:12, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>{b.total == null ? '확인 불가' : b.total.toFixed(b.total > 1000 ? 0 : b.total > 1 ? 2 : 6)}</div>
                     {b.valueKRW && b.valueKRW > 0 && <div style={{ color:T.muted, fontSize:9 }}>≈ ₩{Math.round(b.valueKRW).toLocaleString('ko-KR')}</div>}
                   </div>
                 </div>

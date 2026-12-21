@@ -796,11 +796,8 @@ export interface UnknownVerdict {
 //   -1001 DISCONNECTED  ·  -1008 SERVER_BUSY  ·  -1016 SERVICE_SHUTTING_DOWN
 //   -1000 UNKNOWN          "An unknown error occured while processing the request."
 //
-// -1000이 여기 있어야 하는 이유: 바이낸스 5xx는 대개 `{code:-1000, msg}`
-// 본문을 싣는데, `binanceFutures.ts`의 문구는 본문이 있으면 HTTP 상태를
-// 버리고 `[-1000] msg`만 남긴다. 그러면 아래 5xx 규칙이 닿지 않아 **5xx가
-// 거절로 읽혀 재시도가 열렸다.** 공식 문서상 5XX는 "execution status is
-// UNKNOWN and could have been a success"다.
+// HTTP 상태가 없는 기존 오류 기록도 -1000을 거절로 읽지 않는다.
+// 새 전송 오류는 HTTP 상태도 보존하므로 아래 HTTP 판정이 본문보다 우선한다.
 const AMBIGUOUS_BINANCE_CODES = new Set([-1000, -1001, -1006, -1007, -1008, -1016]);
 
 // 처리된 뒤에 응답만 잃었을 수 있는 HTTP 상태. 4xx여도 거절로 보지 않는다.
@@ -862,6 +859,13 @@ export function unknownResultVerdict(errorText: string | null | undefined): Unkn
     return { unknown: true, reason: UNKNOWN_REASON, evidence: 'AMBIGUOUS_CODE' };
   }
 
+  // A received ambiguous HTTP response outranks body rejection codes and
+  // local-validation-like text. Neither proves this request was not accepted.
+  const status = s.match(/(?:^|\s)HTTP\s+(\d{3})\b/i) || s.match(/(?:^|\s)Gate\s+(\d{3})\s*:/i);
+  if (status && isAmbiguousHttp(Number(status[1]))) {
+    return { unknown: true, reason: UNKNOWN_REASON, evidence: 'AMBIGUOUS_STATUS' };
+  }
+
   // ② 보내기 전에 우리가 막은 것. 닿은 적이 없다.
   if (NOT_SENT.test(s)) {
     return { unknown: false, reason: '', evidence: 'NOT_SENT' };
@@ -877,13 +881,9 @@ export function unknownResultVerdict(errorText: string | null | undefined): Unkn
     return { unknown: false, reason: '', evidence: 'REJECTION_SHAPE' };
   }
 
-  // ④ `HTTP nnn` (바이낸스 본문 없음) · `Gate nnn: msg`
-  const status = s.match(/(?:^|\s)HTTP\s+(\d{3})\b/i) || s.match(/(?:^|\s)Gate\s+(\d{3})\s*:/i);
+  // ④ 나머지 `HTTP nnn` · `Gate nnn: msg`
   if (status) {
     const code = Number(status[1]);
-    if (isAmbiguousHttp(code)) {
-      return { unknown: true, reason: UNKNOWN_REASON, evidence: 'AMBIGUOUS_STATUS' };
-    }
     if (code >= 400 && code < 500) {
       return { unknown: false, reason: '', evidence: 'REJECTION_SHAPE' };
     }

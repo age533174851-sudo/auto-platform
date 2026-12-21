@@ -1,5 +1,6 @@
 // src/lib/engine/orphanSweep.ts
 import type { CredentialDiagnosis } from './testnetReadiness';
+import { hasStopOrderId } from './stopLedger';
 //
 // **포지션이 0인데 남아 있는 보호주문을, 전략을 가리지 않고 치운다.**
 //
@@ -112,12 +113,9 @@ const SKIP_REASON: Record<SweepSkipCode, string> = {
   OVER_LIMIT: '이번 회차 상한을 넘어 다음 회차로 미뤘습니다',
 };
 
-/** 번호가 실제로 있는가. `String()`으로 만든 빈 값·'null'·'undefined'는 없는 것이다 */
-function hasId(v: any): boolean {
-  if (v == null) return false;
-  const s = String(v).trim();
-  return s !== '' && s !== 'null' && s !== 'undefined' && s !== '0';
-}
+// 번호가 실제로 있는가 — 판정은 `stopLedger.hasStopOrderId` 하나다.
+// 여기에 같은 모양의 사본이 있었고, `stopLedger.pickStopLedgerRow` 쪽은
+// 더 느슨해서 `"undefined"`를 번호로 셌다. 사본을 지우고 정본을 쓴다.
 
 /**
  * 이번 회차에 볼 (연결 · 종목) 목록.
@@ -135,7 +133,7 @@ export function sweepTargets(
   const bump = (c: SweepSkipCode) => skips.set(c, (skips.get(c) ?? 0) + 1);
 
   for (const r of Array.isArray(rows) ? rows : []) {
-    if (!hasId(r?.sl_order_id) && !hasId(r?.tp_order_id)) { bump('NO_PROTECTION_ID'); continue; }
+    if (!hasStopOrderId(r?.sl_order_id) && !hasStopOrderId(r?.tp_order_id)) { bump('NO_PROTECTION_ID'); continue; }
     const symbol = String(r?.symbol ?? '').trim();
     if (!symbol) { bump('NO_SYMBOL'); continue; }
     const conn = String(r?.connection_id ?? '').trim();

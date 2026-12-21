@@ -28,7 +28,7 @@
 //     — 모르는 보호주문 위로 새 포지션을 열면 그게 다음 날 사고다
 
 import { orphanCleanupPlan, type CleanupPlan } from './orderOwnership';
-import type { CancelLedger } from './protectionLedger';
+import { confirmedFlatPosition, type CancelLedger } from './protectionLedger';
 
 export type FlatCleanupCode =
   /** 포지션이 아직 있다 — 이 주문들은 고아가 아니라 방어선이다 */
@@ -82,14 +82,15 @@ export function flatCleanupPlan(i: {
 }): FlatCleanupPlan {
   const none: CleanupPlan['keep'] = [];
 
-  if (!i?.position || i.position.ok !== true) {
+  if (!i?.position || i.position.ok !== true ||
+      (i.position.found !== true && !confirmedFlatPosition(i.position))) {
     return {
       code: 'POSITION_UNKNOWN', cancel: [], keep: none, blockEntry: true,
-      reason: '포지션을 조회하지 못했습니다 — 0인지 알 수 없으므로 아무것도 취소하지 않고 '
+      reason: '포지션 0을 확인하지 못했습니다 — 잔여 여부가 불명확하므로 아무것도 취소하지 않고 '
         + '신규 진입도 내지 않습니다',
     };
   }
-  if (i.position.found) {
+  if (i.position.found === true) {
     // 여기는 이 함수가 다룰 자리가 아니다. 반전 판단은 `entryGate`가 한다.
     return {
       code: 'NOT_FLAT', cancel: [], keep: none, blockEntry: false,
