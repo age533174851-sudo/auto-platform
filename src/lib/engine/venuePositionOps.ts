@@ -806,10 +806,15 @@ export async function placeStop(
  */
 export async function cancelOtherStops(
   c: VenueCreds, symbol: string, positionSide: 'LONG' | 'SHORT', keepId: string | null,
-): Promise<{ cancelled: number; note: string }> {
+): Promise<{ cancelled: number; note: string; incomplete?: boolean }> {
   if (!keepId) return { cancelled: 0, note: '남길 손절을 모르므로 아무것도 취소하지 않았습니다' };
   const orders = await readProtectiveOrders(c, symbol);
-  if (orders == null) return { cancelled: 0, note: '주문 목록을 읽지 못해 옛 손절을 취소하지 못했습니다' };
+  // ★ **못 읽은 것을 "지울 것이 없었다"로 돌려주지 않는다.** 0건만 돌려주면
+  //   호출부는 옛 손절이 남았는지 알 수 없다 — `incomplete`로 말한다.
+  if (orders == null) {
+    return { cancelled: 0, incomplete: true,
+      note: '주문 목록을 읽지 못해 옛 손절을 취소하지 못했습니다' };
+  }
 
   const { gateProtectiveKind } = await import('../exchanges/gatePlan');
   const { binanceProtectiveKind } = await import('./protectiveReadback');
@@ -825,6 +830,7 @@ export async function cancelOtherStops(
   const r = await cancelProtectiveOrders(c, symbol, ids);
   return {
     cancelled: r.cancelled.length,
+    ...(r.failed.length ? { incomplete: true } : {}),
     note: r.failed.length
       ? `옛 손절 ${r.failed.length}건을 취소하지 못했습니다 — 손절이 둘 남습니다(위험하지는 않습니다)`
       : `옛 손절 ${r.cancelled.length}건 취소`,

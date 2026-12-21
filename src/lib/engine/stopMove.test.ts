@@ -108,16 +108,18 @@ export function runStopMoveTests() {
     eq(r.cancelledOld, 0, '못 읽은 개수를 지어내지 않는다');
   });
 
-  test('주문 번호를 못 받아도 기록 단계는 거친다 — 번호 없음도 기록 대상이다', async () => {
+  test('주문 번호를 못 받으면 기존 장부 번호를 덮어쓰지 않는다', async () => {
     const seen: any[] = [];
+    let storedId: string | null = 'sl-owned-old';
     const r = await moveStopSafely({
       symbol: 'BTCUSDT', side: 'LONG', newStop: 110,
       place: async () => ({ ok: true, orderId: null }),
-      record: async (id) => { seen.push(id); return { ok: true }; },
+      record: async (id) => { seen.push(id); storedId = id; return { ok: true }; },
       cancelOthers: async () => ({ cancelled: 0 }),
     });
-    eq(seen.length, 1, '적기를 건너뛰지 않는다');
-    eq(seen[0], null, '번호가 없다는 사실 그대로');
+    eq(seen.length, 0, '모르는 번호로 기존 소유 증거를 덮어쓰지 않는다');
+    eq(storedId, 'sl-owned-old', '옛 손절의 장부 번호를 보존한다');
+    eq(r.code, 'OLD_STOP_REMAINS');
   });
 
   // ══ 남길 번호를 모르면 옛 손절은 남는다 — 그것을 MOVED로 적지 않는다 ══
@@ -154,6 +156,37 @@ export function runStopMoveTests() {
     eq(calls.cancel, 0, '빈 번호로 나머지를 치우지 않는다');
     eq(r.code, 'OLD_STOP_REMAINS');
     eq(r.oldStopKept, true);
+  });
+
+  test('센티널·공백 번호는 장부에 넣지 않고 옛 손절 정리를 열지 않는다', async () => {
+    for (const orderId of [null, '', 'undefined', 'null', '0', ' ', ' undefined ', ' null ', ' 0 ']) {
+      const recorded: Array<string | null> = [];
+      let storedId: string | null = 'sl-owned-old';
+      let cancels = 0;
+      const r = await moveStopSafely({
+        symbol: 'BTCUSDT', side: 'LONG', newStop: 100,
+        place: async () => ({ ok: true, orderId }),
+        record: async id => { recorded.push(id); storedId = id; return { ok: true }; },
+        cancelOthers: async () => { cancels++; return { cancelled: 0 }; },
+      });
+      eq(recorded.length, 0, `미확인 번호 ${orderId}가 장부 callback에 들어갔다`);
+      eq(storedId, 'sl-owned-old', '옛 손절의 장부 번호를 보존한다');
+      eq(cancels, 0, `미확인 번호 ${orderId}로 옛 손절 정리를 열었다`);
+      eq(r.code, 'OLD_STOP_REMAINS'); eq(r.oldStopKept, true);
+      eq(r.newOrderId, null); eq(r.cancelledOld, 0);
+    }
+  });
+
+  test('정상 번호는 장부·정리·반환에서 같은 정규화 값을 쓴다', async () => {
+    const calls: string[] = [];
+    const r = await moveStopSafely({
+      symbol: 'BTCUSDT', side: 'SHORT', newStop: 90,
+      place: async () => ({ ok: true, orderId: ' new-1 ' }),
+      record: async id => { calls.push(`record:${id}`); return { ok: true }; },
+      cancelOthers: async id => { calls.push(`cancel:${id}`); return { cancelled: 1 }; },
+    });
+    eq(calls.join(','), 'record:new-1,cancel:new-1');
+    eq(r.newOrderId, 'new-1'); eq(r.code, 'MOVED'); eq(r.cancelledOld, 1);
   });
 
   // ══ 건너뛴 정리를 완전 성공으로 숨기지 않는다 ══
@@ -193,5 +226,60 @@ export function runStopMoveTests() {
         cancelOthers: async () => ({ cancelled: 0, skipped: true }),
       }).then(r => { eq(r.code, 'OLD_STOP_REMAINS'); eq(r.oldStopKept, true); }),
     ]).then(() => undefined);
+  });
+
+  // ══ 정리를 **끝냈다고 확인하지 못한 것**을 MOVED로 적지 않는다 ══
+  //
+  // `venuePositionOps.cancelOtherStops`는 주문 목록을 못 읽으면
+  // `{ cancelled: 0 }`을, 일부 취소가 실패하면 `{ cancelled: 성공 수 }`를
+  // 돌려줬다. 둘 다 사유는 note 글자에만 있었고, 정본은 그것을
+  // "지울 것이 없었다/다 지웠다"로 읽어 MOVED · oldStopKept:false로 적었다.
+  // 옛 손절이 거래소에 남아 있는데 결과는 "치웠다"가 된다 — 다음 회차가
+  // 정리할 근거가 사라진다.
+
+  test('★ 주문 목록을 못 읽어 정리하지 못했으면 OLD_STOP_REMAINS다', async () => {
+    const r = await moveStopSafely({
+      symbol: 'BTCUSDT', side: 'LONG', newStop: 100,
+      place: async () => ({ ok: true, orderId: 'new-1' }),
+      record: async () => ({ ok: true }),
+      cancelOthers: async () => ({ cancelled: 0, incomplete: true,
+        note: '주문 목록을 읽지 못해 옛 손절을 취소하지 못했습니다' }),
+    });
+    eq(r.code, 'OLD_STOP_REMAINS', '★ 못 읽은 것을 "지울 것이 없었다"로 적었습니다');
+    eq(r.oldStopKept, true, '★ 옛 손절이 남았을 수 있다는 사실이 사라졌습니다');
+    eq(r.ok, true, '새 손절은 걸렸으므로 실패는 아니다');
+    eq(r.newOrderId, 'new-1');
+    eq(r.cancelledOld, 0);
+    assert(/읽지 못해/.test(r.reason), '왜 정리하지 못했는지 남아야 한다 — ' + r.reason);
+  });
+
+  test('★ 일부 취소가 실패했으면 성공한 수는 세되 OLD_STOP_REMAINS다', async () => {
+    const r = await moveStopSafely({
+      symbol: 'BTCUSDT', side: 'SHORT', newStop: 90,
+      place: async () => ({ ok: true, orderId: 'new-2' }),
+      record: async () => ({ ok: true }),
+      cancelOthers: async () => ({ cancelled: 1, incomplete: true,
+        note: '옛 손절 1건을 취소하지 못했습니다' }),
+    });
+    eq(r.code, 'OLD_STOP_REMAINS', '★ 취소 실패가 남았는데 MOVED로 적었습니다');
+    eq(r.oldStopKept, true);
+    eq(r.cancelledOld, 1, '실제로 치운 수는 그대로 센다');
+  });
+
+  test('★ 정본 cancelOtherStops의 "목록 못 읽음" 결과를 그대로 넣어도 MOVED가 아니다', async () => {
+    // 거래소에 나가지 않는 경로: 계약 이름을 만들 수 없는 심볼이면
+    // `readProtectiveOrders`가 네트워크 없이 null을 돌려준다.
+    const { cancelOtherStops } = await import('./venuePositionOps');
+    const creds = { exchange: 'gate', apiKey: 'k', apiSecret: 's', testnet: true } as any;
+    const real = await cancelOtherStops(creds, '', 'LONG', 'keep-1');
+    eq(real.cancelled, 0);
+    const r = await moveStopSafely({
+      symbol: 'BTCUSDT', side: 'LONG', newStop: 100,
+      place: async () => ({ ok: true, orderId: 'keep-1' }),
+      record: async () => ({ ok: true }),
+      cancelOthers: async () => real,
+    });
+    eq(r.code, 'OLD_STOP_REMAINS', '★ 두 파일 사이에서 "못 읽음"이 "지울 것 없음"이 됐습니다');
+    eq(r.oldStopKept, true);
   });
 }
