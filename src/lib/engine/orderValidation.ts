@@ -6,6 +6,7 @@
 // 화면이 서버가 받지 않는 유형을 고르게 하거나, 뒤에서 조용히 다른 유형으로
 // 바꾸는 일이 생긴다 — 실제로 그랬다.
 import { SERVER_ORDER_TYPES, isServerOrderType, type ServerOrderType } from '../markets/orderTypes';
+import { positionAmountOrNull } from './closeEvidence';
 
 export interface OrderInput {
   symbol?: unknown;
@@ -39,13 +40,12 @@ const MAX_PRICE = 100_000_000;
 
 const SYMBOL_RE = /^[A-Z0-9]{2,20}$/;   // BTCUSDT, ETHUSDT 등
 
+// 수 읽기는 정본 하나를 쓴다. `Number(v)` 는 `'0x5'` 를 5, `'0b11'` 을 3,
+// `'0o7'` 을 7 로 읽고, 아래 관문(0 이하·상한·정수)은 **바꾼 뒤의 값**만
+// 본다 — 그래서 진법 글자가 수량·배율·지정가가 되어 거래소로 나갔다.
+// 현물(spotOrderExecutor)·COIN-M 과 같은 규칙이다.
 function finiteNumber(v: unknown): number | null {
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-  if (typeof v === 'string' && v.trim() !== '') {
-    const n = Number(v);
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
+  return positionAmountOrNull(v);
 }
 
 export function validateOrder(input: OrderInput): ValidationResult {
