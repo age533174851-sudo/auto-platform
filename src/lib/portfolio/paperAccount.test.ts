@@ -10,6 +10,7 @@ import {
   paperEquityOf, paperTodayPnl, validateSeed, PAPER_SEED_CHOICES,
   paperReturnVerdict,
 } from './paperAccount';
+import { availableView } from '../engine/paperAvailable';
 
 // **시작한 계좌다.** `started_at`(071)이 없으면 흔적이 없는 이 줄은
 // '읽기 경로가 자동으로 만든 빈 계좌'와 구별되지 않는다 — 그때는
@@ -77,10 +78,35 @@ export function runPaperAccountTests() {
     eq(v.returnPct, null, '수익률도 계산하지 않는다');
   });
 
-  test('증거금을 못 읽은 줄은 합계에서 빠지되 총자산을 막지는 않는다', () => {
+  // 예전에는 못 읽은 증거금을 합계에서 **빼고** 나머지 합을 적었다 —
+  // 즉 0으로 셌다. 같은 `/api/paper/account` 응답 안에서
+  // `account.usedMargin`(paperAvailable)은 null인데 `equity.usedMargin`은 0이
+  // 되어, 지갑 MOCK 탭이 그 0으로 가용 증거금 = 현금 전액을 그렸다.
+  test('증거금을 못 읽은 줄이 있으면 사용 증거금은 0이 아니라 모름이다 — 총자산은 막지 않는다', () => {
     const v = paperEquityOf({ account: ACCT, positions: [{ margin: null, unrealizedPnl: 50 }] });
-    eq(v.usedMargin, 0, '못 읽은 증거금은 안 더한다');
+    eq(v.usedMargin, null, '**못 읽은 증거금을 0으로 세지 않는다**');
     eq(v.totalEquity, 10_050, '미실현은 알고 있으므로 총자산은 낼 수 있다');
+  });
+
+  test('일부만 못 읽어도 부분합계를 사용 증거금이라 적지 않는다', () => {
+    const v = paperEquityOf({ account: ACCT, positions: [
+      { margin: 500, unrealizedPnl: 0 },
+      { margin: ' \t', unrealizedPnl: 0 },   // Number()면 0이 된다
+    ] });
+    eq(v.usedMargin, null, '500은 사용 증거금이 아니다 — 한 줄을 모른다');
+  });
+
+  test('사용 증거금 판정은 가용 잔고 계산(paperAvailable)과 같은 답을 낸다', () => {
+    const cases: any[][] = [
+      [], [{ margin: 300 }], [{ margin: 300 }, { margin: 500 }],
+      [{ margin: null }], [{ margin: 300 }, { margin: '' }], [{ margin: -1 }],
+      [{ margin: [] }], [{ margin: '0x10' }], [{ margin: '250.5' }],
+    ];
+    for (const ps of cases) {
+      const v = paperEquityOf({ account: ACCT, positions: ps.map(p => ({ ...p, unrealizedPnl: 0 })) });
+      const av = availableView(ACCT.balance, ps);
+      eq(v.usedMargin, av.usedMargin, `증거금 ${JSON.stringify(ps)}`);
+    }
   });
 
   // ══ 오늘 손익 ══
