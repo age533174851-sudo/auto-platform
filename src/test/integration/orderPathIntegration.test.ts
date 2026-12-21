@@ -739,6 +739,48 @@ export async function runReconcileIntegrationTests() {
     });
   }
 
+  // ══════════ ⑤-a 못 읽은 포지션 수량을 「변하지 않은 0」으로 읽지 않는다 (#439) ══════════
+  //
+  //   `getFuturesPositions`는 읽을 수 없는 `positionAmt` 행을 버리지 않고
+  //   `amount: NaN`으로 남긴다 — '있다·모른다'다. 그런데 대조의 수량 지도가
+  //   `Number(p.amount) || 0`으로 그것을 **0**으로 접었다. 기준값도 0이면
+  //   "주문 없음 + 포지션 그대로" → FAILED(전송 안 됨) 확정 → 재전송이 열린다.
+  //   실제로는 들어갔을 수 있는 주문 위에 같은 진입이 한 번 더 얹힌다.
+  {
+    const db = new FakeDb().seed('live_orders', [pendingRow({ status: 'UNKNOWN', pos_qty_before: 0 })]);
+    const venue = new FakeVenue()
+      .on(BN_POS, { json: [{ symbol: 'BTCUSDT', positionAmt: '0.01junk', entryPrice: '95000',
+        leverage: '100', marginType: 'isolated', liquidationPrice: '0' }] })
+      .on(BN_ORDER, { status: 400, json: { code: -2013, msg: 'Order does not exist.' } }, 'GET');
+    const r = await scenario(venue, () => reconcile(db));
+
+    test('★ 주문 미발견 + 못 읽은 포지션 수량은 FAILED(전송 안 됨)로 확정하지 않는다 (#439)', () => {
+      assert(!(r instanceof Error), String((r as any)?.message));
+      const row = db.row('live_orders', { id: 'ord-1' })!;
+      assert(row.status !== 'FAILED',
+        '못 읽은 포지션 수량을 0으로 읽어 "포지션 그대로"로 판정했다 — 재전송이 열린다');
+      eq(row.status, 'UNKNOWN');
+      eq((r as any).resolved, 0);
+      eq(venue.orderSends().length, 0, '대조가 주문을 보냈다');
+    });
+  }
+
+  // 정상 0은 여전히 0이다 — 위 수정이 확인된 평탄까지 '모름'으로 만들지 않는다.
+  {
+    const db = new FakeDb().seed('live_orders', [pendingRow({ status: 'UNKNOWN', pos_qty_before: 0 })]);
+    const venue = new FakeVenue()
+      .on(BN_POS, { json: [{ symbol: 'BTCUSDT', positionAmt: '0', entryPrice: '0',
+        leverage: '100', marginType: 'isolated', liquidationPrice: '0' }] })
+      .on(BN_ORDER, { status: 400, json: { code: -2013, msg: 'Order does not exist.' } }, 'GET');
+    const r = await scenario(venue, () => reconcile(db));
+
+    test('★ 주문 미발견 + 확인된 평탄(0 → 0)은 기존대로 FAILED 확정 (#439 대조군)', () => {
+      assert(!(r instanceof Error), String((r as any)?.message));
+      eq(db.row('live_orders', { id: 'ord-1' })!.status, 'FAILED');
+      eq(venue.orderSends().length, 0, '대조가 주문을 보냈다');
+    });
+  }
+
   // ══════════ ⑤-b 실제 대조 → 손절 재부착 → -4120 대체 전송 ══════════
   {
     // 처음 부착되지 않은 ACKED 진입이 뒤늦게 FILLED로 확인된다.
