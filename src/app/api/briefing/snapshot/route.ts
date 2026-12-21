@@ -9,6 +9,7 @@
 // 실패는 부분 응답 — 가능한 만큼만 반환
 
 import { NextRequest, NextResponse } from 'next/server';
+import { toIso } from '@/lib/news/collect';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -50,7 +51,11 @@ async function fetchFearGreed() {
     return {
       value:          parseInt(item.value, 10),
       classification: String(item.value_classification || ''),
-      updatedAt:      item.timestamp ? new Date(parseInt(item.timestamp) * 1000).toISOString() : '',
+      // 진법 없는 `parseInt` 는 '1e9' 를 1 로 읽어 1970년이 되고, 수가 아니면
+      // `.toISOString()` 이 RangeError 를 던져 바깥 catch 가 **공포탐욕 읽기
+      // 전체를** null 로 만든다 (값·분류까지 같이 사라진다). 정본은 던지지
+      // 않고, 못 읽으면 ''.
+      updatedAt:      toIso(item.timestamp) ?? '',
     };
   } catch { return null; }
 }

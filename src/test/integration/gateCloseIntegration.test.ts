@@ -252,4 +252,157 @@ export async function runGateCloseTests() {
       assert(n > 1 && n <= 40, `요청이 ${n}번 — 상한이 없거나 쪽을 안 넘긴다`);
     });
   }
+
+  // ══════════ ⑯ 수동 종료 라우트 — 못 읽은 포지션을 "닫을 포지션이 없습니다"로 답하지 않는다 ══════════
+  //
+  // `/api/binance/futures/close-position`의 Gate 분기는 포지션을 먼저 읽고
+  // `Number(pos?.size ?? 0)`으로 수량을 냈다. `getPositionGateFutures`는
+  // 못 읽으면 **null**이다 — 그 null이 0이 되어 `ok: true · executed: true ·
+  // '닫을 포지션이 없습니다'`(200)가 나갔다. 사람이 종료 버튼을 눌렀는데
+  // 조회가 한 번 깨지면, 포지션은 열린 채로 "닫을 것이 없다"를 읽고 손을 뗀다.
+  // `closePositionGateFutures`(⑧⑨)는 이미 막고 있었고 라우트만 남아 있었다.
+  {
+    const adminPath = require.resolve('../../lib/supabase/admin');
+    const credsPath = require.resolve('../../lib/exchanges/loadCreds');
+    const routePath = require.resolve('../../app/api/binance/futures/close-position/route');
+
+    async function callRoute(v: FakeVenue, percent = 100, positionSide = 'LONG'): Promise<{ status: number; body: any }> {
+      const old = {
+        admin: require.cache[adminPath], creds: require.cache[credsPath], route: require.cache[routePath],
+      };
+      require.cache[adminPath] = { id: adminPath, filename: adminPath, loaded: true,
+        exports: { getSupabaseAdmin: () => ({}), resolveUserId: async () => 'u-test' } } as any;
+      require.cache[credsPath] = { id: credsPath, filename: credsPath, loaded: true,
+        exports: { loadFuturesCreds: async () => ({
+          ok: true, exchange: 'gate', key: KEY, secret: SECRET, testnet: true }) } } as any;
+      delete require.cache[routePath];
+      const req: any = {
+        headers: { get: () => null },
+        json: async () => ({ connectionId: 'c1', symbol: 'BTCUSDT', positionSide, percent }),
+      };
+      try {
+        const mod = require(routePath);
+        const res = await on(v, () => mod.POST(req));
+        return { status: (res as any).status, body: await (res as any).json() };
+      } finally {
+        for (const [k, p] of [['admin', adminPath], ['creds', credsPath], ['route', routePath]] as const) {
+          const prev = (old as any)[k];
+          if (prev) require.cache[p] = prev; else delete require.cache[p];
+        }
+      }
+    }
+
+    const down = new FakeVenue().on(POSITIONS, { status: 500, json: { label: 'SERVER_ERROR' } });
+    const rDown = await callRoute(down);
+    test('★ ⑯-a Gate 포지션 조회 실패를 "닫을 포지션이 없습니다"·성공으로 답하지 않는다', () => {
+      eq(rDown.body.ok, false, `ok=${rDown.body.ok} · ${rDown.body.message}`);
+      eq(rDown.body.executed, false);
+      assert(rDown.status >= 500, `status ${rDown.status}`);
+      assert(!/닫을 포지션이 없습니다/.test(String(rDown.body.message)), String(rDown.body.message));
+      eq(down.orderSends().length, 0, '모르는 상태에서 주문을 보내지 않는다');
+    });
+
+    const bad = new FakeVenue().on(POSITIONS, { json: pos('NaN') });
+    const rBad = await callRoute(bad);
+    test('★ ⑯-b 수량을 못 읽은 포지션도 "없음"이 아니다', () => {
+      eq(rBad.body.ok, false, `ok=${rBad.body.ok} · ${rBad.body.message}`);
+      assert(!/닫을 포지션이 없습니다/.test(String(rBad.body.message)), String(rBad.body.message));
+      eq(bad.orderSends().length, 0);
+    });
+
+    const flat = new FakeVenue().on(POSITIONS, { json: pos('0') });
+    const rFlat = await callRoute(flat);
+    test('★ ⑯-c 진짜 0이면 "닫을 포지션이 없습니다"가 맞다 (⑯-a·b가 공허하지 않다)', () => {
+      eq(rFlat.status, 200);
+      eq(rFlat.body.ok, true);
+      assert(/닫을 포지션이 없습니다/.test(String(rFlat.body.message)), String(rFlat.body.message));
+      eq(flat.orderSends().length, 0);
+    });
+
+    // Number() coercions are not position evidence: whitespace, booleans and
+    // arrays can otherwise become 0/1 before a close is even considered.
+    for (const [label, value] of [
+      ['space', ' '], ['newline', '\n'], ['false', false], ['true', true],
+      ['empty array', []], ['zero array', ['0']], ['object', {}],
+      ['missing', undefined], ['null', null], ['empty string', ''],
+    ] as Array<[string, unknown]>) {
+      const venue = new FakeVenue().on(POSITIONS, { json: pos(value) });
+      const result = await callRoute(venue);
+      test(`★ ⑯-d malformed size ${label} is neither flat nor permission to close`, () => {
+        eq(result.status, 502, `status ${result.status} · ${result.body.message}`);
+        eq(result.body.ok, false);
+        eq(result.body.executed, false);
+        eq(result.body.closedQty, 0);
+        assert(/포지션을 읽지 못했습니다/.test(String(result.body.message)), String(result.body.message));
+        eq(venue.orderSends().length, 0, '수량을 확인하지 못하면 종료 요청도 보내지 않는다');
+      });
+    }
+
+    const numericFlat = new FakeVenue().on(POSITIONS, { json: pos(0) });
+    const numericResult = await callRoute(numericFlat);
+    test('★ ⑯-e numeric zero remains explicit flat evidence', () => {
+      eq(numericResult.status, 200);
+      eq(numericResult.body.ok, true);
+      assert(/닫을 포지션이 없습니다/.test(String(numericResult.body.message)));
+      eq(numericFlat.orderSends().length, 0);
+    });
+
+    // A 2xx IOC acknowledgement is not evidence that the requested contracts filled.
+    // Run the real route and transport once; never resubmit an incomplete result.
+    const partialCases: Array<{ name: string; order: Record<string, unknown>;
+      qty: number | null; side?: 'SHORT' }> = [
+      { name: 'unfilled', order: { left: -5 }, qty: 0 },
+      { name: 'partial', order: { left: -2 }, qty: 3 },
+      { name: 'full', order: { left: 0 }, qty: 5 },
+      { name: 'missing left', order: { left: undefined }, qty: null },
+      { name: 'null left', order: { left: null }, qty: null },
+      { name: 'blank left', order: { left: ' ' }, qty: null },
+      { name: 'false left', order: { left: false }, qty: null },
+      { name: 'array left', order: { left: [] }, qty: null },
+      { name: 'excess left', order: { left: -6 }, qty: null },
+      { name: 'opposite left', order: { left: 2 }, qty: null },
+      { name: 'fractional left', order: { left: -1.5 }, qty: null },
+      { name: 'wrong size', order: { size: -4, left: 0 }, qty: null },
+      { name: 'opposite size', order: { size: 5, left: 0 }, qty: null },
+      { name: 'wrong contract', order: { contract: 'ETH_USDT', left: 0 }, qty: null },
+      { name: 'open order', order: { status: 'open', left: -2 }, qty: null },
+      { name: 'missing id', order: { id: undefined, left: 0 }, qty: null },
+      { name: 'decimal strings', order: { size: '-5', left: '-2' }, qty: 3 },
+      { name: 'short partial', order: { size: 5, left: 2 }, qty: 3, side: 'SHORT' },
+    ];
+    for (const c of partialCases) {
+      const venue = new FakeVenue().on(POSITIONS, { json: pos(c.side ? '-10' : '10') })
+        .on(ORDERS, { json: { id: 21, contract: C, size: -5,
+          status: 'finished', finish_as: 'ioc', ...c.order } }, 'POST');
+      const result = await callRoute(venue, 50, c.side || 'LONG');
+      test(`★ ⑰ partial route reports actual IOC evidence: ${c.name}`, () => {
+        eq(result.status, c.qty === 5 ? 200 : 502, String(result.body.message));
+        eq(result.body.ok, c.qty === 5);
+        eq(result.body.requestSubmitted, true);
+        eq(result.body.executed, c.qty !== null && c.qty > 0);
+        eq(result.body.closedQty, c.qty, 'requested quantity is not filled quantity');
+        eq(result.body.requestedQty, 5);
+        eq(result.body.fullClose, false);
+        eq(result.body.fillStatus, c.qty === null ? 'UNCONFIRMED'
+          : c.qty === 0 ? 'UNFILLED' : c.qty === 5 ? 'FILLED' : 'PARTIAL');
+        eq(venue.orderSends().length, 1, 'one request only; no automatic retry');
+        eq((result as any).body.exchange, 'gate');
+        if (c.qty === null) assert(/미확인/.test(result.body.message));
+        else assert(result.body.message.includes(`${c.qty}계약 체결`), result.body.message);
+        if (c.qty !== 5) assert(!/5계약 종료/.test(result.body.message));
+      });
+    }
+
+    const filled = new FakeVenue().on(POSITIONS, { json: pos('5') })
+      .on(ORDERS, { json: { id: 18, contract: C, size: -5, left: 0,
+        status: 'finished', finish_as: 'filled' } }, 'POST');
+    const filledResult = await callRoute(filled);
+    test('★ ⑯-f valid quantity still follows the existing confirmed fixture close', () => {
+      eq(filledResult.status, 200, String(filledResult.body.message));
+      eq(filledResult.body.ok, true);
+      eq(filledResult.body.executed, true);
+      eq(filledResult.body.closedQty, 5);
+      eq(filled.orderSends().length, 1, '유효한 수량은 기존 경로로 한 번만 보낸다');
+    });
+  }
 }

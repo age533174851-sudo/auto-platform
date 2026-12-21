@@ -213,13 +213,11 @@ function roundTwoPrompt(seat, ctx, firstRound) {
 
 // ── 세 공급자 호출 ──
 //
-//   모델 ID는 플랫폼마다 바뀐다. 기본값을 두되 **환경변수로 덮을 수 있게**
-//   한다. 거절당하면 그 사실과 어느 환경변수를 바꾸면 되는지 적는다 —
+//   명시한 모델은 보존한다. Sonnet/Flash 미설정은 공급자 목록으로 확인한다.
+//   목록·생성 거절은 어느 환경변수에서 선택할 수 있는지 함께 적는다 —
 //   "실패"만 적으면 사람이 무엇을 할지 모른다.
 const DEFAULT_MODELS = {
   gpt: 'gpt-4o',
-  claude: 'claude-sonnet-4-20250514',
-  gemini: 'gemini-1.5-pro',
 };
 
 async function callOpenAI(prompt, model, key, fetchImpl) {
@@ -239,6 +237,11 @@ async function callOpenAI(prompt, model, key, fetchImpl) {
 }
 
 async function callAnthropic(prompt, model, key, fetchImpl) {
+  // Sonnet 5.5 defaults to thinking and rejects type:disabled. This bounded,
+  // tool-free review needs its existing token budget for the visible answer.
+  // https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting
+  const thinking = /^claude-sonnet-5-5(?:-\d{8})?$/.test(model)
+    ? { thinking: { type: 'between_tools' }, output_config: { effort: 'high' } } : {};
   const r = await fetchImpl('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -248,13 +251,20 @@ async function callAnthropic(prompt, model, key, fetchImpl) {
     },
     body: JSON.stringify({
       model, max_tokens: MAX_OUTPUT_TOKENS,
+      ...thinking,
       messages: [{ role: 'user', content: prompt }],
     }),
   });
   const j = await r.json().catch(() => null);
   if (!r.ok) throw new Error(`Anthropic ${r.status} — ${j?.error?.message || '응답을 읽지 못했습니다'}`);
   const t = Array.isArray(j?.content) ? j.content.map((c) => c?.text || '').join('') : '';
-  if (!t.trim()) throw new Error('Anthropic 응답에 본문이 없습니다');
+  if (!t.trim()) {
+    // Only public termination metadata; never log thinking blocks or raw JSON.
+    const stop = ['end_turn','max_tokens','stop_sequence','tool_use','pause_turn','refusal'].includes(j?.stop_reason)
+      ? j.stop_reason : 'unknown';
+    const tokens = Number.isSafeInteger(j?.usage?.output_tokens) ? j.usage.output_tokens : 'unknown';
+    throw new Error(`Anthropic 응답에 본문이 없습니다 (stop_reason=${stop}, output_tokens=${tokens})`);
+  }
   return t;
 }
 
@@ -277,6 +287,39 @@ async function callGemini(prompt, model, key, fetchImpl) {
 
 const CALLERS = { gpt: callOpenAI, claude: callAnthropic, gemini: callGemini };
 
+// Only an unset model is discovered. Keep explicit choices, provider, family,
+// output/round limits; never retry generation with an arbitrary paid fallback.
+async function resolveModel(seat, deps, key) {
+  const configured = deps.env?.[seat.modelEnv]?.trim();
+  if (configured) return configured;
+  if (seat.id === 'gpt') return DEFAULT_MODELS.gpt;
+  const cache = deps.resolvedModels;
+  if (cache.has(seat.id)) return cache.get(seat.id);
+  const anthropic = seat.id === 'claude';
+  const r = await (deps.fetchImpl ?? fetch)(anthropic
+    ? 'https://api.anthropic.com/v1/models?limit=20'
+    : 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=50', {
+    headers: anthropic ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' }
+      : { 'x-goog-api-key': key },
+    signal: AbortSignal.timeout(60_000),
+  });
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(`모델 목록 ${r.status} — 사용 가능한 모델을 확인하지 못했습니다`);
+  const names = anthropic ? (j?.data ?? []).map(m => m?.id)
+    : (j?.models ?? []).filter(m => m?.supportedGenerationMethods?.includes('generateContent'))
+      .map(m => m?.name?.replace(/^models\//, ''));
+  // A list can include retired generations before current ones. Select only a
+  // listed stable Flash (no preview/pro/lite fallback), newest numeric version.
+  const candidates = names.filter(id => typeof id === 'string' && (anthropic
+    ? /^claude-sonnet-[A-Za-z0-9.-]+$/.test(id)
+    : /^gemini-\d+(?:\.\d+)*-flash$/.test(id)));
+  if (!anthropic) candidates.sort((a,b) => b.localeCompare(a, 'en', {numeric:true}));
+  const model = candidates[0];
+  if (!model) throw new Error('지원 Sonnet/Flash 모델이 목록에 없습니다 — 생성하지 않습니다');
+  cache.set(seat.id, model);
+  return model;
+}
+
 /**
  * 한 자리에게 한 번 묻는다. **실패해도 던지지 않는다** — 한 자리가
  * 죽으면 나머지 둘의 의견까지 사라지는 것이 더 나쁘다. 실패는 그 자리의
@@ -285,8 +328,9 @@ const CALLERS = { gpt: callOpenAI, claude: callAnthropic, gemini: callGemini };
 async function ask(seat, prompt, deps) {
   const env = deps.env ?? process.env;
   const key = env[seat.keyEnv];
-  const model = env[seat.modelEnv] || DEFAULT_MODELS[seat.id];
+  let model = env[seat.modelEnv]?.trim() || (seat.id === 'gpt' ? DEFAULT_MODELS.gpt : 'auto');
   try {
+    model = await resolveModel(seat, deps, key);
     const text = await CALLERS[seat.id](prompt, model, key, deps.fetchImpl ?? fetch);
     return { id: seat.id, label: seat.label, model, text: redact(text) };
   } catch (e) {
@@ -302,6 +346,7 @@ async function ask(seat, prompt, deps) {
  */
 export async function runCouncil(ctx, deps = {}) {
   const env = deps.env ?? process.env;
+  deps = { ...deps, env, resolvedModels: new Map() };
   const seats = SEATS.filter((s) => {
     const v = env[s.keyEnv];
     return typeof v === 'string' && v.trim().length > 0;

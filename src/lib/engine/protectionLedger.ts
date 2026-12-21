@@ -35,6 +35,13 @@ import { venueIdOf, isLostPrecisionId } from '../exchanges/losslessJson';
 
 const str = (v: any): string => String(v ?? '').trim();
 
+/** 조회 성공 · 명시적인 포지션 없음 · 수량 0을 모두 확인해야 보호주문이 고아다. */
+export function confirmedFlatPosition(
+  position: { ok: boolean; found: boolean; qty?: number | null } | null | undefined,
+): boolean {
+  return position?.ok === true && position.found === false && position.qty === 0;
+}
+
 /**
  * 이 포지션이 만든 보호주문 번호 전부.
  *
@@ -156,6 +163,25 @@ export function cancelLedger(i: {
       // **없는 것은 사실이므로 통과다** — 없애는 것이 목적이었다.
       return { id, state: 'CANCEL_CONFIRMED', note: `${id}: 거래소에 없습니다 (취소 요청 전에 이미 사라졌습니다)` };
     }
+    // **거절과 부재가 같이 오면 모순이지 완료가 아니다.**
+    //
+    // #552 의 자리다. Binance 보호주문은 Algo 서비스(`/fapi/v1/algoOrder`)에
+    // 걸리는데, 취소 뒤 다시 읽는 목록은 **정규 장부**(`/fapi/v1/openOrders`)
+    // 뿐이다 — Algo 주문은 그 목록에 처음부터 들어오지 않는다. 그래서
+    // "목록에 없다"가 "지워졌다"의 근거가 되지 못한다.
+    //
+    // 가짜 거래소로 실행해 확인한 값: `DELETE /fapi/v1/order` 가
+    // `Unknown order sent. (code -2011)` 로 거절했는데 재조회 목록이
+    // 비어 있어 `CANCEL_CONFIRMED · ok=true · CLEAR` 로 적혔다.
+    //
+    // 거래소가 "그런 주문 없다"고 답한 것을 우리가 "지웠다"로 옮기면,
+    // 남아 있는 보호주문 위로 다음 진입이 열린다.
+    if (!a.httpOk) {
+      return { id, state: 'CANCEL_UNKNOWN',
+        note: `${id}: 거래소가 취소를 거절했는데 재조회 목록에도 없습니다`
+          + ' — 그 목록이 이 주문의 장부가 아닐 수 있어 지워졌다고 적지 않습니다'
+          + ` (응답 ${a.response || '취소 실패'})` };
+    }
     return { id, state: 'CANCEL_CONFIRMED', note: `${id}: 취소 확인 (재조회에서 사라짐)` };
   });
 
@@ -220,8 +246,7 @@ export function orphanCancelGate(i: {
 }): { ok: boolean; code: string; targets: string[]; reason: string } {
   const blocked = (code: string, reason: string) =>
     ({ ok: false, code, targets: [] as string[], reason });
-  if (!i.position || i.position.ok !== true || i.position.found !== false ||
-      i.position.qty !== 0) {
+  if (!confirmedFlatPosition(i.position)) {
     return blocked('POSITION_NOT_FLAT', '포지션 0을 확인하지 못했습니다 — 보호주문을 취소하지 않습니다');
   }
   if (!i.ledgerReadable) {

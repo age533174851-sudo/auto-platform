@@ -404,4 +404,72 @@ export function runPaperExitSweepMoreTests() {
     eq(state.positions.p1.status, 'open');
     eq(state.accounts.u1.balance, 10_000);
   });
+
+  // ── 방향을 못 읽은 줄은 「없음」이 아니라 「미룸」이다 ──────
+  //
+  // 기준 SHA `b1032e91` 에서 같은 5줄을 넣고 실행한 값:
+  //   scanned=5 actions=4 unknownMarks=0   (`'SHORT'` 한 줄만 살았다)
+  // 즉 방향 표기가 다른 줄들이 **전부 청산으로 닫혔다.**
+  test('★ 방향을 못 읽은 줄은 닫지도 않고, 0으로 세지도 않는다', () => {
+    const base = { symbol: 'BTCUSDT', fillPrice: 100, quantity: 1,
+      stopLoss: 105, takeProfit: 90, liquidationPrice: 112, openedAt: 1_000_000 };
+    const plan = paperExitPlan({
+      positions: [
+        { id: 'short-ok',    side: 'SHORT', ...base },
+        { id: 'short-lower', side: 'short', ...base },   // 표기만 다르다 — 읽어야 한다
+        { id: 'sell',        side: 'SELL',  ...base },   // 방향을 모른다
+        { id: 'empty',       side: '',      ...base },
+        { id: 'nul',         side: null,    ...base },
+      ] as any,
+      marks: new Map([['BTCUSDT', 97]]),   // 숏에게 **이익** 구간
+      nowMs: 2_000_000,
+    });
+    eq(plan.scanned, 5);
+    eq(plan.actions.length, 0, `이익 중인 숏을 닫았다: ${plan.actions.map(a => a.positionId).join(',')}`);
+    eq(plan.unreadableSides, 3);
+    eq(plan.unreadableSideIds.join(','), 'sell,empty,nul');
+    assert(/방향\(LONG\/SHORT\)을 읽지 못해/.test(plan.reason), `사유가 방향을 말하지 않는다 — ${plan.reason}`);
+  });
+
+  test('★ 방향을 읽은 줄은 그대로 닫힌다 — 관문이 전부를 막은 것이 아니다', () => {
+    const base = { symbol: 'BTCUSDT', fillPrice: 100, quantity: 1,
+      stopLoss: 105, takeProfit: 90, liquidationPrice: 112, openedAt: 1_000_000 };
+    const plan = paperExitPlan({
+      positions: [
+        { id: 'a', side: 'SHORT', ...base },
+        { id: 'b', side: 'short', ...base },
+      ] as any,
+      marks: new Map([['BTCUSDT', 106]]),   // 숏 손절 105 를 넘었다
+      nowMs: 2_000_000,
+    });
+    eq(plan.unreadableSides, 0);
+    eq(plan.actions.length, 2, '표기가 달라도 둘 다 닫혀야 한다');
+    eq(plan.actions.every(a => (a as any).exitReason === 'SL'), true);
+    eq(plan.reason, '');
+  });
+
+  test('★ 못 구한 시세와 못 읽은 방향을 한 사유에 둘 다 적는다', () => {
+    const base = { fillPrice: 100, quantity: 1, stopLoss: 95, takeProfit: 110,
+      liquidationPrice: 80, openedAt: 1_000_000 };
+    const plan = paperExitPlan({
+      positions: [
+        { id: 'no-mark', symbol: 'ETHUSDT', side: 'LONG', ...base },
+        { id: 'no-side', symbol: 'BTCUSDT', side: 'SELL', ...base },
+      ] as any,
+      marks: new Map([['BTCUSDT', 100]]),   // ETHUSDT 는 없다
+      nowMs: 2_000_000,
+    });
+    eq(plan.unknownMarks, 1);
+    eq(plan.unreadableSides, 1);
+    assert(/현재가를 못 구해/.test(plan.reason) && /방향\(LONG\/SHORT\)을 읽지 못해/.test(plan.reason),
+      `둘 중 하나가 빠졌다 — ${plan.reason}`);
+  });
+
+  test('★ 빈 목록은 두 개수 모두 0 이고 그것은 "확인했고 없다"는 뜻이다', () => {
+    const plan = paperExitPlan({ positions: [], marks: new Map(), nowMs: 1 });
+    eq(plan.unreadableSides, 0);
+    eq(plan.unreadableSideIds.length, 0);
+    eq(plan.reason, '열린 모의 포지션이 없습니다');
+  });
+
 }

@@ -240,4 +240,36 @@ export function runSpotStrategyTests() {
   test('변화가 없으면 RSI는 중립이다', () => {
     eq(rsiLast(Array.from({ length: 30 }, () => 100)), 50);
   });
+
+  console.log('[적립 주기 — 모르는 것을 "산 적 없음"으로 적지 않는다]');
+
+  test('마지막 매수 시각을 못 읽으면 적립 전략은 사지 않는다', () => {
+    const unknown = ctx({ lastBuyAt: null, lastBuyUnknown: true });
+    for (const id of ['dca', 'ma-dca'] as const) {
+      const r = runSpotStrategy(id, unknown, { intervalDays: 7, period: 20 });
+      eq(r.action, 'HOLD', `${id} 가 모르는 주기에서 샀다`);
+      assert(/읽지 못/.test(r.reason), `${id} 가 이유를 적지 않는다: ${r.reason}`);
+    }
+  });
+
+  test('"산 적 없음"과 "못 읽음"은 다른 상태다', () => {
+    // 산 적 없으면 사야 맞다 — 못 읽음 가드가 이것까지 막으면 안 된다
+    eq(runSpotStrategy('dca', ctx({ lastBuyAt: null })).action, 'BUY');
+    eq(runSpotStrategy('dca', ctx({ lastBuyAt: null, lastBuyUnknown: false })).action, 'BUY');
+    // 못 읽었으면 보류다
+    eq(runSpotStrategy('dca', ctx({ lastBuyAt: null, lastBuyUnknown: true })).action, 'HOLD');
+  });
+
+  test('못 읽음은 주기가 지난 뒤에도 사지 않는다', () => {
+    // lastBuyAt 이 같이 와도 "못 읽음"이 이긴다 — 그 값을 믿을 수 없다
+    const stale = ctx({ lastBuyAt: NOW - 30 * DAY, lastBuyUnknown: true });
+    eq(runSpotStrategy('dca', stale, { intervalDays: 7 }).action, 'HOLD');
+  });
+
+  test('주기 안이면 못 읽음이 아니어도 보류다 (기존 판단 유지)', () => {
+    const inside = ctx({ lastBuyAt: NOW - 1 * DAY, lastBuyUnknown: false });
+    const r = runSpotStrategy('dca', inside, { intervalDays: 7 });
+    eq(r.action, 'HOLD');
+    assert(/6일 남았/.test(r.reason), `남은 일수를 적지 않는다: ${r.reason}`);
+  });
 }

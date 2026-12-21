@@ -7,7 +7,10 @@
 //  2. 점수 차이가 작으면 NO TRADE. "하루 1회"는 최대치지 의무가 아니다.
 //  3. AI는 축별 점수만 산출하고, 진입가·손절·익절은 계산 엔진이 정한다.
 
-import { evaluateVeto, type VetoInput, type VetoResult, type VetoRule } from './riskVeto';
+import {
+  evaluateVeto, vetoUnverifiedNote,
+  type VetoInput, type VetoResult, type VetoRule,
+} from './riskVeto';
 
 export type BattleSide = 'LONG' | 'SHORT' | 'NO_TRADE';
 
@@ -263,6 +266,19 @@ export function evaluateBattle(
       suggestedStopPct = undefined;
       suggestedTpPct = undefined;
     }
+    // ★ **확인하지 못한 규칙을 이 문장에도 적는다.**
+    //
+    //   차단되지 않았다는 것이 "위험을 다 확인했다"는 뜻은 아니다. 숫자가
+    //   깨진 입력에서는 `evaluateVeto`가 한 규칙도 판정하지 못하고, 그때
+    //   `vetoed`는 false다 — `NaN`과의 비교가 모두 false이기 때문이다.
+    //   예전에는 그 사실이 `veto.unverified`에만 있고 **이 문장에는 없었다.**
+    //   그래서 "위험 11개 확인"과 "하나도 확인 못 함"이 화면에서 같은
+    //   문장이었다(실행 확인: 둘 다 `LONG 우세 (64 : 36) · …`).
+    //
+    //   `side`는 바꾸지 않는다 — 여기서 고치는 것은 **무엇을 확인했다고
+    //   말하는가**다. 차단 정책을 바꾸는 것은 별개의 결정이다.
+    const note = vetoUnverifiedNote(veto, opts.vetoRules);
+    if (note) reason = `${reason} · ${note}`;
   }
 
   return {

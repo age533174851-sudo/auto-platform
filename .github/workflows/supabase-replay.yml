@@ -56,6 +56,7 @@ on:
       - 'scripts/check-paper-spot-holdings.mjs'
       # 위험 마이그레이션 승인 경로 — 러너와 그 증명이 바뀌면 반드시 돌아야 한다
       - 'scripts/apply-migrations.mjs'
+      - 'scripts/lib/paper-half-policy-replay.mjs'
       - 'scripts/approval-path-proof.mjs'
       - 'scripts/approval-path-mutations.mjs'
       - '.github/workflows/supabase-replay.yml'
@@ -82,6 +83,7 @@ on:
       - 'scripts/check-paper-spot-holdings.mjs'
       # 위험 마이그레이션 승인 경로 — 러너와 그 증명이 바뀌면 반드시 돌아야 한다
       - 'scripts/apply-migrations.mjs'
+      - 'scripts/lib/paper-half-policy-replay.mjs'
       - 'scripts/approval-path-proof.mjs'
       - 'scripts/approval-path-mutations.mjs'
       - '.github/workflows/supabase-replay.yml'

@@ -186,7 +186,9 @@ export async function POST(req: NextRequest) {
     // `user_id AND paper_account_id`로 예산을 센다. 여기가 사용자 전체를
     // 세면 미리보기와 최종 판정이 다른 예산을 본다.
     let accountId: string;
-    let balance: number;
+    // 잔고는 **원문 그대로** 들고 간다. 읽는 일은 아래 `availableBalance`
+    // 한 곳이 한다 — 읽기 라우트(`/api/paper/account`)와 같은 판정이다.
+    let rawBalance: unknown;
     if (challengeAccountId) {
       // 소유권은 위에서 이미 확인했다. 그래도 `user_id`로 함께 좁힌다 —
       // 한 곳만 보면 언젠가 그 한 곳이 빠진다.
@@ -197,12 +199,16 @@ export async function POST(req: NextRequest) {
       // 사유가 뒤바뀐다 — 모름으로 두고 계획 단계에서 막는다.
       if (!Number.isFinite(b)) throw new Error('챌린지 계좌 잔고를 읽지 못했습니다');
       accountId = challengeAccountId;
-      balance = b;
+      rawBalance = ca?.balance;
     } else {
       const scope = await resolvePaperScope(sb, uid);
       if (paperScopeFailed(scope)) throw new Error(scope.reason);
       accountId = scope.accountId;
-      balance = Number(acct.balance) || 0;
+      // 예전 한 줄은 `Number(acct.balance) || 0`이었다. 못 읽은 잔고가 0이
+      // 되어 계획이 "가상 잔고가 부족합니다 — 보유 0.00 USDT. 충전하세요"를
+      // 냈다 — **없는 부족분을 채우라고 했다.** 챌린지 경로는 이미 모름으로
+      // 막고 있었다. 경로가 둘인데 한쪽만 고쳐진 상태였다.
+      rawBalance = acct?.balance;
     }
     // **조회 실패는 "열린 포지션 0건"이 아니다.**
     // 예전에는 `error`를 버리고 `data`만 썼다. SELECT가 실패하면 `open`이
@@ -226,12 +232,14 @@ export async function POST(req: NextRequest) {
     //
     // 예전 한 줄은 `Number(p.margin) || 0`이었다. 못 읽은 증거금을 0으로
     // 세어 **가용 잔고가 실제보다 커졌고**, 그 상태로 진입이 통과했다.
-    const { usedMarginOf } = await import('@/lib/engine/paperAvailable');
+    const { usedMarginOf, availableBalance } = await import('@/lib/engine/paperAvailable');
     const used = usedMarginOf(open);
     if (used.unreadable > 0) {
       throw new Error(`열린 포지션 ${used.unreadable}건의 증거금을 읽지 못했습니다`);
     }
-    available = balance - used.used;
+    // 못 읽은 잔고는 null — 0이 아니다. null이면 `buildPaperPlan`이
+    // "잔고를 확인하지 못했습니다"로 막는다.
+    available = availableBalance(rawBalance, used);
   } catch {
     available = null;   // 모르면 buildPaperPlan이 막는다
   }

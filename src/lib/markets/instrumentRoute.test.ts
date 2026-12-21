@@ -23,6 +23,7 @@
 // 여기서는 **입력을 넣고 나온 값**만 본다.
 import { test, eq, assert } from '../../test/harness';
 import { detailTargetOf, isCompletePair, coinEvidence, KIND_FIELDS } from './instrumentRoute';
+import { QUOTES, QUOTE_NAMES } from './pair';
 
 const sym = (s: string) => detailTargetOf({ symbol: s, category: 'coin' })?.symbol ?? null;
 
@@ -56,6 +57,52 @@ export function runInstrumentRouteTests() {
     eq(sym('BTCETH'), 'BTCETH');
     eq(isCompletePair('ETHBTC'), true);
     eq(isCompletePair('BTCETH'), true);
+  });
+
+  // ══ 실제로 났던 고장: 결제통화 목록이 두 벌이었다 ══
+  //
+  // 이 파일이 `['USDT','USDC','BUSD','BTC','ETH']`를 **한 벌 더** 적고
+  // 있었다. `pair.ts`의 정본은 `FDUSD`·`BNB`를 받고 `BUSD`는 안 받는다.
+  // 겹치지 않는 쪽이 조용히 틀렸다 (a5f8cb53에서 실측):
+  //
+  //     BTCFDUSD → BTCFDUSDUSDT
+  //     ETHBNB   → ETHBNBUSDT
+  //
+  // 둘 다 거래소에 없는 심볼이고, 예외는 나지 않는다.
+
+  test('★ 정본 목록의 통화로 호가된 쌍에 USDT를 또 붙이지 않는다', () => {
+    eq(sym('BTCFDUSD'), 'BTCFDUSD');
+    eq(sym('ETHBNB'), 'ETHBNB');
+    eq(isCompletePair('BTCFDUSD'), true);
+    eq(isCompletePair('ETHBNB'), true);
+  });
+
+  // ★ 목록이 **다시 갈라지면** 이 시험이 빨개진다.
+  //
+  // 위의 두 줄은 지금 갈라진 통화만 막는다. `pair.ts`에 통화가 하나 더
+  // 늘고 이쪽이 안 따라오면 그건 또 조용히 지나간다. 그래서 정본을
+  // **돌면서** 본다 — 새 통화도 자동으로 들어온다.
+  test('★ 정본 QUOTES의 모든 통화가 완성 쌍으로 읽힌다 (갈라짐 자체를 막는다)', () => {
+    for (const q of QUOTES) {
+      assert(isCompletePair(`XYZ${q}`), `XYZ${q}가 완성 쌍으로 안 읽혔다 — 목록이 갈라졌다`);
+      assert((QUOTE_NAMES as readonly string[]).includes(q), `QUOTE_NAMES에 ${q}가 없다`);
+    }
+  });
+
+  test('★ 통화 이름만 오면 완성이 아니다 — 앞에 기초자산이 있어야 한다', () => {
+    // `BTC`·`ETH`와 같은 이유다. 베이스가 비면 쌍이 아니다.
+    eq(isCompletePair('FDUSD'), false);
+    eq(isCompletePair('BNB'), false);
+    eq(sym('FDUSD'), 'FDUSDUSDT');
+    eq(sym('BNB'), 'BNBUSDT');
+  });
+
+  // 상장이 끝난 통화도 **이름으로는 여전히 쌍이다.** 띄울 수 있는지와
+  // 쌍인지는 다른 질문이고, 섞으면 BNBBUSD에 USDT가 또 붙는다.
+  test('★ 상장 끝난 통화로 호가된 쌍도 그대로 둔다 (BUSD)', () => {
+    eq(sym('BNBBUSD'), 'BNBBUSD');
+    eq(isCompletePair('BNBBUSD'), true);
+    eq(isCompletePair('BUSD'), false);
   });
 
   test('소문자·슬래시도 같은 규칙으로 읽는다', () => {
@@ -178,6 +225,22 @@ export function runInstrumentRouteTests() {
     eq(detailTargetOf({}), null);
     eq(detailTargetOf({ symbol: '' }), null);
     eq(detailTargetOf({ symbol: '   ' }), null);
+  });
+
+  // ★ 위 줄만으로는 **양끝 공백 떼기를 지키지 못한다.**
+  //
+  // `{ symbol: '   ' }`에는 코인이라는 증거가 없다. 그래서 `.trim()`을
+  // 지워도 `coinEvidence`가 먼저 null을 돌려주고, 시험은 통과한다 —
+  // 관문 둘이 겹쳐 있어서 **뒤의 관문이 사라진 것을 앞의 관문이 가린다.**
+  // (a5f8cb53에서 `instrument-route-mutations.mjs MUT-IR5`가 실제로
+  // 새 나갔다: 검출 0 / 누락 1.)
+  //
+  // 증거를 붙여서 `coinEvidence`를 통과시킨 뒤에 본다. `.trim()`이 없으면
+  // `'   '`가 빈 값이 아니라고 읽혀 `'   USDT'`라는 심볼이 만들어진다.
+  test('★ 공백만 있는 값은 코인이라 적혀 있어도 열지 않는다 (trim을 지키는 자리)', () => {
+    eq(detailTargetOf({ symbol: '   ', cat: 'coin' }), null);
+    eq(detailTargetOf({ symbol: '\t\n ', cat: 'coin' }), null);
+    eq(detailTargetOf({ id: '  ', sym: '   ', t: 'coin' }), null);
   });
 
   test('이름은 있으면 싣고 없으면 비운다', () => {
