@@ -192,8 +192,24 @@ export function TraderSignalPanel() {
                 {t.tierReason}
               </div>
               <button onClick={async () => {
+                // **이 버튼은 채널만 지우는 것이 아니다.** 서버가 먼저
+                // 함께 사라질 발언 이력을 세어 409 로 돌려준다 — 그
+                // 숫자를 넣어 되묻고, 승인받은 뒤에만 다시 보낸다.
+                // 바로 확인창을 띄우지 않는 이유는, 화면이 들고 있는
+                // 개수가 오래된 값일 수 있기 때문이다.
                 setBusy(true);
-                await post({ action: 'remove_channel', id: t.channel.id });
+                const first = await post({ action: 'remove_channel', id: t.channel.id });
+                if (first.j?.error === 'history_confirm_required') {
+                  const n = first.j?.signals;
+                  const ok = window.confirm(
+                    `${t.channel.name} 채널을 지웁니다.\n\n`
+                    + `발언 이력 ${n}건과 그 성적 장부가 함께 사라집니다 — 되돌릴 수 없습니다.`,
+                  );
+                  if (ok) await post({ action: 'remove_channel', id: t.channel.id, confirmDeleteHistory: true });
+                } else if (!first.r.ok) {
+                  // 세지 못해 막힌 것(503)을 「삭제됨」으로 보이게 두지 않는다.
+                  setErr(errorTextOf(first.j, '채널을 지우지 못했습니다'));
+                }
                 setBusy(false); load();
               }} style={{ ...ghostBtn(), marginTop: 7, minHeight: 28, fontSize: FS.micro }}>삭제</button>
             </div>

@@ -5,6 +5,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { sendTelegramAlert } from '@/lib/notify/telegram';
+// 서버의 기본 시간대는 UTC 다 — 시각은 KST 정본으로 적는다
+import { fmtKst } from '@/lib/autotrade/nextRun';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -25,7 +27,7 @@ export async function POST(req: NextRequest) {
   if (body.test) {
     const res = await sendTelegramAlert({
       level: 'info', eventType: 'test', title: 'Telegram 테스트 알림',
-      message: '✅ TRAIGO 알림 연결이 정상입니다.', fields: { Time: new Date().toLocaleString('ko-KR') },
+      message: '✅ TRAIGO 알림 연결이 정상입니다.', fields: { Time: fmtKst(Date.now()) },
     }, sb);
     return NextResponse.json({ ok: res.ok, throttled: res.throttled, error: res.error });
   }

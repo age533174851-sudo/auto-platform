@@ -2,7 +2,9 @@
 // Docs: https://bybit-exchange.github.io/docs/v5/
 import { createHmac } from 'crypto';
 import { parseLossless } from './losslessJson';
+import { exchangeBalanceIsConfirmedEmpty, exchangeBalanceTotal } from './types';
 import type { TestResult, ExchangeBalance } from './types';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 const BASE = 'https://api.bybit.com';
 
@@ -37,14 +39,9 @@ export async function testBybit(key: string, secret: string): Promise<TestResult
     const result = await bbFetch('/v5/account/wallet-balance', key, secret, { accountType: 'UNIFIED' });
     const list = result?.list?.[0]?.coin || [];
     const balances: ExchangeBalance[] = list
-      .filter((c: any) => parseFloat(c.equity) > 0)
-      .slice(0, 20)
-      .map((c: any) => ({
-        currency: c.coin,
-        free:     parseFloat(c.availableToWithdraw || c.availableToBorrow || '0'),
-        locked:   parseFloat(c.locked || '0'),
-        total:    parseFloat(c.equity || '0'),
-      }));
+      .map(rowOf)
+      .filter((b: ExchangeBalance) => !exchangeBalanceIsConfirmedEmpty(b))
+      .slice(0, 20);
     return { success: true, message: `연결 성공 · ${balances.length}개 자산`, balances,
       permissions: { read: true, trading: false, withdrawal: false }, latencyMs: Date.now()-t0 };
   } catch (e: any) {
@@ -52,14 +49,27 @@ export async function testBybit(key: string, secret: string): Promise<TestResult
   }
 }
 
+/**
+ * 잔고 한 줄을 읽는 **정본**. 연결 시험과 잔고 조회가 같은 응답을
+ * 같게 읽어야 한다 — 예전에는 `testBybit`이 `availableToWithdraw`를
+ * 못 읽으면 `availableToBorrow`로 넘어갔고 `getBalancesBybit`은
+ * 그냥 `'0'`을 썼다. **같은 응답에서 「사용 가능 1200」과
+ * 「사용 가능 0」이 둘 다 나왔다.**
+ *
+ * UNIFIED 계좌는 `availableToWithdraw`를 빈 문자열로 보낼 수 있다.
+ * 빈 칸은 「0」이 아니라 「모른다」다.
+ */
+function rowOf(c: any): ExchangeBalance {
+  const free = positionAmountOrNull(c?.availableToWithdraw) ?? positionAmountOrNull(c?.availableToBorrow);
+  const locked = positionAmountOrNull(c?.locked);
+  // equity가 잔고 합계다. 없으면 합계를 모르는 것이지 0이 아니다.
+  const total = positionAmountOrNull(c?.equity) ?? exchangeBalanceTotal(free, locked);
+  return { currency: String(c?.coin ?? ''), free, locked, total };
+}
+
 export async function getBalancesBybit(key: string, secret: string): Promise<ExchangeBalance[]> {
   const result = await bbFetch('/v5/account/wallet-balance', key, secret, { accountType: 'UNIFIED' });
   return (result?.list?.[0]?.coin || [])
-    .filter((c: any) => parseFloat(c.equity) > 0)
-    .map((c: any) => ({
-      currency: c.coin,
-      free:  parseFloat(c.availableToWithdraw || '0'),
-      locked: parseFloat(c.locked || '0'),
-      total:  parseFloat(c.equity || '0'),
-    }));
+    .map(rowOf)
+    .filter((b: ExchangeBalance) => !exchangeBalanceIsConfirmedEmpty(b));
 }

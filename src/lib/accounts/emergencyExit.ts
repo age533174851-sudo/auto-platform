@@ -10,7 +10,10 @@
 // ─────────────────────────────────────────────────────────────
 
 import type { HubState, HubAccount, HubPosition, EmergencyResult } from './types';
-import { positionUnrealized } from './store';
+// 닫았을 때의 값은 **한 곳에서** 판정한다. 예전에는 이 파일이 같은 식을
+// 직접 다시 썼고(그래서 `positionUnrealized` import 는 쓰이지도 않았다),
+// 못 읽은 칸이 그 산수에 들어가 NaN 이 총계와 계좌에 퍼졌다.
+import { closeProceeds, accountMoneyOrNull } from './positionClose';
 
 export interface EmergencyOptions {
   closeSpot: boolean;      // 현물도 함께 매도할지
@@ -28,6 +31,8 @@ export function executeEmergency(state: HubState, opts: EmergencyOptions): Emerg
   let closedLeveraged = 0;
   let closedSpot = 0;
   let notClosed = 0;
+  // 못 읽어서 손대지 않은 포지션 수. **사용자가 고른 유지와 구분한다**
+  let unreadable = 0;
   let realizedPnl = 0;
   let cashRecovered = 0;
 
@@ -47,6 +52,18 @@ export function executeEmergency(state: HubState, opts: EmergencyOptions): Emerg
     let accCash = 0;
 
     const positions = Array.isArray(acc.positions) ? acc.positions : [];
+
+    // ── 계좌의 돈 칸을 못 읽으면 **이 계좌의 포지션은 건드리지 않는다** ──
+    //
+    // 기준을 모르면 더한 결과도 모르는 값이다. 봇은 그래도 멈춘다 — 그건
+    // 돈 칸을 읽지 않아도 되는 일이고, 사용자가 누른 것이다.
+    const base = accountMoneyOrNull(acc);
+    if (base === null) {
+      notClosed += positions.length;
+      unreadable += positions.length;
+      return { ...acc, botActive: newBotActive, positions };
+    }
+
     // 레버리지 우선 정리 — leverage 큰 것부터 정렬
     const sorted = [...positions].sort((a, b) => (b.leverage || 0) - (a.leverage || 0));
 
@@ -72,11 +89,18 @@ export function executeEmergency(state: HubState, opts: EmergencyOptions): Emerg
         continue;
       }
 
-      const direction = p.side === 'short' ? -1 : 1;
-      const r = (p.currentPrice - p.avgPrice) * p.qty * direction;
-      const cash = p.side === 'spot'
-        ? p.currentPrice * p.qty
-        : (p.avgPrice * p.qty / (p.leverage || 1)) + r;
+      // **못 읽은 포지션은 닫지 않는다.** 장부에서 지우면 화면에서 줄이
+      // 사라져 "정리됐다"로 읽히고, NaN 이 총계에 섞여 formatKRW 가 ₩0 을
+      // 그린다 — 0 은 "움직인 돈이 없다"는 뜻이다.
+      const proceeds = closeProceeds(p);
+      if (proceeds === null) {
+        notClosed += 1;
+        unreadable += 1;
+        remaining.push(p);
+        continue;
+      }
+      const r = proceeds.realized;
+      const cash = proceeds.cash;
 
       accRealized += r;
       accCash += cash;
@@ -92,10 +116,12 @@ export function executeEmergency(state: HubState, opts: EmergencyOptions): Emerg
       ...acc,
       botActive: newBotActive,
       positions: remaining,
-      realizedPnl: (acc.realizedPnl || 0) + accRealized,
-      todayPnl: (acc.todayPnl || 0) + accRealized,
-      cash: (acc.cash || 0) + accCash,
-      balance: (acc.balance || 0) + accRealized,
+      // 읽은 값에만 더한다 — `|| 0` 은 못 읽은 잔고를 **회수 대금만 남은
+      // 잔고**로 조용히 바꿨다.
+      realizedPnl: base.realizedPnl + accRealized,
+      todayPnl: base.todayPnl + accRealized,
+      cash: base.cash + accCash,
+      balance: base.balance + accRealized,
     };
   });
 
@@ -106,6 +132,7 @@ export function executeEmergency(state: HubState, opts: EmergencyOptions): Emerg
     closedLeveraged,
     closedSpot,
     notClosed,
+    unreadable,
     realizedPnl,
     cashRecovered,
   };

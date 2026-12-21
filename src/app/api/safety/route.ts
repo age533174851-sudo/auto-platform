@@ -9,6 +9,7 @@ import {
   sendNotificationWithFallback,
 } from '@/lib/safety';
 import type { PreOrderInput } from '@/lib/safety/types';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 // ── Simple admin check (add proper auth in production) ────────
 // 하드코딩 폴백을 두지 않는다. 예전에는 'traigo-admin-dev'가 기본값이었는데,
@@ -53,7 +54,39 @@ export async function GET(req: NextRequest) {
 
   // ── Audit log ─────────────────────────────────────────────
   if (action === 'audit') {
-    const limit  = Math.min(100, parseInt(searchParams.get('limit') || '50'));
+    // **개수를 못 읽으면 「0건」으로 적지 않는다.**
+    //
+    // `Math.min(100, parseInt('abc'))` 는 **NaN** 이고, `getAuditLog` 의
+    // `filtered.slice(0, NaN)` 은 **빈 배열**이다. 기준 SHA `ee08802a` 코드에
+    // 직접 돌려 본 값 (저장된 감사 사건 3건):
+    //
+    //     ?limit=20    -> limit 20   count 3
+    //     ?limit=abc   -> limit NaN  count 0   ← 사건이 있는데 「0건」
+    //     ?limit=true  -> 같다
+    //     ?limit=      -> 같다 ('' 은 falsy 라 '50' 으로 가지만 trim 뒤 빈 값도 같은 자리)
+    //     ?limit=-5    -> limit -5   count 0   ← 같다
+    //     ?limit=0x10  -> limit 16   (16진수를 읽는다)
+    //     ?limit=1e1   -> limit 1    ('e' 앞에서 끊는다)
+    //
+    // 감사 로그에 「0건」은 **「사건이 없었다」로 읽힌다.** 확인하지 못한 것은
+    // 통과가 아니다 (`CLAUDE.md`). 읽기는 이 파일의 POST 가 쓰는 것과 같은
+    // 정본(`positionAmountOrNull`)을 쓴다.
+    const rawLimit = searchParams.get('limit');
+    let limit = 50;
+    if (rawLimit != null && rawLimit.trim() !== '') {
+      const n = positionAmountOrNull(rawLimit);
+      if (n == null || !Number.isInteger(n) || n < 1 || n > 100) {
+        return NextResponse.json({
+          error: n == null ? 'limit_unreadable' : 'limit_out_of_range',
+          message: n == null
+            ? `조회 개수를 수로 읽지 못했습니다 (limit=${rawLimit.slice(0, 20)}) `
+              + '— 감사 로그를 읽지 않았습니다'
+            : `조회 개수가 범위를 벗어났습니다 (limit=${n}, 가능 1~100) `
+              + '— 감사 로그를 읽지 않았습니다',
+        }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+      }
+      limit = n;
+    }
     const target = isAdmin(req) ? (searchParams.get('userId') || uid) : uid;
     const events = getAuditLog(target, limit);
     return NextResponse.json({ events, count: events.length });
@@ -84,17 +117,64 @@ export async function POST(req: NextRequest) {
 
   // ── Pre-order validation ──────────────────────────────────
   if (action === 'validate-order') {
+    // 보낸 값이 수로 읽히지 않으면 **관문에 넘기지 않고 거절한다.**
+    //
+    // 예전에는 `parseFloat(body.leverage || '1')` 이었다. 그 한 줄이 세
+    // 관문을 동시에 껐다. `parseFloat(true)` 는 NaN 이고 `validatePreOrder`
+    // 의 검사는 모두 `if (값 > 한도)` 모양이라, NaN 이면 비교가 전부
+    // false 가 되어 통과(`else`) 쪽으로 간다. 실제로 이 라우트를 돌려 잰
+    // 값이다 (maxLeverage 10 · maxPositionSizeKRW 500만):
+    //
+    //   leverage: true  → allowed=true
+    //                     "레버리지 NaNx"   pass
+    //                     "포지션 크기 OK"  pass
+    //                     "손절 조건 OK"    pass   ← 가장 비싼 줄
+    //
+    // 마지막 줄이 가장 비싸다. 손절가를 요구하는 관문이 `leverage >= 5`
+    // 로 판단하므로, **배율을 못 읽으면 손절 없는 고배율 주문이
+    // "손절 조건 OK"로 통과한다.** 감사 로그에도 NaN 은 `null` 로 적혀
+    // 「안 보냈다」와 구분되지 않았다.
+    //
+    // 배열도 막는다. `parseFloat([50])` 은 `parseFloat("50")` 이라 **50**
+    // 이고 `parseFloat("50abc")` 도 50 이다 — 보낸 적 없는 배율이 실제
+    // 배율이 됐다. `stopLoss: [9000000]` 은 실제 손절가가 되어 배율 7x
+    // 에서 「손절가 필수」 관문을 그냥 지났다.
+    //
+    // 읽히는 값은 **지금과 똑같이** 관문에 넘긴다. 보내지 않은 칸(falsy)
+    // 의 기존 기본값도 그대로다 — 이 자리에서 유효한 주문을 더 막지
+    // 않는다. 한도·정책은 `validatePreOrder` 한 곳에 그대로 둔다.
+    const LABELS: Record<string, string> = {
+      quantity: '수량', price: '가격', leverage: '배율',
+      stopLoss: '손절가', takeProfit: '익절가',
+    };
+    const read = (key: string): number | null | undefined => {
+      const raw = body[key];
+      if (!raw) return undefined;            // falsy → 아래 기존 기본값
+      return positionAmountOrNull(raw);      // 수가 아니면 null
+    };
+    const nums: Record<string, number | undefined> = {};
+    for (const key of ['quantity', 'price', 'leverage', 'stopLoss', 'takeProfit']) {
+      const n = read(key);
+      if (n === null) {
+        return NextResponse.json({
+          error: `${key}_unreadable`,
+          message: `${LABELS[key]}을(를) 수로 읽지 못해 안전 검사를 할 수 없습니다`,
+        }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+      }
+      nums[key] = n;
+    }
+
     const input: PreOrderInput = {
       userId:      uid,
       connectionId:body.connectionId || '',
       exchange:    body.exchange || '',
       symbol:      body.symbol || '',
       side:        body.side || 'buy',
-      quantity:    parseFloat(body.quantity || '0'),
-      price:       parseFloat(body.price || '0'),
-      leverage:    parseFloat(body.leverage || '1'),
-      stopLoss:    body.stopLoss ? parseFloat(body.stopLoss) : undefined,
-      takeProfit:  body.takeProfit ? parseFloat(body.takeProfit) : undefined,
+      quantity:    nums.quantity ?? 0,
+      price:       nums.price ?? 0,
+      leverage:    nums.leverage ?? 1,
+      stopLoss:    nums.stopLoss,
+      takeProfit:  nums.takeProfit,
       mode:        body.mode || 'paper',
       webhookId:   body.webhookId,
       strategyId:  body.strategyId,
@@ -111,8 +191,40 @@ export async function POST(req: NextRequest) {
   // ── Record trade result (for consecutive loss tracking) ───
   if (action === 'record-result') {
     const { isWin, lossAmount } = body;
-    recordTradeResult(uid, !!isWin);
-    if (!isWin && lossAmount > 0) recordLoss(uid, parseFloat(lossAmount));
+    // 승패를 모르면 기록하지 않는다. 문자열 "false"도 truthy라 연패를 지웠다.
+    if (typeof isWin !== 'boolean') {
+      return NextResponse.json({
+        error: 'is_win_unreadable',
+        message: '승패를 확인하지 못해 연속 손실과 손실 금액을 바꾸지 않았습니다',
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+
+    // 손실 금액도 같은 정본으로 읽는다. 예전에는 `lossAmount > 0` 뒤에
+    // `parseFloat(lossAmount)` 였다. `true > 0` 은 `1 > 0` 이라 **통과하고**
+    // `parseFloat(true)` 는 NaN 이므로, 일일 손실 합계가 **NaN** 이 됐다.
+    // 한 번 NaN 이 되면 `todayLoss >= maxDailyLoss` 가 영원히 false 라서
+    // 한도 관문이 통과한다. 실행으로 잰 값:
+    //
+    //   정상 60만원 손실 → 한도 BLOCK "일일 손실 한도 초과: ₩600,000"
+    //   lossAmount: true → 한도 pass  "일일 손실 한도 내 (NaN%)" · 경고 0
+    //
+    // `[50000]` 같은 배열도 `parseFloat("50000")` 이라 실제 손실로 적혔다.
+    //
+    // **쓰지 않는 칸으로 막지 않는다.** 이긴 회차(`isWin`)는 손실 금액을
+    // 쓰지 않으므로, 그때 온 읽을 수 없는 값으로 승패 기록을 막지 않는다.
+    const usesLoss = !isWin;
+    const lossSent = usesLoss && lossAmount != null && lossAmount !== '';
+    const loss = lossSent ? positionAmountOrNull(lossAmount) : null;
+    if (lossSent && loss == null) {
+      // 아무것도 적지 않고 거절한다 — 반만 적힌 장부를 만들지 않는다.
+      return NextResponse.json({
+        error: 'loss_amount_unreadable',
+        message: '손실 금액을 수로 읽지 못해 일일 손실에 더하지 않았습니다',
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+
+    recordTradeResult(uid, isWin);
+    if (loss != null && loss > 0) recordLoss(uid, loss);
     logAudit({ userId: uid, action: 'TRADE_RESULT', resource: body.symbol || '?', detail: { isWin, lossAmount }, result: 'success' });
     return NextResponse.json({ ok: true });
   }
@@ -134,9 +246,55 @@ export async function POST(req: NextRequest) {
 
   // ── Manual cooldown (user or admin) ──────────────────────
   if (action === 'set-cooldown') {
-    const minutes = parseInt(body.minutes || '60');
+    // **쿨다운을 걸지 못했는데 「걸었다」고 적지 않는다.**
+    //
+    // 바로 위 `validate-order` 는 이미 정본으로 읽는데, 같은 파일의 이
+    // 자리만 `parseInt(body.minutes || '60')` 로 남아 있었다 — 같은 판단이
+    // 두 곳에 있으면 언젠가 한쪽만 고쳐진다 (`CLAUDE.md` 의 고장 ②).
+    //
+    // `setCooldown` 은 `Date.now() + minutes * 60_000` 을 넣고
+    // `isInCooldown` 은 `until ? Date.now() < until : false` 로 읽는다.
+    // **NaN 은 falsy 라 「쿨다운 없음」이 된다** — 즉 못 읽은 값은 관문을
+    // 거는 게 아니라 **여는** 쪽으로 떨어진다. 음수도 과거 시각이라 같다.
+    //
+    // 기준 SHA `9ba32c72` 코드에 이 라우트를 직접 돌려 잰 값
+    // (`scripts/test-cooldown-minutes-canon.mjs` 가 같은 표를 지킨다):
+    //
+    //     minutes        응답       HTTP  실제 쿨다운   남은 분
+    //     30             30         200   걸림          30
+    //     'abc'          null       200   **안 걸림**   NaN   ← ok:true 로 답했다
+    //     true           null       200   **안 걸림**   NaN
+    //     {}             null       200   **안 걸림**   NaN
+    //     -5             -5         200   **안 걸림**   0
+    //     '1e3'          1          200   걸림          1     ← 1000분 요청이 1분
+    //     '0x10'         16         200   걸림          16    ← 16진수를 읽는다
+    //     '30abc'        30         200   걸림          30
+    //
+    // NaN 은 JSON 에서 `null` 로 나간다. 즉 화면은 `{ok:true, minutes:null}`
+    // 을 받고, 감사 로그에도 `result=success` 로 적혔다 — 쿨다운이 하나도
+    // 걸리지 않은 회차가 전부 「성공」으로 남는다.
+    //
+    // falsy(0 · '' · null · 없음)는 **기존대로** 기본 60분이다. 지금 동작하는
+    // 입력을 이 자리에서 더 막지 않는다.
+    let minutes = 60;
+    if (body.minutes) {
+      const n = positionAmountOrNull(body.minutes);
+      if (n == null || !Number.isInteger(n) || n < 1) {
+        return NextResponse.json({
+          error: n == null ? 'minutes_unreadable' : 'minutes_out_of_range',
+          message: n == null
+            ? '쿨다운 분을 수로 읽지 못했습니다 '
+              + `(minutes=${String(body.minutes).slice(0, 20)}) — 쿨다운을 걸지 않았습니다`
+            : `쿨다운 분이 범위를 벗어났습니다 (minutes=${n}, 1 이상의 정수) `
+              + '— 쿨다운을 걸지 않았습니다',
+        }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+      }
+      // 상한은 그대로 24시간이다. **다만 깎은 값을 응답·감사 로그에 적는다**
+      // — 예전에는 1440 을 걸어 놓고 보낸 값(예: 5000)을 그대로 돌려줬다.
+      minutes = Math.min(n, 1440);
+    }
     const target  = isAdmin(req) ? (body.userId || uid) : uid;
-    setCooldown(target, Math.min(minutes, 1440)); // max 24h
+    setCooldown(target, minutes);
     logAudit({ userId: uid, action: 'MANUAL_COOLDOWN', resource: target, detail: { minutes }, result: 'success' });
     return NextResponse.json({ ok: true, minutes });
   }

@@ -20,6 +20,8 @@
 // 나머지 조각들이 실제보다 커 보이고, 그 그림은 아무 표시 없이 그럴듯하다.
 // 그래서 한 칸이라도 못 읽으면 비율 자체를 내지 않는다.
 
+import { positionAmountOrNull } from '../engine/closeEvidence';
+
 import type { WalletEnv } from './wallet';
 
 /** 왜 값이 없는가 */
@@ -395,11 +397,15 @@ export interface SleeveAccount extends StrategyAccount {
 }
 
 /** `Number(null)`은 0이다. 못 읽은 것을 0으로 적지 않으려면 이걸 거쳐야 한다 */
-const numOrNull = (v: any): number | null => {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-};
+/**
+ * `Number(null)`은 0이다. 못 읽은 것을 0으로 적지 않으려면 이걸 거쳐야
+ * 한다 — 그리고 **읽는 일 자체는 정본 하나**가 한다.
+ *
+ * 전에는 여기서 `Number(v)`로 읽어서 `' '`·`'\t'`·`[]` 가 **배정 0 / OK**,
+ * `'0x3e8'`·`[1000]` 이 **배정 1000 / OK** 가 됐다 (실행으로 확인) —
+ * 못 읽은 칸을 「확인된 값」으로 적던 것이다.
+ */
+const numOrNull = positionAmountOrNull;
 const cellOrFail = (v: any): Cell => {
   const n = numOrNull(v);
   return n == null ? cellOf(null, 'FAILED') : cellOf(n);
@@ -435,9 +441,15 @@ export function sleeveAccountsOf(
 
     // 보유 포지션 수. `positions`는 {심볼: 수량}이고 0은 없는 것이다.
     const pos = r?.positions;
-    const activePositions: Cell = pos && typeof pos === 'object' && !Array.isArray(pos)
-      ? cellOf(Object.values(pos).filter(v => numOrNull(v) != null && Number(v) !== 0).length)
-      : cellOf(null, 'FAILED');
+    // **한 칸이라도 못 읽으면 개수가 아니라 FAILED 다.** 못 읽은 칸을
+    // 빼고 세면 그 수가 「확인된 보유 수」로 화면에 적힌다 — 전에는
+    // `{BTC:'abc'}`·`{BTC:true}` 가 **0건 / OK**(=보유 없음 확인)였다.
+    const posNums = pos && typeof pos === 'object' && !Array.isArray(pos)
+      ? Object.values(pos).map(v => numOrNull(v))
+      : null;
+    const activePositions: Cell = posNums == null || posNums.some(n => n == null)
+      ? cellOf(null, 'FAILED')
+      : cellOf(posNums.filter(n => n !== 0).length);
 
     const connId = String(r?.connection_id ?? '');
     return {

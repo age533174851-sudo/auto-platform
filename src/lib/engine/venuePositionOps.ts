@@ -109,8 +109,16 @@ export async function readOpenPosition(c: VenueCreds, symbol: string): Promise<O
       if (pos == null) {
         return { ok: false, found: false, qty: null, side: null, error: 'Gate 포지션 조회 실패' };
       }
-      const size = Number((pos as any).size);
-      if (!Number.isFinite(size)) {
+      const rawSize = (pos as any).size;
+      const text = typeof rawSize === 'string' ? rawSize.trim() : '';
+      // Number(null/''/false/[])는 0이다. 관측한 10진수 수량만 읽는다.
+      const decimal = typeof rawSize === 'number' || (typeof rawSize === 'string'
+        && /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(text));
+      const size = decimal ? Number(rawSize) : NaN;
+      // 0이 아닌 문자열이 수치 범위 아래로 사라진 것도 잔여 0이 아니다.
+      const underflow = typeof rawSize === 'string' && size === 0
+        && /[1-9]/.test(text.split(/[eE]/)[0]);
+      if (!Number.isFinite(size) || underflow) {
         return { ok: true, found: true, qty: null, side: null, error: null };
       }
       // 계약 수를 기초자산 수량으로 되돌린다. 단위가 섞이면 "0.002가

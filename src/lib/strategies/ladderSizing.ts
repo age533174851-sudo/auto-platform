@@ -7,7 +7,11 @@
 //   $100 ~ $999      → $10
 //   $1,000 ~ $9,999  → $100
 //   $10,000 ~ $99,999 → $1,000
-//   $100,000 도달     → 사이클 종료 → 전략 자본을 $100으로 리셋 (초과분은 보호 자산)
+//   $100,000 도달     → 사이클 종료 → 전략 자본을 `CYCLE_BASE`로 리셋 (초과분은 보호 자산)
+//
+// 주석에 금액을 적지 않는다. 예전에는 "$100으로 리셋"이라고 적혀 있었는데
+// 코드는 `CYCLE_BASE = 1_000`이었다 — **돈이 걸린 자리에서 주석이 10배
+// 틀렸다.** 상수를 가리키면 갈라질 수 없다.
 //
 // 승급/강등 기준을 분리한다(히스테리시스). $1,000을 찍었다 $950이 됐다고
 // 증거금이 계속 오르내리면 안 된다.
@@ -61,9 +65,36 @@ export interface LadderDecision {
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
+/**
+ * 돈 칸을 읽는다. **유한수가 아니면 null이다.**
+ *
+ * ★ 왜 필요한가 — 쓰여 있는 잠금이 작동하지 않았다
+ * ─────────────────────────────────────────────────
+ * 이 파일에는 이미 "최소 구간 아래면 거래 불가" 잠금이 있다. 그런데
+ * `NaN < 100`은 **false**라서 그 줄을 그냥 지나간다. 결과(28ba1be9 실측):
+ *
+ *     잔고 NaN · 2단계   → 2단계 · 1회 증거금 $100   · locked=false
+ *     잔고 NaN · 3단계   → 3단계 · 1회 증거금 $1000  · locked=false
+ *     잔고 undefined     → 2단계 · 1회 증거금 $100   · locked=false
+ *     잔고 Infinity      → "사이클 목표 달성" (거짓 이유로 잠김)
+ *     잔고 null          → 예외 (하필 '거래 불가' 메시지를 만드는 줄에서)
+ *
+ * 대조군은 정확히 잠긴다: 잔고 50 · -500 → `locked=true`. 즉 **숫자를
+ * 못 읽은 것이 "거래해도 된다"로 읽혔다.** 정책을 바꾸는 것이 아니라
+ * 이미 쓰여 있는 잠금이 쓰여 있는 대로 작동하게 하는 수정이다.
+ */
+const money = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null;
+
+/**
+ * 잔고에 해당하는 구간. 못 읽은 잔고는 가장 낮은 구간으로 떨어지는데,
+ * **그 자체로는 거래 허용이 아니다** — `evaluateLadder`가 먼저 잠근다.
+ */
 export function tierForEquity(equity: number): LadderTier {
+  const e = money(equity);
+  if (e === null) return LADDER_TIERS[0];
   for (let i = LADDER_TIERS.length - 1; i >= 0; i--) {
-    if (equity >= LADDER_TIERS[i].minEquity) return LADDER_TIERS[i];
+    if (e >= LADDER_TIERS[i].minEquity) return LADDER_TIERS[i];
   }
   return LADDER_TIERS[0];
 }
@@ -74,7 +105,33 @@ export function tierForEquity(equity: number): LadderTier {
  * 강등: 잔고가 현재 구간 하한 × DEMOTE_BUFFER 아래 → 강등 (히스테리시스)
  */
 export function evaluateLadder(state: LadderState): LadderDecision {
-  const equity = state.realizedEquity;
+  // 깨진 단계 번호로 `LADDER_TIERS[...]`를 읽으면 undefined가 되어 아래에서
+  // 예외가 난다. `cycleLocked` 분기는 이미 `|| LADDER_TIERS[0]`로 막아
+  // 두었는데 주 경로는 안 막혀 있었다 — 같은 판단을 한 곳에 둔다.
+  const rawIndex = money(state?.currentTierIndex);
+  const tierIndex = rawIndex === null
+    ? 0
+    : clamp(Math.trunc(rawIndex), 0, LADDER_TIERS.length - 1);
+  // 번호가 깨져서 보정한 것은 승급도 강등도 아니다.
+  const indexWasValid = rawIndex !== null && Math.trunc(rawIndex) === tierIndex;
+
+  // ── 잔고를 읽지 못했으면 거래하지 않는다 ──
+  //
+  // 이 파일의 "최소 구간 아래면 거래 불가"는 `NaN < 100 === false` 때문에
+  // 통째로 새 나갔다. 못 읽은 잔고로 증거금을 정하는 것은 금액을 지어내는
+  // 것이므로 이유를 적고 잠근다. `Infinity`를 "목표 달성"으로 읽지 않기
+  // 위해 목표 판정보다 **먼저** 본다.
+  const equityOrNull = money(state?.realizedEquity);
+  if (equityOrNull === null) {
+    return {
+      tier: LADDER_TIERS[tierIndex], margin: 0,
+      promoted: false, demoted: false,
+      cycleComplete: false, locked: true,
+      message: '전략 자본을 숫자로 읽지 못했습니다 — 증거금을 정할 수 없어 거래하지 않습니다',
+      progressPct: 0,
+    };
+  }
+  const equity = equityOrNull;
 
   // ── 사이클 목표 달성 ──
   if (equity >= CYCLE_TARGET) {
@@ -90,7 +147,7 @@ export function evaluateLadder(state: LadderState): LadderDecision {
 
   if (state.cycleLocked) {
     return {
-      tier: LADDER_TIERS[state.currentTierIndex] || LADDER_TIERS[0],
+      tier: LADDER_TIERS[tierIndex],
       margin: 0, promoted: false, demoted: false,
       cycleComplete: false, locked: true,
       message: state.lockReason || '사이클이 잠겨 있습니다',
@@ -98,7 +155,7 @@ export function evaluateLadder(state: LadderState): LadderDecision {
     };
   }
 
-  const current = LADDER_TIERS[clamp(state.currentTierIndex, 0, LADDER_TIERS.length - 1)];
+  const current = LADDER_TIERS[tierIndex];
   const naturalTier = tierForEquity(equity);
 
   let tier = current;
@@ -130,12 +187,19 @@ export function evaluateLadder(state: LadderState): LadderDecision {
   const span = nextPromotionAt - tier.minEquity;
   const progressPct = clamp(((equity - tier.minEquity) / (span || 1)) * 100, 0, 100);
 
+  // 깨진 번호를 보정한 것을 승급·강등이라고 적지 않는다 — 실제로 움직인
+  // 것이 아니라 읽을 수 없는 값을 대신한 것이다.
+  const realPromotion = promoted && indexWasValid;
+  const realDemotion = demoted && indexWasValid;
+
   let message = `${tier.label} · 1회 증거금 $${tier.margin}`;
-  if (promoted) message = `승급! ${tier.label}로 올라가 증거금이 $${tier.margin}이 됩니다`;
-  if (demoted) message = `강등: ${tier.label}로 내려가 증거금이 $${tier.margin}이 됩니다`;
+  if (realPromotion) message = `승급! ${tier.label}로 올라가 증거금이 $${tier.margin}이 됩니다`;
+  if (realDemotion) message = `강등: ${tier.label}로 내려가 증거금이 $${tier.margin}이 됩니다`;
+  if (!indexWasValid) message = `${tier.label} · 1회 증거금 $${tier.margin} (저장된 단계 번호를 읽지 못해 ${tier.label}로 봅니다)`;
 
   return {
-    tier, margin: tier.margin, promoted, demoted,
+    tier, margin: tier.margin,
+    promoted: realPromotion, demoted: realDemotion,
     cycleComplete: false, locked: false,
     message, nextPromotionAt, progressPct,
   };
@@ -143,7 +207,9 @@ export function evaluateLadder(state: LadderState): LadderDecision {
 
 /**
  * 사이클 완료 처리 — 초과 수익을 보호 자산으로 빼고 자본을 리셋한다.
- * 실제 총자산을 $100으로 만드는 게 아니라, 이 전략의 기준 자본만 리셋한다.
+ * 실제 총자산을 건드리는 게 아니라 이 전략의 기준 자본만 `CYCLE_BASE`로
+ * 리셋한다. (예전 주석은 "$100으로"라고 적었는데 코드는 `CYCLE_BASE = 1_000`
+ * 이었다 — 금액은 상수를 가리켜 갈라지지 않게 한다.)
  */
 export interface CycleResetResult {
   newCapital: number;
@@ -154,7 +220,10 @@ export interface CycleResetResult {
 }
 
 export function completeCycle(state: LadderState): CycleResetResult {
-  const excess = Math.max(0, state.realizedEquity - CYCLE_BASE);
+  // 못 읽은 잔고로 초과분을 계산하면 `NaN`이 보호 금액에 누적된다.
+  // 읽지 못했으면 **0을 빼돌린다** — 지어낸 금액을 장부에 올리지 않는다.
+  const eq = money(state?.realizedEquity);
+  const excess = eq === null ? 0 : Math.max(0, eq - CYCLE_BASE);
   return {
     newCapital: CYCLE_BASE,
     protectedAmount: excess,

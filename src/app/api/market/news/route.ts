@@ -1,5 +1,6 @@
 // /api/market/news — Aggregated news (NewsAPI + Finnhub + mock fallback)
 import { NextRequest, NextResponse } from 'next/server';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 export const dynamic = 'force-dynamic';
 
 interface NewsItem {
@@ -67,7 +68,42 @@ export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const category = (searchParams.get('category') || 'all').toLowerCase();
   const query    = searchParams.get('q') || searchParams.get('query') || '';
-  const limit    = parseInt(searchParams.get('limit') || '30');
+
+  // **못 읽은 조회 개수를 외부 API 요청에 실어 보내지 않는다.**
+  //
+  // 이 값은 아래에서 NewsAPI 요청의 `pageSize=` 에 그대로 들어간다.
+  // 기준 SHA `9ba32c72` 코드에 이 라우트를 직접 호출해 잰 **나간 pageSize**:
+  //
+  //     limit        나간 pageSize
+  //     (없음)       30
+  //     'abc'        **NaN**        ← 못 읽은 값을 외부에 보냈다
+  //     true         **NaN**
+  //     ' '(공백)    **NaN**
+  //     'Infinity'   **NaN**
+  //     '0x10'       16             ← 16진수를 읽는다
+  //     '1e3'        1              ← 1000 요청이 1
+  //     '20개'       20             ← 접두만 읽었다
+  //     '2,0'        2
+  //     '-5'         -5             ← 음수를 보냈다
+  //
+  // 형제 라우트(`/api/fmp/news` · `/api/mcap` · `/api/safety`)와 **같은
+  // 정본**으로 읽는다. 상한은 새로 두지 않는다 — 지금 되는 입력을 여기서
+  // 더 막지 않고, 못 읽은 것만 막는다.
+  const rawLimit = searchParams.get('limit');
+  let limit = 30;
+  if (rawLimit != null && rawLimit !== '') {
+    const n = positionAmountOrNull(rawLimit);
+    if (n == null || !Number.isInteger(n) || n < 1) {
+      return NextResponse.json({
+        ok: false,
+        error: n == null ? 'limit_unreadable' : 'limit_out_of_range',
+        message: n == null
+          ? `조회 개수를 수로 읽지 못했습니다 (limit=${rawLimit.slice(0, 20)}) — 0건이라는 뜻이 아닙니다`
+          : `조회 개수는 1 이상의 정수여야 합니다 (limit=${rawLimit.slice(0, 20)})`,
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+    limit = n;
+  }
 
   const newsKey = process.env.NEWS_API_KEY || '';
   const finnKey = process.env.FINNHUB_API_KEY || '';

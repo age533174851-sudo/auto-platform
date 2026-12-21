@@ -46,15 +46,16 @@ export async function POST(req: NextRequest) {
   let userIds: string[] = [];
   if (uid) userIds = [uid];
   else if (admin) {
-    // **못 읽은 것을 "사용자 0명"으로 적지 않는다.** 예전에는 `error`를
-    // 버리고 `[]`로 넘어가 `ok:true · users:0`을 답했다 — 워커는 그것을
-    // 성공으로 읽고 아무 로그도 남기지 않는다. 판정은 `ingestUserIdsOf`에
-    // 있고 시험이 붙어 있다.
-    const { data, error: usersErr } = await (sb as any).from('exchange_connections').select('user_id');
-    const ids = ingestUserIdsOf(data, usersErr);
+    // Both existing fixes share one decoder. A failed/partial read must not
+    // become an empty successful run; the worker already reports HTTP errors.
+    let ids: string[] | null = null;
+    try {
+      const { data, error: usersErr } = await (sb as any).from('exchange_connections').select('user_id');
+      ids = ingestUserIdsOf(data, usersErr);
+    } catch { /* Rejected DB promises have the same unreadable contract. */ }
     if (ids == null) {
       return NextResponse.json({
-        ok: false, error: 'users_unreadable',
+        ok: false, error: 'users_unreadable', users: null,
         message: '수집할 사용자 목록을 읽지 못했습니다 — 사용자가 없다는 뜻이 아닙니다',
       }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
     }
@@ -144,7 +145,7 @@ export async function POST(req: NextRequest) {
         if (!creds.ok) throw new Error((creds as any).message || (creds as any).error || '키를 읽지 못했습니다');
         const key = (creds as any).key, secret = (creds as any).secret, testnet = (creds as any).testnet;
 
-        const { pageVerdictOf, pageBudgetExhausted, MAX_PAGES_PER_RUN } =
+        const { incomeTimeMsOf, pageVerdictOf, pageBudgetExhausted, MAX_PAGES_PER_RUN } =
           await import('@/lib/ledger/incomePaging');
 
         // 거래소별로 **따로** 한 장을 읽는다. 한쪽의 규칙을 다른 쪽에
@@ -156,7 +157,8 @@ export async function POST(req: NextRequest) {
             return raw == null ? null : raw.map((d: any) => ({
               incomeType: String(d?.incomeType ?? ''),
               income: Number(d?.income),
-              time: Number(d?.time),
+              // null·공백·배열을 0/시각으로 확정하면 페이지 판정에서 원래 결측을 볼 수 없다.
+              time: incomeTimeMsOf(d?.time) ?? Number.NaN,
               symbol: d?.symbol ? String(d.symbol) : null,
               // **문자열이다** — int64를 숫자로 다루면 끝자리가 뭉개진다 (#139)
               tranId: d?.tranId != null ? String(d.tranId) : null,
@@ -189,7 +191,7 @@ export async function POST(req: NextRequest) {
             collected.push(...page);
 
             const v = pageVerdictOf({
-              times: page.map(r => Number(r.time)),
+              times: page.map(r => r.time),
               limit: PAGE_LIMIT, windowFromMs: windowFrom,
             });
 

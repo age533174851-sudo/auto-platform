@@ -20,6 +20,32 @@
 export const QUOTES = ['USDT', 'USDC', 'FDUSD', 'BTC', 'BNB', 'ETH'] as const;
 export type Quote = typeof QUOTES[number];
 
+/**
+ * 심볼 **이름에 나타나는** 견적통화 전부.
+ *
+ * 왜 `QUOTES`와 따로 두는가
+ * ─────────────────────────
+ * 두 질문이 다르다. "목록에 띄울 수 있나"는 `QUOTES`가 답하고, "이 이름이
+ * 이미 완성된 거래쌍인가"는 이쪽이 답한다. 상장이 끝난 통화(`BUSD`)로
+ * 호가된 이름은 **여전히 쌍이다** — 띄울 수 없을 뿐이다.
+ *
+ * 왜 한 곳에 모으는가 — 실제로 갈라져 있었다
+ * ──────────────────────────────────────────
+ * `instrumentRoute.ts`가 이 목록을 **한 벌 더** 적고 있었다. 그쪽은
+ * `BUSD`를 알고 `FDUSD`·`BNB`를 몰랐다. 그래서 완성된 쌍이 미완성으로
+ * 읽혀 USDT가 한 번 더 붙었다 (a5f8cb53에서 실측):
+ *
+ *     BTCFDUSD → BTCFDUSDUSDT    ← 거래소에 없는 심볼
+ *     ETHBNB   → ETHBNBUSDT      ← 같은 문제
+ *
+ * 그 심볼이 차트·호가·봉 조회로 그대로 흘러가서 **"거래가 없는 종목"처럼
+ * 보인다.** 오류는 나지 않는다.
+ *
+ * `QUOTES`를 펼쳐서 만든다 — 베껴 적으면 또 갈라진다. 이렇게 두면
+ * `QUOTES`에 통화를 더할 때 이쪽이 **자동으로** 따라온다.
+ */
+export const QUOTE_NAMES = [...QUOTES, 'BUSD'] as const;
+
 export function isSupportedQuote(q: string | null | undefined): boolean {
   return (QUOTES as readonly string[]).includes(String(q || '').toUpperCase());
 }

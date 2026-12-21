@@ -38,6 +38,7 @@
 // 그래서 이 화면은 장부가 실제로 들고 있는 값만 적는다. 모르는 것은 `—`다.
 import React from 'react';
 import { C, FS, NUM } from '@/components/terminal/theme';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import type { PaperLedgerPosition } from '@/lib/trading/usePaperLedger';
 import type { PaperCloseReview } from '@/lib/trading/usePaperCloseReview';
 
@@ -133,12 +134,14 @@ export function PositionItem({ position, closeReview, auth }: {
   );
 }
 
-/** **못 읽은 값은 `—`다.** 0으로 적으면 청산가가 0인 포지션으로 읽힌다. */
+/** **못 읽은 값은 `—`다.** 0으로 적으면 청산가가 0인 포지션으로 읽힌다.
+ *
+ * 판정은 **복제하지 않고 정본을 쓴다.** 예전 이 함수의 본문은 `Number(v)`가
+ * 유한한지만 봤고, 그래서 `'0x10'`을 **16.00 으로 그렸다** — 서버가 같은
+ * 글자를 16 으로 내보내던 것과 짝이 맞는 구멍이었다. */
 function num(v: any, digits = 2): string {
-  if (v == null || v === '' || typeof v === 'boolean') return '—';
-  const n = Number(v);
-  if (!Number.isFinite(n)) return '—';
-  return n.toFixed(digits);
+  const n = positionAmountOrNull(v);
+  return n == null ? '—' : n.toFixed(digits);
 }
 
 function Cell({ label, value, testid }: { label: string; value: string; testid: string }) {

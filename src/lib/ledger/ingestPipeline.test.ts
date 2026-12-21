@@ -45,12 +45,29 @@ export function runIngestPipelineTests() {
     eq(ingestUserIdsOf({ user_id: 'u1' } as any, null), null);
   });
 
-  test('읽은 목록은 중복 없이, 빈 사용자 id 없이 돌려준다', () => {
+  test('확인된 사용자 목록은 중복 없이 돌려준다', () => {
     const ids = ingestUserIdsOf([
       { user_id: 'u1' }, { user_id: 'u2' }, { user_id: 'u1' },
-      { user_id: null }, { user_id: '' }, {},
     ], null)!;
     eq(ids.join(','), 'u1,u2');
+  });
+
+  test('불명 사용자 행을 버려 부분 목록을 완전한 목록으로 만들지 않는다', () => {
+    for (const row of [null, {}, { user_id: null }, { user_id: '' }]) {
+      eq(ingestUserIdsOf([{ user_id: 'u1' }, row], null), null);
+    }
+  });
+
+  test('숫자·객체를 사용자 ID로 강제 변환하지 않는다', () => {
+    for (const user_id of [0, 123, false, {}, []]) {
+      eq(ingestUserIdsOf([{ user_id }], null), null);
+    }
+  });
+
+  test('공백 ID를 고치거나 빈 목록으로 바꾸지 않는다', () => {
+    for (const user_id of [' ', ' u1', 'u1 ']) {
+      eq(ingestUserIdsOf([{ user_id }], null), null);
+    }
   });
 
   test('정말 연결이 없으면 빈 목록이다 — 그건 실패가 아니다', () => {

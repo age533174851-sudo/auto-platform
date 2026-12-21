@@ -80,20 +80,22 @@ export function runChallengeDisplayTests() {
 
   // ── 진행률 (표시 전용) ──
   test('진행률은 0~100으로 자른다 — 성적이 아니라 막대다', () => {
-    eq(challengeProgressPct({ balance: 11000, initialEquity: 10000, targetEquity: 12000 }), 50);
-    eq(challengeProgressPct({ balance: 99999, initialEquity: 10000, targetEquity: 12000 }), 100);
-    eq(challengeProgressPct({ balance: 1, initialEquity: 10000, targetEquity: 12000 }), 0);
+    // 입력이 `balance`(현금) → `netPnl`(거래로 번 돈)으로 바뀌었다. 이 시험이
+    // 고정하려던 것(클램프)은 그대로다 — 아래 ⑧이 왜 바꿨는지 적는다.
+    eq(challengeProgressPct({ netPnl: 1000, initialEquity: 10000, targetEquity: 12000 }), 50);
+    eq(challengeProgressPct({ netPnl: 89999, initialEquity: 10000, targetEquity: 12000 }), 100);
+    eq(challengeProgressPct({ netPnl: -9999, initialEquity: 10000, targetEquity: 12000 }), 0);
   });
 
   test('★ 못 읽은 값이 있으면 0%가 아니라 null이다', () => {
-    eq(challengeProgressPct({ balance: null, initialEquity: 10000, targetEquity: 12000 }), null);
-    eq(challengeProgressPct({ balance: 11000, initialEquity: null, targetEquity: 12000 }), null);
-    eq(challengeProgressPct({ balance: 11000, initialEquity: 10000, targetEquity: null }), null);
+    eq(challengeProgressPct({ netPnl: null, initialEquity: 10000, targetEquity: 12000 }), null);
+    eq(challengeProgressPct({ netPnl: 1000, initialEquity: null, targetEquity: 12000 }), null);
+    eq(challengeProgressPct({ netPnl: 1000, initialEquity: 10000, targetEquity: null }), null);
   });
 
   test('목표가 시작금 이하이면 진행률을 만들지 않는다 — 0으로 나누지 않는다', () => {
-    eq(challengeProgressPct({ balance: 11000, initialEquity: 10000, targetEquity: 10000 }), null);
-    eq(challengeProgressPct({ balance: 11000, initialEquity: 10000, targetEquity: 9000 }), null);
+    eq(challengeProgressPct({ netPnl: 1000, initialEquity: 10000, targetEquity: 10000 }), null);
+    eq(challengeProgressPct({ netPnl: 1000, initialEquity: 10000, targetEquity: 9000 }), null);
   });
 
   // ── 남은 기간 ──
@@ -126,4 +128,51 @@ export function runChallengeDisplayTests() {
     eq(challengeDaysLeft(endsAt, now, 'WEIRD'), null);
     eq(challengeDaysLeft(endsAt, now, null), null);
   });
+
+  // ══ 진행 바가 **현금**으로 그려지고 있었다 ══
+  //
+  // `challengeProgressPct` 는 `(balance − initial) / (target − initial)` 을
+  // 썼다. `balance` 는 현금이고 총자산이 아니다. 그래서 거래로 번 돈이 0인데도
+  // 막대가 움직였다 (기준 main `42e1ee90` 실측, 시작 10,000 · 목표 12,000):
+  //
+  //   증거금 3,000 이 묶여 현금 7,000   →  **0%**   (「하나도 못 왔다」로 보인다)
+  //   51,258.32 를 충전해 현금 61,258.32 →  **100%** (막대가 가득 찬다)
+  //
+  // 막대가 뜻해야 하는 것은 「거래로 번 돈이 목표 폭의 몇 %인가」다. 그 값은
+  // `challengeView` 가 정본(`paperReturnVerdict`)으로 이미 구해 `netPnl` 에
+  // 담아 준다. **못 구했으면 막대를 그리지 않는다 — 0% 도 아니다.**
+
+  test('★★ 충전은 막대를 움직이지 않는다', () => {
+    // **현금과 함께 넘긴다.** 고치기 전에는 `balance` 를 읽어 100% 를 냈다.
+    eq(challengeProgressPct({
+      balance: 61258.32, netPnl: 0, initialEquity: 10000, targetEquity: 12000,
+    } as any), 0);
+    // 현금 없이 손익만 줘도 같은 답이다
+    eq(challengeProgressPct({
+      netPnl: 0, initialEquity: 10000, targetEquity: 12000,
+    }), 0);
+  });
+
+  test('★★ 증거금이 묶인 것도 막대를 움직이지 않는다', () => {
+    // 평가손익 0 · 실현 0 → 거래로 번 돈 0. 현금이 7,000 이어도 0% 다.
+    eq(challengeProgressPct({
+      balance: 7000, netPnl: 0, initialEquity: 10000, targetEquity: 12000,
+    } as any), 0);
+  });
+
+  test('★ 실제로 번 돈은 막대에 그대로 나온다 (대조군)', () => {
+    eq(challengeProgressPct({ netPnl: 1000, initialEquity: 10000, targetEquity: 12000 }), 50);
+    eq(challengeProgressPct({ netPnl: 2000, initialEquity: 10000, targetEquity: 12000 }), 100);
+    eq(challengeProgressPct({ netPnl: 4000, initialEquity: 10000, targetEquity: 12000 }), 100);
+    eq(challengeProgressPct({ netPnl: -500, initialEquity: 10000, targetEquity: 12000 }), 0);
+  });
+
+  test('★★ 거래로 번 돈을 못 구했으면 막대를 그리지 않는다', () => {
+    eq(challengeProgressPct({ netPnl: null, initialEquity: 10000, targetEquity: 12000 }), null);
+    eq(challengeProgressPct({ initialEquity: 10000, targetEquity: 12000 } as any), null);
+    // 목표 폭이 없으면 전부터 null 이었다 — 그대로다
+    eq(challengeProgressPct({ netPnl: 500, initialEquity: 10000, targetEquity: 10000 }), null);
+    eq(challengeProgressPct({ netPnl: 500, initialEquity: null, targetEquity: 12000 }), null);
+  });
+
 }

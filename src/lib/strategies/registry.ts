@@ -268,7 +268,31 @@ export function resolveStrategy(input: {
  */
 export const LEGACY_STRATEGY_ID: StrategyId = 'daily-ladder';
 
-export function strategyIdOfRow(row: { strategy_id?: any } | null | undefined): StrategyId {
+/**
+ * 예약 한 줄이 **적어 둔** 전략 id. 판정은 하지 않는다.
+ *
+ * ★ 예전에는 모르는 값을 조용히 계단식으로 바꿨다
+ * ────────────────────────────────────────────────
+ *     return BY_ID.has(raw) ? raw : LEGACY_STRATEGY_ID;
+ *
+ * 비어 있는 옛 줄을 계단식으로 보는 것은 근거가 있다(위 주석). 그런데
+ * **값이 적혀 있는데 모르는 값일 때**까지 계단식으로 바꾸는 것은 짐작이고,
+ * 그 짐작은 `resolveStrategy` 가 바로 아래에서 적어 둔 규칙과 정면으로
+ * 어긋난다:
+ *
+ *     "모르는 전략입니다 — **기본 전략으로 대신 돌리지 않습니다.**
+ *      고르지 않은 전략이 계좌에서 도는 것을 막습니다"
+ *
+ * 같은 판단이 두 곳에 있었고 둘이 갈라져 있었다. 위쪽이 먼저 값을 바꿔
+ * 버려서 아래쪽 규칙은 **한 번도 발동하지 못했다.** 그래서 오타 하나,
+ * 혹은 앞으로 생길 `user:<id>` 같은 새 id 가 들어오면 사용자가 고르지
+ * 않은 전략(계단식)이 그 계좌에서 돈다.
+ *
+ * 이제 적혀 있는 값은 **그대로** 돌려준다. 모르는 값인지는
+ * `resolveStrategy` 한 곳이 판정하고 `UNKNOWN_STRATEGY` 로 막는다.
+ */
+export function strategyIdOfRow(row: { strategy_id?: any } | null | undefined): string {
   const raw = String(row?.strategy_id ?? '').trim();
-  return BY_ID.has(raw) ? (raw as StrategyId) : LEGACY_STRATEGY_ID;
+  // 비어 있을 때만 옛 줄로 본다. 적혀 있으면 그 값이 답이다.
+  return raw === '' ? LEGACY_STRATEGY_ID : raw;
 }

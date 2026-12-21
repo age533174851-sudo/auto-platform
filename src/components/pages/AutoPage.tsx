@@ -12,6 +12,7 @@ import { SettingField, settingInput } from '@/components/ui/SettingField';
 import AssetLogo from '../AssetLogo';
 import { loadSettings as loadRiskSettings, MODE_LABEL } from '@/lib/risk/store';
 import { Shield, Edit3, ChevronRight } from 'lucide-react';
+import { PaperOperationsOverview } from '@/components/trading/PaperOperationsOverview';
 import AutoStatusBoard from '../AutoStatusBoard';
 import AutotradeControl from '../AutotradeControl';
 import { probeAuthToken } from '@/lib/auth/authToken';
@@ -584,6 +585,7 @@ function AutoPage({ onNav, currency = 'KRW', onOpenAsset, requireAuth }: { onNav
           그리기만 한다 — 여기서 다시 판단하면 주인이 둘이 된다. */}
       <ExecutionTruthHero rows={schedRows} readError={schedErr} health={snap.health} />
 
+      {group === 'overview' && <PaperOperationsOverview onOpenPaper={onNav && (() => onNav('paper'))} />}
       <ProtectiveOrderBand state={protective} />
 
       {/* **실제로 도는 자동매매**를 여기서 켜고 끈다.

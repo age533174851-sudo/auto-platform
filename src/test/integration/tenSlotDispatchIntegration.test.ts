@@ -56,10 +56,16 @@ function baseVenue(lev = 100): FakeVenue {
     .on(BN_EXINFO, { json: { symbols: [{
       symbol: 'BTCUSDT', filters: [
         { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001' },
+        // 시장가 규격도 명시해 단독 실행이 다른 시험의 메타데이터 캐시에 기대지 않는다.
+        { filterType: 'MARKET_LOT_SIZE', stepSize: '0.001', minQty: '0.001' },
         { filterType: 'MIN_NOTIONAL', notional: '5' },
         { filterType: 'PRICE_FILTER', tickSize: '0.10' },
       ],
     }] } })
+    .on('/fapi/v1/premiumIndex', { json: {
+      symbol: 'BTCUSDT', markPrice: '100000', indexPrice: '100000',
+      lastFundingRate: '0', nextFundingTime: Date.now() + 3_600_000, time: Date.now(),
+    } })
     .on('/fapi/v1/marginType', { json: { code: 200, msg: 'success' } })
     .on('/fapi/v1/account', { json: { positions: [], assets: [] } })
     .on(BN_DUAL, { json: { dualSidePosition: false } })
@@ -608,4 +614,84 @@ export async function runTenSlotDispatchIntegrationTests() {
     // 숫자 모양이 아닌 값은 0으로 바꾸지 않는다
     eq(claimVerdictOf([{ code: CLAIM_DURABLE, slot_index: 'x', campaign_version: 1, live_order_id: 'a' }]).durable, false);
   });
+
+  // ══════════ ⑧ 판정 함수는 **던지지 않는다** ══════════
+  //
+  // `dispatchTenSlot`은 `claimVerdictOf`를 **`try` 밖에서** 부른다 — 판정으로
+  // 답하는 총함수라야 하기 때문이다. 2026-12-04 실측(기준 main `dc2b8625`)에서
+  // 그 계약이 두 모양에서 깨져 있었다.
+
+  test('★ 빈 줄 하나가 와도 판정을 돌려준다 (예외를 던지지 않는다)', () => {
+    // 기준 main 실측:
+    //   claimVerdictOf([null])      → TypeError: Cannot read properties of null
+    //   claimVerdictOf([undefined]) → TypeError: … of undefined
+    // 예외는 dispatchTenSlot 을 빠져나가 off(...) fail-closed 분기를 건너뛴다.
+    // 잃는 것은 전송 차단이 아니라 **재조회**다 — 예약과 의도가 이미 커밋된
+    // 뒤 응답 모양만 못 읽었다면, 그 슬롯은 아무도 이어받지 않는다.
+    for (const data of [[null], [undefined]]) {
+      let v: ReturnType<typeof claimVerdictOf> | null = null;
+      let threw: unknown = null;
+      try { v = claimVerdictOf(data); } catch (e) { threw = e; }
+      eq(threw, null, `${JSON.stringify(data)} 에서 던졌다`);
+      assert(v != null, '판정을 돌려줘야 한다');
+      eq(v!.durable, false, '못 읽은 것은 전송을 열지 않는다');
+      eq(v!.code, null, '못 읽은 코드를 빈 문자열로 바꾸지 않는다');
+      assert((v!.reason ?? '').length > 0, '이유를 비워 두지 않는다');
+    }
+  });
+
+  test('★ 다른 미판독 모양의 판정은 하나도 바뀌지 않았다 (대조군)', () => {
+    // 관문을 더한 것이 기존 판정을 옮기지 않았는지 센다.
+    eq(claimVerdictOf(null).reason, '예약 결과가 비어 있습니다');
+    eq(claimVerdictOf([]).reason, '예약 결과가 비어 있습니다');
+    for (const data of ['x', 5, [{}], ['x'], [5]] as unknown[]) {
+      eq(claimVerdictOf(data).reason, '예약 결과에 코드가 없습니다', String(data));
+    }
+    eq(claimVerdictOf([{ code: 'A' }, { code: 'B' }]).reason,
+      '예약 결과가 2줄입니다 — 한 줄이어야 합니다');
+    // 커밋된 줄은 그대로 전송을 연다 — 기능을 없앤 것이 아니다.
+    const ok = claimVerdictOf([{ code: CLAIM_DURABLE, slot_index: 0, campaign_version: 1, live_order_id: 'a' }]);
+    eq(ok.durable, true);
+    eq(ok.reason, null);
+  });
+
+  // 실제 디스패처를 통해 실패가 반환되는지 본다. 재조회 복구를 구현하거나
+  // 증명하는 시험은 아니다. 모형 RPC/거래소만 쓰고 커밋된 의도는 보존한다.
+  for (const exchange of ['binance', 'gate']) {
+    for (const [label, data] of [
+      ['null row', [null]], ['undefined row', [undefined]], ['sparse row', new Array(1)],
+    ] as Array<[string, unknown]>) {
+      const db = claimedDb({ data }, { exchange });
+      const before = JSON.stringify(db.table('live_orders'));
+      const venue = sendableVenue();
+      const result = await scenario(venue, async () => ({
+        first: await dispatch(db, ENV_ON, { exchange }),
+        second: await dispatch(db, ENV_ON, { exchange }),
+      }));
+      test(`예약 ${exchange}/${label}: 두 번 호출해도 정형 실패·전송0·기존 의도 보존`, () => {
+        assert(!(result instanceof Error), String((result as Error)?.message));
+        const pair = result as { first: Awaited<ReturnType<typeof dispatch>>;
+          second: Awaited<ReturnType<typeof dispatch>> };
+        for (const r of [pair.first, pair.second]) {
+          eq(r.ok, false);
+          eq(r.exec, null);
+          eq(r.claim.durable, false);
+          eq(r.claim.code, null);
+          eq(r.reason, '예약 결과 한 줄이 비어 있습니다');
+        }
+        eq(db.rpcCalls.length, 2, '각 호출당 RPC 한 번, 숨은 재예약 없음');
+        for (const rpc of db.rpcCalls) {
+          eq(rpc.name, 'ten_slot_claim');
+          eq(rpc.args.p_client_order_id, COID);
+          eq(rpc.args.p_caller_user_id, OWNER);
+          eq(rpc.args.p_caller_connection_id, CONN);
+          eq(rpc.args.p_exchange, exchange);
+          eq(rpc.args.p_mode, 'TESTNET');
+        }
+        eq(venue.calls.length, 0, '읽지 못한 예약 뒤에는 거래소 호출도 하지 않는다');
+        eq(db.writes.length, 0, '실행기 CAS나 장부 덮어쓰기를 하지 않는다');
+        eq(JSON.stringify(db.table('live_orders')), before, 'INTENT를 SENT/FAILED로 꾸미지 않는다');
+      });
+    }
+  }
 }

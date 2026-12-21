@@ -73,15 +73,19 @@ export function ingestTargetsOf(rows: ConnectionRow[] | null | undefined): Inges
  * 오류가 같이 왔으면 함께 온 값도 믿지 않는다.
  */
 export function ingestUserIdsOf(
-  rows: Array<{ user_id?: any }> | null | undefined,
+  rows: unknown,
   error: unknown,
 ): string[] | null {
   if (error) return null;
   if (!Array.isArray(rows)) return null;
   const out = new Set<string>();
   for (const r of rows) {
-    const id = r?.user_id == null ? '' : String(r.user_id);
-    if (id) out.add(id);
+    // Dropping an unreadable row would make a partial target list look complete.
+    // Do not manufacture user identities with String(null/object/number).
+    if (!r || typeof r !== 'object' || Array.isArray(r)
+      || typeof r.user_id !== 'string' || !r.user_id
+      || r.user_id.trim() !== r.user_id) return null;
+    out.add(r.user_id);
   }
   return Array.from(out);
 }

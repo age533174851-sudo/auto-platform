@@ -220,3 +220,72 @@ export function paperRowToTrade(r: any): ClosedTrade | null {
     realizedPnl: pnl,
   };
 }
+
+// ══════════ /api/paper/positions — 최근 청산 줄과 요약 ══════════
+//
+// 그 라우트는 `Number(p.realized_pnl)`을 그대로 내보냈다. `Number(null)`은
+// 0이라, 손익을 모르는 청산이 화면(MockAutoTrade "최근 청산")에
+// **"+0.00 USDT" — 본전 거래**로 그려졌다. 요약도 같은 줄을 합계에서는
+// 0으로, 승률에서는 패배로 셌다. 바로 위 `paperRowToTrade`는 같은 줄을
+// 이미 "모름"으로 버리고 있었다 — 같은 판단이 두 곳에서 갈려 있었다.
+//
+// 읽는 규칙은 `paperRowToTrade`와 같다: null·undefined·빈 문자열은 못 읽은
+// 것이고, 숫자로 읽히지 않는 값도 못 읽은 것이다. 진짜 0은 관측이다.
+
+const readPaperNum = (raw: unknown): number | null => {
+  if (raw == null || (typeof raw === 'string' && raw.trim() === '')) return null;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+};
+
+export interface PaperClosedRowView {
+  symbol: unknown;
+  side: unknown;
+  exitReason: unknown;
+  fillPrice: number | null;
+  exitPrice: number | null;
+  /** 못 읽었으면 null — **0(본전)이 아니다** */
+  realizedPnl: number | null;
+  pnlPct: number | null;
+  closedAt: unknown;
+}
+
+export function paperClosedRowView(p: any): PaperClosedRowView {
+  return {
+    symbol: p?.symbol, side: p?.side, exitReason: p?.exit_reason,
+    fillPrice: readPaperNum(p?.fill_price),
+    exitPrice: readPaperNum(p?.exit_price),
+    realizedPnl: readPaperNum(p?.realized_pnl),
+    pnlPct: readPaperNum(p?.pnl_pct),
+    closedAt: p?.closed_at,
+  };
+}
+
+export interface PaperClosedSummary {
+  closedCount: number;
+  /** 손익을 못 읽은 청산 수. 0이 아니면 합계·승률은 null이다 */
+  unknownPnlCount: number;
+  /** 승률(%). 못 읽은 줄이 있거나 청산이 없으면 null */
+  winRate: number | null;
+  /** 실현손익 합계. 못 읽은 줄이 있으면 null — 일부만 더한 값은 합계가 아니다 */
+  totalPnl: number | null;
+}
+
+export function paperClosedSummary(rows: readonly any[] | null | undefined): PaperClosedSummary {
+  const list = Array.isArray(rows) ? rows : [];
+  let unknown = 0, wins = 0, total = 0;
+  for (const r of list) {
+    const pnl = readPaperNum(r?.realized_pnl);
+    if (pnl == null) { unknown++; continue; }
+    if (pnl > 0) wins++;
+    total += pnl;
+  }
+  const known = unknown === 0;
+  return {
+    closedCount: list.length,
+    unknownPnlCount: unknown,
+    winRate: known && list.length > 0 ? (wins / list.length) * 100 : null,
+    totalPnl: known ? total : null,
+  };
+}
