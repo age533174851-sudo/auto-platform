@@ -282,12 +282,13 @@ export default function PortfolioPage({
         <Card style={{ marginBottom: 10 }}>
           <div style={{ color: T.txt, fontWeight: 700, fontSize: 13, marginBottom: 12 }}>자산 비중</div>
           <div style={{ display:'flex', gap: 16, alignItems:'center' }}>
+            {/* DonutChart는 `slices`(조각별 pct)만 읽는다. `data`로 넘기면
+                조각이 하나도 그려지지 않는다 — scripts/test-portfolio-donut-props.mjs */}
             <DonutChart
-              data={portfolioStats.allocationList.map(a => ({
-                label: a.label, value: a.value, color: a.color,
+              slices={portfolioStats.allocationList.map(a => ({
+                pct: a.pct, label: a.label, color: a.color,
               }))}
               size={120}
-              thickness={20}
             />
             <div style={{ flex: 1 }}>
               {portfolioStats.allocationList.map(a => (
