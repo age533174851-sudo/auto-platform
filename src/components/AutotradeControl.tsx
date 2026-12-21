@@ -51,6 +51,7 @@ import SmokeTestPanel from './SmokeTestPanel';
 import SmokeExposureRecovery from './SmokeExposureRecovery';
 import { MIN_CONTROL_TARGET } from '@/lib/ui/panelPrefs';
 import { dueDiagView } from '@/lib/ui/dueDiagView';
+import { reconcileResultView } from '@/lib/ui/reconcileResult';
 
 /**
  * @param onSnapshot 이 화면이 읽은 **그 스냅샷**을 위로 올린다.
@@ -306,14 +307,14 @@ export default function AutotradeControl({ onSnapshot, onReload }: {
       // 알 수 없고, "확정했다"만 뜨면 아직 남은 것을 놓친다.
       // **몇 건을 어떻게 했는지 그대로 보여준다.** '확정했다'만 뜨면
       // 아직 남은 것을 놓치고, 다시 눌러야 하는지도 알 수 없다.
-      const still = Number(j?.stillUnknown) || 0;
-      // 거래소에 **열려 있다고 확인된** 건수는 '모름'이 아니다. 섞어서
-      // 적으면 끝나지 않은 주문을 고장으로 읽는다.
-      const open = Number(j?.stillOpen) || 0;
-      setMsg({ ok: !!j?.ok, text: j?.ok
-        ? `대조 완료 — ${j?.resolved ?? 0}건 확정`
-          + (open ? ` · ${open}건은 거래소에 아직 열려 있음` : '')
-          + (still ? ` · ${still}건은 거래소에도 없어 아직 모름` : '')
+      //
+      // 건수 읽기와 문장은 `reconcileResultView` 한 곳이다 — 아래
+      // '모두 자동 대조'와 같은 응답을 같은 함수로 읽는다. 못 읽은
+      // 건수는 0이 아니고, 서버가 센 '자동 판단 불가'도 빠뜨리지 않는다.
+      const view = reconcileResultView(j);
+      const still = view.counts.stillUnknown;
+      setMsg({ ok: !!j?.ok && view.readable, text: j?.ok
+        ? `대조 완료 — ${view.text}`
           + (still ? ' (거래소에 없다고 성공으로 확정하지 않았습니다)' : '')
         : errorTextOf(j, `대조 실패 (${r.status})`) });
       if (j?.ok) {
@@ -362,26 +363,28 @@ export default function AutotradeControl({ onSnapshot, onReload }: {
         { headers: { Authorization: auth } });
       const j = await r.json();
       const okOrders = r.ok && j?.ok !== false;
-      const resolved = Number(j?.resolved) || 0;
-      const still = Number(j?.stillUnknown) || 0;
+      // 건수는 `reconcileResultView` 한 곳에서 읽는다. 예전에는
+      // `Number(x) || 0`이라 못 읽은 '아직 모름'이 0건이 되어 아래 관문을
+      // 그대로 지나갔다.
+      const view = reconcileResultView(j);
+      const still = view.counts.stillUnknown;
       const note = '/api/orders/reconcile가 함께 처리';
 
       for (const id of ['OPEN_ORDERS', 'ORDER_HISTORY'] as const) {
         push(id, okOrders ? 'OK' : 'FAILED', null, okOrders ? note : errorTextOf(j, `실패 (${r.status})`));
       }
-      const stillOpenN = Number(j?.stillOpen) || 0;
-      push('MATCH_UNKNOWN', okOrders ? 'OK' : 'FAILED', resolved,
-        okOrders
-          ? `${resolved}건 확정`
-            + (stillOpenN ? ` · ${stillOpenN}건은 거래소에 아직 열려 있음` : '')
-            + (still ? ` · ${still}건은 거래소에도 없어 아직 모름` : '')
-          : errorTextOf(j, `실패 (${r.status})`));
-      // **거래소에도 없는 것을 성공으로 확정하지 않는다.**
-      push('SETTLE_LOCAL_ONLY', okOrders ? (still > 0 ? 'FAILED' : 'OK') : 'FAILED',
+      push('MATCH_UNKNOWN', okOrders && view.readable ? 'OK' : 'FAILED', view.counts.resolved,
+        okOrders ? view.text : errorTextOf(j, `실패 (${r.status})`));
+      // **거래소에도 없는 것을 성공으로 확정하지 않는다.** 건수를 못 읽었으면
+      // 남은 것이 없다고도 말할 수 없다.
+      push('SETTLE_LOCAL_ONLY', okOrders && view.settled ? 'OK' : 'FAILED',
         null,
-        still > 0 ? `${still}건은 최종 상태를 못 찾았습니다 — 지우지 않고 남겨 둡니다` : note);
+        !okOrders ? note
+          : still == null ? '남은 미확정 건수를 읽지 못했습니다 — 없다고 보지 않습니다'
+          : still > 0 ? `${still}건은 최종 상태를 못 찾았습니다 — 지우지 않고 남겨 둡니다`
+          : note);
 
-      if (!okOrders || still > 0) {
+      if (!okOrders || !view.settled) {
         // 여기가 안 풀리면 뒤 단계의 비교가 뜻을 잃는다.
         setMsg({ ok: false, text: reconcileRunOf(steps).summary });
         load();
