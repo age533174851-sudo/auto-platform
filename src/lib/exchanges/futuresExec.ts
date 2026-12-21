@@ -794,7 +794,11 @@ export interface UnknownVerdict {
 //   -1007 TIMEOUT          "Send status unknown; execution status unknown."
 //   -1006 UNEXPECTED_RESP  "Execution status unknown."
 //   -1001 DISCONNECTED  ·  -1008 SERVER_BUSY  ·  -1016 SERVICE_SHUTTING_DOWN
-const AMBIGUOUS_BINANCE_CODES = new Set([-1001, -1006, -1007, -1008, -1016]);
+//   -1000 UNKNOWN          "An unknown error occured while processing the request."
+//
+// HTTP 상태가 없는 기존 오류 기록도 -1000을 거절로 읽지 않는다.
+// 새 전송 오류는 HTTP 상태도 보존하므로 아래 HTTP 판정이 본문보다 우선한다.
+const AMBIGUOUS_BINANCE_CODES = new Set([-1000, -1001, -1006, -1007, -1008, -1016]);
 
 // 처리된 뒤에 응답만 잃었을 수 있는 HTTP 상태. 4xx여도 거절로 보지 않는다.
 //   408 Request Timeout · 425 Too Early · 429 Too Many Requests
@@ -818,8 +822,15 @@ const NOT_SENT = /LIMIT은 가격 필요|수량을 모르면|clientOrderId가 �
 /** 전송 계층 오류 — 요청이 나갔는지 자체를 모른다 */
 const TRANSPORT = /응답\s*없음|응답을\s*받지\s*못|타임아웃|timed?\s*out|ETIMEDOUT|ECONNRESET|ECONNABORTED|ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EPIPE|EAI_AGAIN|socket hang up|socket disconnected|premature close|terminated|UND_ERR|network\s*error|fetch failed|aborted|AbortError|TimeoutError/i;
 
-/** 거래소가 스스로 "결과를 모른다"고 적은 문구 */
-const SAYS_UNKNOWN = /execution status unknown|send status unknown|status unknown/i;
+/**
+ * 거래소가 스스로 "결과를 모른다"고 적은 문구.
+ *
+ * `unknown error`: 바이낸스 503 "Unknown error, please check your request or
+ * try again later." — 공식 문서가 "NOT treat this as a failure operation;
+ * the execution status is UNKNOWN"이라고 적은 문구다. 본문 code가 무엇이든
+ * 문구만으로 모름이다.
+ */
+const SAYS_UNKNOWN = /execution status unknown|send status unknown|status unknown|unknown error/i;
 
 const UNKNOWN_REASON =
   '거래소가 받았는지 알 수 없습니다. 주문이 나갔을 수 있어 재시도하지 않습니다 — '
@@ -848,6 +859,13 @@ export function unknownResultVerdict(errorText: string | null | undefined): Unkn
     return { unknown: true, reason: UNKNOWN_REASON, evidence: 'AMBIGUOUS_CODE' };
   }
 
+  // A received ambiguous HTTP response outranks body rejection codes and
+  // local-validation-like text. Neither proves this request was not accepted.
+  const status = s.match(/(?:^|\s)HTTP\s+(\d{3})\b/i) || s.match(/(?:^|\s)Gate\s+(\d{3})\s*:/i);
+  if (status && isAmbiguousHttp(Number(status[1]))) {
+    return { unknown: true, reason: UNKNOWN_REASON, evidence: 'AMBIGUOUS_STATUS' };
+  }
+
   // ② 보내기 전에 우리가 막은 것. 닿은 적이 없다.
   if (NOT_SENT.test(s)) {
     return { unknown: false, reason: '', evidence: 'NOT_SENT' };
@@ -863,13 +881,9 @@ export function unknownResultVerdict(errorText: string | null | undefined): Unkn
     return { unknown: false, reason: '', evidence: 'REJECTION_SHAPE' };
   }
 
-  // ④ `HTTP nnn` (바이낸스 본문 없음) · `Gate nnn: msg`
-  const status = s.match(/(?:^|\s)HTTP\s+(\d{3})\b/i) || s.match(/(?:^|\s)Gate\s+(\d{3})\s*:/i);
+  // ④ 나머지 `HTTP nnn` · `Gate nnn: msg`
   if (status) {
     const code = Number(status[1]);
-    if (isAmbiguousHttp(code)) {
-      return { unknown: true, reason: UNKNOWN_REASON, evidence: 'AMBIGUOUS_STATUS' };
-    }
     if (code >= 400 && code < 500) {
       return { unknown: false, reason: '', evidence: 'REJECTION_SHAPE' };
     }

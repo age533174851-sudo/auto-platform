@@ -51,9 +51,10 @@ async function fapiSigned(
   if (!r.ok) {
     // 에러 본문에서는 code/msg만 쓴다 — 주문 번호를 읽지 않으므로 안전하다.
     const err = await r.json().catch(() => ({})); // eslint-disable-line -- error message only
-    console.log('[Binance] ERROR:', r.status, '| code:', err.code, '| msg:', err.msg);
-    // 바이낸스 에러코드 + 메시지 그대로 전달
-    throw new Error(err.msg ? `[${err.code}] ${err.msg}` : `HTTP ${r.status}`);
+    console.log('[Binance] ERROR:', r.status, '| code:', err?.code, '| msg:', err?.msg);
+    // Preserve transport status as well as the original body code/message.
+    // A 5xx body can resemble a rejection without proving non-acceptance.
+    throw new Error(err?.msg ? `HTTP ${r.status} [${err.code}] ${err.msg}` : `HTTP ${r.status}`);
   }
   // ── **주문 번호를 숫자로 읽지 않는다** ──
   //
