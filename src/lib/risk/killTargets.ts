@@ -22,6 +22,21 @@
 import type { LevelSpec } from './emergencyLevel';
 import { closeTargets } from './emergencyLevel';
 import { discoveryVerdict, type DiscoveryVerdict } from './killSwitchTruth';
+import { toGateContract } from '@/lib/exchanges/gatePlan';
+
+/**
+ * **같은 종목인지 가리는 열쇠.** 표기만 다른 이름을 같은 열쇠로 접는다.
+ *
+ * `futuresListPositions()`는 Gate 줄의 symbol에 계약 이름(`BTC_USDT`)을
+ * 그대로 싣고, 장부(`live_orders.symbol`)에는 주문 계획의 심볼(`BTCUSDT`)이
+ * 적힌다. 문자열로 비교하면 **봇이 연 Gate 포지션이 하나도 안 잡혀**
+ * CLOSE_AUTOMATED가 아무것도 안 닫고 "자동매매가 연 열린 포지션이
+ * 없었습니다"로 끝났다.
+ *
+ * 이름 변환 규칙은 `toGateContract` 한 곳에만 있다 — 여기서 `_`를 직접
+ * 지우지 않는다. 비교에만 쓰고, 닫기에는 거래소가 준 이름을 그대로 넘긴다.
+ */
+const symbolKey = (s: string): string => toGateContract(s);
 
 /** `futuresListPositions()`가 주는 모양 중 여기서 쓰는 것만 */
 export interface PositionLike {
@@ -102,11 +117,16 @@ export function targetPlan(i: {
   autoSymbols: Set<string>;
 }): TargetPlan {
   const live = liveFromPositions(i.positions);
-  const plan = closeTargets(i.spec as any, live as any, i.autoSymbols);
+  // 장부 심볼을 열쇠로 접고, 그 열쇠에 맞는 **거래소 줄의 이름**으로
+  // 봇 집합을 다시 만든다. `closeTargets`는 그 이름 그대로 비교한다.
+  const autoKeys = new Set([...(i.autoSymbols ?? [])].map(symbolKey));
+  const isAuto = (s: string) => autoKeys.has(symbolKey(s));
+  const autoLive = new Set(live.map(l => l.symbol).filter(isAuto));
+  const plan = closeTargets(i.spec as any, live as any, autoLive);
   const targets = (plan.targets || []) as TargetPlan['targets'];
   // 자동매매 것만 닫는 단계면 손매매 줄은 원래 대상이 아니다.
   const unreadable = unreadableSymbols(i.positions)
-    .filter(s => !i.spec?.automatedOnly || i.autoSymbols.has(s));
+    .filter(s => !i.spec?.automatedOnly || isAuto(s));
   return {
     live,
     targets,

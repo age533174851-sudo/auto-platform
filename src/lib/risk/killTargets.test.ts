@@ -177,6 +177,39 @@ export function runKillTargetsTests() {
     eq(plan.discovery.code, 'VERIFIED_EMPTY', '손매매는 원래 건드리지 않는다');
   });
 
+  // ══ Gate 계약 이름 ══
+  //
+  // `futuresListPositions()`는 Gate 줄의 symbol에 **계약 이름**(`BTC_USDT`)을
+  // 그대로 싣는다. 장부(`live_orders.symbol`)는 주문 계획의 심볼(`BTCUSDT`)이다.
+  // 문자열을 그대로 비교하면 봇이 연 Gate 포지션이 하나도 안 잡히고
+  // **아무것도 안 닫은 채 "자동매매가 연 열린 포지션이 없었습니다"**가 된다.
+  test('★ CLOSE_AUTOMATED — Gate 계약 이름(BTC_USDT)도 장부의 BTCUSDT와 같은 종목이다', () => {
+    const plan = targetPlan({
+      spec: AUTO, positions: [execPosition('BTC_USDT', 0.5), execPosition('ETH_USDT', 2)],
+      positionsRead: true, ledgerRead: true, autoSymbols: new Set(['BTCUSDT']),
+    });
+    eq(plan.targets.length, 1, '봇이 연 BTC 하나만 대상이다');
+    eq(plan.targets[0]?.symbol, 'BTC_USDT', '닫기에는 거래소가 준 이름을 그대로 넘긴다');
+    eq(plan.discovery.code, 'VERIFIED_TARGETS', '대상이 있는데 없다고 말하지 않는다');
+  });
+
+  test('★ CLOSE_AUTOMATED — Gate 봇 포지션의 수량을 못 읽으면 UNKNOWN이다 (VERIFIED_EMPTY 아님)', () => {
+    const plan = targetPlan({
+      spec: AUTO, positions: [execPosition('BTC_USDT', null)],
+      positionsRead: true, ledgerRead: true, autoSymbols: new Set(['BTCUSDT']),
+    });
+    eq(plan.discovery.code, 'UNKNOWN', '봇이 연 Gate 포지션을 못 닫았다');
+  });
+
+  test('CLOSE_AUTOMATED — Gate 손매매 계약은 여전히 건드리지 않는다', () => {
+    const plan = targetPlan({
+      spec: AUTO, positions: [execPosition('ETH_USDT', 2)],
+      positionsRead: true, ledgerRead: true, autoSymbols: new Set(['BTCUSDT']),
+    });
+    eq(plan.targets.length, 0, '손매매는 원래 건드리지 않는다');
+    eq(plan.discovery.code, 'VERIFIED_EMPTY', '봇의 것이 없다');
+  });
+
   test('CLOSE_AUTOMATED에서 장부를 못 읽으면 UNKNOWN이다', () => {
     const plan = targetPlan({
       spec: AUTO, positions: [execPosition('BTCUSDT', 0.5)],
