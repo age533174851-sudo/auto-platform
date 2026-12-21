@@ -47,9 +47,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { timingSafeEqual } from 'crypto';
 import { getSupabaseAdmin } from '@/lib/supabase/admin';
+import { scanPendingRows } from '@/lib/engine/pendingReconcileScan';
 import {
   pendingTargets, skipReason, summarizeOutcomes, connectionLookupOutcome,
-  RECONCILE_TARGET_STATUSES, DEFAULT_GRACE_MS, DEFAULT_MAX_CONNECTIONS,
+  RECONCILE_TARGET_STATUSES, parseReconcileGraceMs, DEFAULT_MAX_CONNECTIONS,
   type ReconcileOutcome,
 } from '@/lib/engine/pendingReconcile';
 
@@ -89,38 +90,64 @@ export async function GET(req: NextRequest) {
   }
 
   const now = Date.now();
-  const graceMs = (() => {
-    const n = Number(req.nextUrl.searchParams.get('graceSec'));
-    return Number.isFinite(n) && n >= 0 ? n * 1000 : DEFAULT_GRACE_MS;
-  })();
+  const graceMs = parseReconcileGraceMs(req.nextUrl.searchParams.get('graceSec'));
   const dryRun = req.nextUrl.searchParams.get('dry') === '1';
 
   try {
-    const { data: rows, error } = await sb.from('live_orders')
-      .select('id, user_id, connection_id, status, created_at, symbol')
-      // ACKED가 빠져 있어서 ACKED만 남은 연결은 방문되지 않았다.
-      .in('status', [...RECONCILE_TARGET_STATUSES])
-      .order('created_at', { ascending: true })
-      .limit(500);
+    const scan = await scanPendingRows(async (from, to, cursor) => {
+      let query = sb.from('live_orders')
+        .select('id, user_id, connection_id, status, created_at, symbol')
+        .in('status', [...RECONCILE_TARGET_STATUSES]);
+      if (cursor) {
+        // OFFSET은 앞쪽 행이 삭제되면 한 행을 조용히 건너뛴다.
+        // (created_at, id) 복합 커서로 마지막으로 본 행 뒤에서 계속한다.
+        query = query.or(`created_at.gt.${cursor.createdAt},and(created_at.eq.${cursor.createdAt},id.gt.${cursor.id})`);
+      }
+      const { data, error } = await query
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+        .limit(to - from + 1);
+      return { data, error };
+    });
 
-    if (error) {
-      // **조회 실패를 '없음'으로 적지 않는다.** 0건과 못 셌음은 다르다.
+    // 중간 페이지 실패/응답 손상/상한 초과에서 '전체 대조 성공'을
+    // 내보내지 않는다. 부분 목록으로 주문을 대조하지도 않는다.
+    if (!scan.complete) {
       return NextResponse.json({
-        ok: false, error: 'query_failed', message: error.message,
-        summary: '미확정 주문을 세지 못했습니다 — 대조가 돌지 않았습니다',
+        ok: false, incomplete: true, error: scan.error,
+        pendingRowsScanned: scan.rows.length, pagesRead: scan.pages,
+        summary: '미확정 주문 대상 조회가 끝나지 않아 거래소 대조를 시작하지 않았습니다',
+      }, { status: scan.error === 'scan_limit' ? 503 : 500,
+           headers: { 'Cache-Control': 'no-store' } });
+    }
+    const rows = scan.rows;
+
+    // **목록 자체를 못 받았다.** Supabase는 조회 실패를 throw 대신
+    // `{ data, error }`로 돌려주는데, `data: null`에 `error: null`인 경우가
+    // 위의 `error` 관문을 통과한다. 그 뒤 `pendingTargets`는 비배열을 `[]`로
+    // 보므로 **`targets: 0` · `pendingRows: 0` · 200 `ok: true`** 가 되고,
+    // 이는 **진짜로 미확정 주문이 없을 때와 같은 응답**이다. 바로 위 주석이
+    // "0건과 못 셌음은 다르다"고 적어 둔 것이 여기서 깨졌다(검수 r102).
+    //
+    // 기존 `query_failed` 응답을 그대로 재사용한다. 진짜 `[]`는 막지 않는다.
+    if (!Array.isArray(rows)) {
+      return NextResponse.json({
+        ok: false, error: 'query_failed',
+        message: '미확정 주문 목록을 받지 못했습니다 (목록이 배열이 아닙니다)',
+        summary: '미확정 주문을 세지 못했습니다 — 0건이라는 뜻이 아닙니다',
       }, { status: 500, headers: { 'Cache-Control': 'no-store' } });
     }
 
     const targets = pendingTargets(rows, { now, graceMs, maxConnections: DEFAULT_MAX_CONNECTIONS });
     if (targets.length === 0) {
       return NextResponse.json({
-        ok: true, pendingRows: Array.isArray(rows) ? rows.length : 0,
+        ok: true, pendingRows: rows.length,
         targets: 0, outcomes: [], summary: summarizeOutcomes([]),
       }, { headers: { 'Cache-Control': 'no-store' } });
     }
     if (dryRun) {
       return NextResponse.json({
-        ok: true, dryRun: true, pendingRows: Array.isArray(rows) ? rows.length : 0,
+        ok: true, dryRun: true, pendingRows: rows.length,
         targets: targets.length, plan: targets,
       }, { headers: { 'Cache-Control': 'no-store' } });
     }
@@ -192,7 +219,7 @@ export async function GET(req: NextRequest) {
     const anyFailed = outcomes.some(o => !o.ok && !o.skipped);
     return NextResponse.json({
       ok: !anyFailed,
-      pendingRows: Array.isArray(rows) ? rows.length : 0,
+      pendingRows: rows.length,
       targets: targets.length,
       outcomes,
       summary: summarizeOutcomes(outcomes),

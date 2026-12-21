@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { callAny } from '@/lib/ai/providers';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 // ─── AI 호출 — 키가 설정된 제공자를 순서대로 시도 ────────────────
 // 이전에는 OpenAI만 직접 호출했고, 키가 없거나 실패하면 곧바로 폴백 문구가
@@ -112,9 +113,38 @@ export async function GET(req: NextRequest) {
 
   // ── Sentiment score ──
   if (action === 'sentiment') {
-    const btcChange   = parseFloat(searchParams.get('btcChange') || '0');
-    const ethChange   = parseFloat(searchParams.get('ethChange') || '0');
-    const vix         = parseFloat(searchParams.get('vix') || '18');
+    // ── 시장 수치 ──
+    // 쿼리로 오는 것은 **글자**다. `parseFloat` 는 못 읽은 것을 `NaN` 으로,
+    // 접두만 숫자인 것을 **조용히 다른 수**로 읽는다. 그 값이 그대로
+    // 프롬프트에 실려 **모델을 부른다**(돈이 나간다).
+    //
+    // 실측(main 9ba32c72 에서 이 라우트를 직접 호출):
+    //   btcChange=abc → 프롬프트 "BTC 24h 변동: NaN%" · 모델 호출 1회
+    //   btcChange=3,5 → 프롬프트 "BTC 24h 변동: +3.00%"  ← 3.5 가 3 이 됐다
+    //
+    // **읽지 못한 수치로는 심리를 묻지 않는다.** 안 보낸 것은 예전처럼
+    // 기본값을 쓰고(그 경계는 바꾸지 않았다), 보냈는데 못 읽은 것만 막는다.
+    const nums: Record<string, number> = {};
+    const unreadable: string[] = [];
+    for (const [field, fallback] of [
+      ['btcChange', 0], ['ethChange', 0], ['vix', 18],
+    ] as Array<[string, number]>) {
+      const raw = searchParams.get(field);
+      // 공백 하나는 '안 보냄'이 아니라 **못 읽은 값**이다 (형제 라우트와 같은 기준)
+      if (raw == null || raw === '') { nums[field] = fallback; continue; }
+      const n = positionAmountOrNull(raw);
+      if (n == null) { unreadable.push(field); continue; }
+      nums[field] = n;
+    }
+    if (unreadable.length > 0) {
+      return NextResponse.json({
+        error: 'invalid_query_number', fields: unreadable,
+        message: '시장 수치를 읽지 못했습니다 — 읽지 못한 값으로 심리를 묻지 않았습니다',
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+    const btcChange   = nums.btcChange;
+    const ethChange   = nums.ethChange;
+    const vix         = nums.vix;
     const userPrompt  = `현재 시장 데이터:\n- BTC 24h 변동: ${btcChange >= 0 ? '+' : ''}${btcChange.toFixed(2)}%\n- ETH 24h 변동: ${ethChange >= 0 ? '+' : ''}${ethChange.toFixed(2)}%\n- VIX 공포지수: ${vix}\n\n현재 시장 심리를 분석해주세요. 공포/탐욕 점수(0-100)와 불리시 확률(%)을 포함하세요.`;
     const r = await callAI(SYSTEM.sentiment, userPrompt, 200);
     return NextResponse.json({

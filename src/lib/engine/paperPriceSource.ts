@@ -39,6 +39,8 @@
 // 가격을 만들지 않고 거기서 끝낸다.
 
 /** 모의 장부가 다루는 시장. **이 둘뿐이다** — 늘리려면 출처도 같이 정해야 한다. */
+import { barMarketOf } from '../risk/barMarket';
+
 export type PaperMarket = 'SPOT' | 'USDM';
 
 export const PAPER_MARKETS: PaperMarket[] = ['SPOT', 'USDM'];
@@ -65,7 +67,27 @@ export type PriceSourceId = 'BINANCE_SPOT_TICKER' | 'BINANCE_USDM_MARK';
  * 이 한 줄이 진입과 청산이 공유하는 계약의 전부다. 네트워크를 타지 않으므로
  * 시험이 모든 시장을 한 번에 확인할 수 있고, 검사기도 이 표를 읽는다.
  */
-export function priceSourceFor(market: PaperMarket | null | undefined): PriceSourceId | null {
+export function priceSourceFor(
+  market: PaperMarket | null | undefined,
+  symbol?: unknown,
+): PriceSourceId | null {
+  // ★ 주식을 코인 거래소 시세로 읽지 않는다.
+  //
+  // `barMarketOf`는 이미 `AAPL`을 `US_EQUITY`라고 답한다. 그런데 이 표가
+  // 그걸 안 봐서, 모의 장부가 주식을 **바이낸스 가격**으로 채웠다
+  // (e069b158 실측):
+  //
+  //     SPOT + AAPL  ->  BINANCE_SPOT_TICKER
+  //     USDM + AAPL  ->  BINANCE_USDM_MARK      ← 주식을 선물 마크가로
+  //
+  // 주식 시세를 읽는 서버 경로는 **아직 없다.** `marketData.ts`에
+  // `StockQuote` 타입은 있지만 그것을 만드는 함수가 없다. 그러니 여기서
+  // 할 수 있는 옳은 일은 "없는 시세를 지어내지 않는 것"이다 — 코인
+  // 거래소로 보내는 대신 `null`을 돌려주고, 부르는 쪽이 이유를 적는다.
+  //
+  // 심볼을 안 넘기는 예전 호출은 그대로 동작한다(인자가 선택이다).
+  if (symbol !== undefined && barMarketOf(symbol) === 'US_EQUITY') return null;
+
   if (market === 'SPOT') return 'BINANCE_SPOT_TICKER';
   if (market === 'USDM') return 'BINANCE_USDM_MARK';
   return null;
@@ -111,7 +133,24 @@ export async function readPaperMarkPrice(
   rawMarket: any, symbol: string,
 ): Promise<PaperPrice> {
   const market = paperMarketOf(rawMarket);
-  const source = priceSourceFor(market);
+
+  // **판정은 `priceSourceFor` 한 곳에서만 한다.** 여기서 같은 판단을 또
+  // 하면 호출부의 `symbol` 인자가 죽고(아무것도 바뀌지 않고), 나중에
+  // 누가 인자를 떼어내도 아무 시험도 빨개지지 않는다 — 실제로 그렇게
+  // 짰다가 변이 M2가 새 나가는 것을 보고 고쳤다.
+  const source = priceSourceFor(market, symbol);
+
+  // 시장이 아니라 **종목** 때문에 못 읽는 경우는 이유를 따로 적는다.
+  // 'SPOT'은 멀쩡한 시장이라 "다루지 않는 시장입니다"는 거짓말이고,
+  // 읽는 사람이 엉뚱한 데를 고치게 된다.
+  if (!source && barMarketOf(symbol) === 'US_EQUITY') {
+    return {
+      ok: false, code: 'UNSUPPORTED_MARKET', market: null,
+      reason: `미국주식(${String(symbol ?? '').toUpperCase()})은 모의 장부의 시세 경로가 아직 없습니다`
+        + ' — 코인 거래소 가격으로 채우지 않습니다',
+    };
+  }
+
   if (!market || !source) {
     return {
       ok: false, code: 'UNSUPPORTED_MARKET', market: null,

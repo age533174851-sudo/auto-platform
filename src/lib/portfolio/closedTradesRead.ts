@@ -1,6 +1,6 @@
 // src/lib/portfolio/closedTradesRead.ts
 //
-// **청산된 모의 거래를 전부 읽는다 — 못 읽었으면 그렇다고 말한다.**
+// **페이지 상한을 넘겨 읽는다 — 중복·조회 실패면 앞부분으로 배분하지 않는다.**
 //
 // 무엇이 있었나
 // ─────────────
@@ -15,8 +15,10 @@
 //   · `range()`로 페이지를 넘긴다. **빈 페이지가 올 때까지** 넘긴다 —
 //     "요청한 크기보다 적게 왔으면 끝"으로 판단하면, 서버 상한이 페이지보다
 //     작은 날(예: 500) 첫 페이지에서 끝난 것으로 착각한다.
-//   · 정렬은 `closed_at, id`. 같은 시각에 닫힌 거래가 페이지 경계에서
-//     빠지거나 겹치지 않게 한다.
+//   · 정렬은 `closed_at, id`. 같은 시각에도 순서를 고정한다. offset 조회의
+//     동시 변경까지 스냅샷으로 보장하는 것은 아니다.
+//   · ID를 못 읽거나 페이지 안/사이에 ID가 겹치면 실패한다. 단순 중복 제거는
+//     그 사이 누락된 행을 복구하지 못하므로 부분 기록을 돌려주지 않는다.
 //   · 한 페이지라도 실패하면 **앞 페이지만으로 ok를 주지 않는다.**
 //   · `maxRows`를 넘으면 잘린 기록이다 — ok:false. 일부만으로 점수를 매기면
 //     누적손익이 틀려 낙폭 근사까지 틀린다.
@@ -50,6 +52,7 @@ export async function readClosedPaperRows(sb: any, q: {
   const pageSize = Math.max(1, Math.floor(q.pageSize ?? CLOSED_TRADES_PAGE));
   const maxRows = Math.max(1, Math.floor(q.maxRows ?? CLOSED_TRADES_MAX));
   const rows: any[] = [];
+  const seenIds = new Set<string>();
   for (;;) {
     const from = rows.length;
     let res: any;
@@ -70,6 +73,16 @@ export async function readClosedPaperRows(sb: any, q: {
     }
     const page = res.data;
     if (page.length === 0) return { ok: true, rows, reason: null, truncated: false };
+    for (const row of page) {
+      const id = row?.id;
+      if (typeof id !== 'string' || id.trim() === '') {
+        return fail('청산 기록의 행 ID를 확인하지 못해 완전한 조회로 인정하지 않았습니다');
+      }
+      if (seenIds.has(id)) {
+        return fail('청산 기록에서 중복 ID가 관측돼 일관된 조회로 인정하지 않았습니다');
+      }
+      seenIds.add(id);
+    }
     rows.push(...page);
     if (rows.length > maxRows) {
       return fail(`청산 기록이 ${maxRows.toLocaleString('en-US')}건을 넘어 전부 읽지 않았습니다`, true);

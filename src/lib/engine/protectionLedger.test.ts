@@ -178,4 +178,54 @@ export function runProtectionLedgerTests() {
     const s = rollbackNote({ positionClosed: false, ledger: cancelLedger({ ids: [], attempts: [], leftover: [] }) });
     assert(s.includes('되돌리기 실패'), s);
   });
+
+  // ── 거래소가 거절한 취소를 "확인"으로 적지 않는다 ────────────────
+  //
+  // **#552 의 자리다.** Binance 보호주문은 Algo 서비스(`/fapi/v1/algoOrder`)에
+  // 걸리는데, 취소 뒤 다시 읽는 목록은 **정규 장부**(`/fapi/v1/openOrders`)
+  // 뿐이다 — Algo 주문은 그 목록에 처음부터 들어오지 않는다. 그래서
+  // "목록에 없다"가 "지워졌다"의 근거가 되지 못한다.
+  //
+  // 가짜 거래소로 실행해 확인한 값(최신 main):
+  //   DELETE /fapi/v1/order orderId=2088559448934056000
+  //     → "Unknown order sent. (code -2011)"  (거래소가 거절)
+  //   재조회 목록 = []                        (정규 장부라 애초에 없다)
+  //   cancelLedger → CANCEL_CONFIRMED · ok=true · code=CLEAR   ← 거짓
+  //
+  // 거절과 부재가 같이 오면 그것은 모순이지 완료가 아니다.
+  const REJECTED: CancelAttempt = {
+    id: '2088559448934056000', requested: true, httpOk: false,
+    response: 'Unknown order sent. (code -2011)', tries: 1,
+  };
+
+  test('거래소가 취소를 거절했으면 목록에 없어도 확인으로 적지 않는다', () => {
+    const led = cancelLedger({ ids: [REJECTED.id], attempts: [REJECTED], leftover: [] });
+    eq(led.entries[0].state, 'CANCEL_UNKNOWN', '거절 + 부재 = 모순이지 완료가 아니다');
+    eq(led.ok, false);
+    eq(led.code, 'UNKNOWN');
+    eq(led.unknown.length, 1);
+    assert(String(led.entries[0].note).includes('-2011'), '거래소 원문을 들고 나간다');
+  });
+
+  test('거래소가 받아들였고 목록에서 사라졌으면 그대로 확인이다', () => {
+    const ok: CancelAttempt = { id: '7001', requested: true, httpOk: true, response: '취소 접수', tries: 1 };
+    const led = cancelLedger({ ids: ['7001'], attempts: [ok], leftover: [] });
+    eq(led.entries[0].state, 'CANCEL_CONFIRMED');
+    eq(led.ok, true);
+    eq(led.code, 'CLEAR');
+  });
+
+  test('요청도 안 했는데 없는 것은 그대로 통과다 — 이 수정이 좁히지 않는다', () => {
+    const led = cancelLedger({ ids: ['7002'], attempts: [], leftover: [] });
+    eq(led.entries[0].state, 'CANCEL_CONFIRMED');
+    eq(led.ok, true);
+  });
+
+  test('거절했는데 목록에 아직 있으면 STILL_PRESENT 가 우선이다', () => {
+    const led = cancelLedger({
+      ids: [REJECTED.id], attempts: [REJECTED], leftover: [{ orderId: REJECTED.id }],
+    });
+    eq(led.entries[0].state, 'STILL_PRESENT');
+    eq(led.code, 'STILL_PRESENT');
+  });
 }

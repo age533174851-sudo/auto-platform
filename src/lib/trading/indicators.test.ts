@@ -102,4 +102,46 @@ export function runIndicatorsTests() {
     assert(INDICATORS.every(s => s.kind === 'MA' || s.kind === 'EMA'),
       'MA·EMA 밖의 지표가 목록에 있습니다');
   });
+
+  // ── Number() 가 지어내는 종가 ──
+  // 위의 NaN 은 막혔지만 `Number()` 는 **읽지 못한 것을 유한한 수로** 바꾼다:
+  //   Number(null) = 0 · Number([3]) = 3 · Number('0x10') = 16 · Number(true) = 1
+  // `Number.isFinite` 는 넷 다 통과시키므로 그 값이 **평균 안으로 들어간다.**
+  // 0 이 들어가면 이 파일 머리말이 막으려던 바로 그 그림 — 차트가 바닥을
+  // 찍는 선 — 이 나오고, 사용자는 그 선을 보고 진입한다.
+  test('★ 종가가 null 이면 거기서 멈춘다 — Number(null)=0 이 평균에 들어가면 안 된다', () => {
+    const c = C([10, 10, 10, 10, 10]);
+    (c[3] as any).close = null;
+    const r = sma(c, 3);
+    assert(r.every(p => p.value === 10), `0 이 섞인 평균이 나왔습니다 (${r.map(p => p.value).join(',')})`);
+    assert(r.length <= 2, `null 뒤로도 점을 만들었습니다 (${r.length}개)`);
+  });
+
+  test('★ 종가가 한 칸짜리 배열이면 가격으로 읽지 않는다 — Number([3])=3', () => {
+    const c = C([10, 10, 10, 10, 10]);
+    (c[3] as any).close = [3];
+    const r = sma(c, 3);
+    assert(r.length <= 2, `배열을 종가로 읽었습니다 (${r.length}개)`);
+  });
+
+  test('★ 종가가 16진수 문자열이면 가격으로 읽지 않는다 — Number("0x10")=16', () => {
+    const c = C([10, 10, 10, 10, 10]);
+    (c[3] as any).close = '0x10';
+    const r = ema(c, 3);
+    assert(r.every(p => Math.abs(p.value - 10) < 1e-9),
+      `16진수가 EMA 에 섞였습니다 (${r.map(p => p.value).join(',')})`);
+  });
+
+  test('★ 종가 0 은 가격이 아니다 — 거래가 0원에 된 것이 아니라 못 읽은 것이다', () => {
+    const c = C([10, 10, 10, 10, 10]);
+    (c[3] as any).close = 0;
+    const r = sma(c, 3);
+    assert(r.every(p => p.value === 10), `0 이 평균에 들어갔습니다 (${r.map(p => p.value).join(',')})`);
+  });
+
+  test('★ 봉 수를 못 읽었으면 "그릴 수 있다"고 적지 않는다 — Number([100])=100', () => {
+    eq(indicatorAvailable('MA7', [100] as any), false);
+    eq(indicatorAvailable('MA7', '0x10' as any), false);
+    eq(indicatorAvailable('MA7', true as any), false);
+  });
 }

@@ -146,12 +146,14 @@ async function runPositionGuards(
             const { cleanupOwnedProtectionWhenFlat, loadOwnedProtectionIds } =
               await import('@/lib/engine/protectionCleanup');
             const owned = await loadOwnedProtectionIds(sb, { userId: d.userId, symbol: d.symbol, limit: 5 });
+            // GuardSnapshot에는 수량이 없다. 취소 직전의 실제 수량을 읽고 임차도 다시 확인한다.
+            const position = owned.ids.length > 0 ? await ops.readOpenPosition(venue, d.symbol) : null;
             if (owned.ids.length > 0 && stillMine && !(await stillMine().catch(() => false))) {
               orphanCleanups.push({ symbol: d.symbol, tradeId: d.tradeId, code: 'LEASE_LOST',
                 ok: false, reason: LEASE_LOST_MSG });
-            } else if (owned.ids.length > 0) {
+            } else if (position) {
               const r = await cleanupOwnedProtectionWhenFlat(venue, d.symbol, {
-                position: { ok: snap.ok, found: snap.found, qty: null },
+                position,
                 myStrategyId: '', ownedIds: owned.ids, ownedOnly: true,
               });
               // **아무것도 안 지운 경우는 적지 않는다** — 매 분 도는

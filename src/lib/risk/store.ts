@@ -96,15 +96,32 @@ export function getDefaultSettings(): RiskSettings {
   return { ...RISK_PRESETS.standard, updatedAt: Date.now() };
 }
 
+export const RISK_MODES: readonly RiskMode[] = ['safe', 'standard', 'aggressive', 'unlimited'];
+
+export function isRiskMode(v: unknown): v is RiskMode {
+  return typeof v === 'string' && (RISK_MODES as readonly string[]).includes(v);
+}
+
+// 저장 원문 하나를 설정으로 읽는 **정본**.
+// loadSettings 는 저장소에서 문자열을 꺼내는 일만 하고 판정은 전부 여기서 한다
+// — 판정이 두 곳에 있으면 언젠가 갈린다.
+export function settingsFromRaw(raw: string | null | undefined): RiskSettings {
+  if (raw == null || raw === '') return getDefaultSettings();
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return getDefaultSettings(); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return getDefaultSettings();
+  // **clampSetting 을 지나야 한다.** 예전에는 여기서 그대로 펼쳐 넘겼고,
+  // 그래서 저장값의 한 칸이 깨지면 그 값이 가드까지 흘러갔다
+  // (`dailyMaxLossKRW: "abc"` 는 `-100만 <= -"abc"` 가 NaN 비교라 거짓이 되어
+  //  일일 손실 관문을 조용히 건너뛰었고, `safetyEnabled: 0` 은 안전장치를
+  //  끈 것으로 읽혀 가드 전체가 통과했다 — 내 탐침이 실행으로 잡았다).
+  return clampSetting({ ...getDefaultSettings(), ...(parsed as Partial<RiskSettings>) });
+}
+
 export function loadSettings(): RiskSettings {
   if (typeof window === 'undefined') return getDefaultSettings();
   try {
-    const raw = window.localStorage.getItem(SETTINGS_KEY);
-    if (!raw) return getDefaultSettings();
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return getDefaultSettings();
-    // 부분 누락 필드 채워주기 (기본 모드 기준)
-    return { ...getDefaultSettings(), ...parsed };
+    return settingsFromRaw(window.localStorage.getItem(SETTINGS_KEY));
   } catch { return getDefaultSettings(); }
 }
 
@@ -170,15 +187,25 @@ export function appendHistory(entries: RiskHistoryEntry[]): void {
 }
 
 // 안전한 값 클램프 (현실적 상한)
+// 숫자 칸뿐 아니라 **모드와 불리언 칸도** 여기서 본다.
+// `mode` 가 모르는 값이면 MODE_LABEL[mode] 가 undefined 가 되어
+// 자동매매 화면이 `.color` 에서 죽는다 (AutoPage 의 모드 배지).
+// 불리언이 아닌 값을 "안전장치 OFF"로 읽지 않는다 — 확인하지 못한 것은 통과가 아니다.
 export function clampSetting(s: RiskSettings): RiskSettings {
+  // Clamp first to preserve the existing lower bound; positive overflow must
+  // use the existing invalid-number fallback rather than disable daily loss.
+  const dailyMaxLoss = Math.max(1, Number(s.dailyMaxLossKRW) || 100_000);
   return {
     ...s,
+    mode:                 isRiskMode(s?.mode) ? s.mode : getDefaultSettings().mode,
+    safetyEnabled:        typeof s?.safetyEnabled    === 'boolean' ? s.safetyEnabled    : true,
+    killSwitchEnabled:    typeof s?.killSwitchEnabled === 'boolean' ? s.killSwitchEnabled : true,
     maxLeverage:          Math.max(1,   Math.min(125, Number(s.maxLeverage) || 1)),
     maxOpenPositions:     Math.max(1,   Math.min(50,  Number(s.maxOpenPositions) || 1)),
     consecutiveLossLimit: Math.max(1,   Math.min(20,  Number(s.consecutiveLossLimit) || 1)),
     cooldownMinutes:      Math.max(0,   Math.min(1440, Number(s.cooldownMinutes) || 0)),
     dailyMaxLossKRW:      s.dailyMaxLossKRW === null ? null
-                          : Math.max(1, Number(s.dailyMaxLossKRW) || 100_000),
+                          : Number.isFinite(dailyMaxLoss) ? dailyMaxLoss : 100_000,
     maxDrawdownPct:       s.maxDrawdownPct === null ? null
                           : Math.max(0.5, Math.min(100, Number(s.maxDrawdownPct) || 15)),
   };

@@ -2,10 +2,13 @@
 //
 // 화면에 실제로 떴던 네 가지를 못 박는다:
 //   `0.00000000 USDT` · 반복되는 '확인 불가' · `내 원본 v1 (v1)` · 긴 빨간 박스
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, eq, assert } from '../../test/harness';
 import {
   shownValue, moneyText, pnlText, qtyText, pctText, digitsFor,
   strategyLabel, noticeOf, splitNotice, topNotice, numOrNull,
+  liquidationShown,
   UNKNOWN_TEXT, UNKNOWN_LABEL, HEADLINE_MAX,
 } from './display';
 
@@ -149,5 +152,62 @@ export function runDisplayTests() {
     eq(topNotice([noticeOf('info', 'i'), noticeOf('warn', 'w')])?.headline, 'w');
     eq(topNotice([]), null);
     eq(topNotice(null), null);
+  });
+
+  console.log('\n🧪 청산가 — 0 은 가격이 아니라 "못 구했다"다');
+
+  // 실측(2026-12-06, 기준 c7173a6a): `buildManualPlan` 을 실제로 돌려
+  // `LeftRail` 이 그리던 식에 넣으면 이렇게 나왔다.
+  //   청산가 미전송 · null · '' · 'N/A' → 청산가 "0.00" · 청산거리 "0.00%"
+  //   liquidationPrice: true           → 청산가 "1.00"
+  //   liquidationPrice: 90000 (읽힌 값) → 청산거리 "0.00%"  ← 항상 0 이다
+  test('★ 못 구한 청산가를 0.00 으로 적지 않는다', () => {
+    for (const bad of [0, -1, null, undefined, '', '   ', 'N/A', true, false, [90000], {}, NaN]) {
+      const liq = liquidationShown(bad as any, 5);
+      eq(liq.price.known, false, `${JSON.stringify(bad)} 를 청산가로 읽었다: ${liq.price.text}`);
+      eq(liq.price.text, UNKNOWN_LABEL);
+    }
+  });
+
+  test('★ 재지 않은 청산거리를 0.00% 라고 적지 않는다', () => {
+    // buildManualPlan 은 이 값을 **항상** 0 으로 둔다.
+    const liq = liquidationShown(90_000, 0);
+    eq(liq.distance.known, false, `0 을 측정값으로 적었다: ${liq.distance.text}`);
+    eq(liq.distance.text, UNKNOWN_LABEL);
+    // 가격은 읽혔으므로 가격만 적는다 — 둘을 같이 버리지 않는다.
+    eq(liq.price.known, true);
+    eq(liq.price.text, '90000.00');
+  });
+
+  test('★ 모르면 경고를 켠다 — 못 잰 청산거리는 안전의 증거가 아니다', () => {
+    eq(liquidationShown(null, null).warn, true);
+    eq(liquidationShown(90_000, 0).warn, true);
+    eq(liquidationShown(0, 0).warn, true);
+  });
+
+  test('대조군: 읽힌 값은 그대로 적고 생김새도 그대로다', () => {
+    const liq = liquidationShown(90_000, 10);
+    eq(liq.price.text, '90000.00', '예전 화면과 같은 .toFixed(2) 를 유지한다');
+    eq(liq.distance.text, '10.00%');
+    eq(liq.price.known, true);
+    eq(liq.distance.known, true);
+    eq(liq.warn, false, '10% 는 경고가 아니다');
+  });
+
+  test('대조군: NUMERIC 문자열도 읽는다', () => {
+    const liq = liquidationShown('90000.5', '0.8');
+    eq(liq.price.text, '90000.50');
+    eq(liq.distance.text, '0.80%');
+    eq(liq.warn, true, '1% 미만은 실제로 위험하다');
+  });
+
+  test('★ 배선 — LeftRail 이 제 나름의 청산가 판정으로 되돌아가지 않는다', () => {
+    const code = readFileSync(
+      join(__dirname, '..', '..', 'components', 'terminal', 'LeftRail.tsx'), 'utf8');
+    assert(/\bliquidationShown\s*\(/.test(code), 'liquidationShown 을 부르지 않는다');
+    assert(!/Number\(\s*d\.plan\.liquidationPrice\s*\)\s*\.toFixed/.test(code),
+      '못 구한 청산가를 0.00 으로 적던 옛 한 줄이 남아 있다');
+    assert(!/Number\(\s*d\.plan\.liquidationDistancePct\s*\)\s*\.toFixed/.test(code),
+      '재지 않은 청산거리를 0.00% 로 적던 옛 한 줄이 남아 있다');
   });
 }

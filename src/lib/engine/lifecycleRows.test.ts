@@ -9,6 +9,8 @@
 // 여기서는 **후퇴가 좁게 일어나는지**를 본다. 아무 실패에나 후퇴하면
 // 권한 오류·연결 끊김이 "마이그레이션이 아직"으로 덮여 정상 회차처럼
 // 보인다.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, assert, eq } from '../../test/harness';
 import {
   loadLifecycleRows, isMissingIdentityColumn, isMissingRiskSnapshotColumn,
@@ -16,6 +18,7 @@ import {
   IDENTITY_COLUMNS, RISK_SNAPSHOT_COLUMNS,
 } from './lifecycleRows';
 import { managedCandidates, mayActOn } from './managedPosition';
+import { collectLifecycleFailures, exitRunOutcome } from './exitRunOutcome';
 
 const T = '2026-08-27T09:00:00.000Z';
 
@@ -80,6 +83,114 @@ function fakeQuery(handler: (select: string) => { data?: any; error?: any }) {
 
 export function runLifecycleRowsTests() {
   console.log('\n🗄  주문 장부 읽기 — 090 미적용에서도 멈추지 않는다');
+
+  // ── 오류가 없는데 목록이 배열이 아니면 **읽은 것이 아니다** ──
+  //
+  // 호출자(`exit-monitor`)는 `loaded.error || loaded.projection == null`로
+  // 회차를 멈춘다. `projection`이 채워지고 `error`가 null이면 그 관문이
+  // **발동할 수 없고**, 청산·보호·복구가 그 회차에 한 건도 돌지 않으면서
+  // 화면에는 정상 회차로 남는다. 호출자가 `{ data: r?.data, error: r?.error }`
+  // 로 쓰므로 `r`이 nullish면 바로 이 조합이 된다.
+
+  /** 오류 없이 값만 주는 조회. `fakeQuery`는 data를 null로 정규화해서 못 쓴다 */
+  const rawQuery = (data: any) => {
+    const calls: string[] = [];
+    return { calls, fn: async (select: string) => { calls.push(select); return { data, error: null }; } };
+  };
+
+  for (const [label, data] of [
+    ['null', null], ['undefined', undefined], ['객체', {}], ['문자열', 'rows'], ['숫자', 0],
+  ] as [string, any][]) {
+    test(`★ 오류 없이 목록이 ${label}이면 '0건'으로 적지 않는다`, () => {
+      const q = rawQuery(data);
+      return loadLifecycleRows(q.fn).then(r => {
+        eq(r.projection, null, `★ ${label}을 읽은 것으로 적었습니다 — 호출자 관문이 발동하지 못합니다`);
+        assert(r.error != null, '왜 못 읽었는지를 적어야 한다');
+        assert(/0건이라는 뜻이 아닙니다/.test(String(r.error)), '0건과 못 읽음을 가르는 문구가 있어야 한다');
+        eq(r.rows.length, 0);
+        eq(q.calls.length, 1, '못 읽은 것을 후퇴로 읽어 다시 조회하면 안 된다');
+      });
+    });
+  }
+
+  test('★ 진짜 빈 목록은 막지 않는다 — 0건은 읽은 것이다', () => {
+    const q = rawQuery([]);
+    return loadLifecycleRows(q.fn).then(r => {
+      eq(r.projection, 'RISK', '빈 배열을 못 읽음으로 바꾸면 안 된다');
+      eq(r.error, null);
+      eq(r.rows.length, 0);
+    });
+  });
+
+  test('★ 한 줄이라도 있으면 그대로 읽는다 (동작 변화 0)', () => {
+    const q = rawQuery([rowWithRisk()]);
+    return loadLifecycleRows(q.fn).then(r => {
+      eq(r.projection, 'RISK');
+      eq(r.error, null);
+      eq(r.rows.length, 1);
+    });
+  });
+
+  test('★ exit-monitor 가 projection==null 로 회차를 멈춘다 (배선)', () => {
+    const src = readFileSync(
+      join(process.cwd(), 'src/app/api/autotrade/exit-monitor/route.ts'), 'utf8');
+    assert(/loaded\.error \|\| loaded\.projection == null/.test(src),
+      '라우트가 projection==null 로 멈추지 않는다 — 이 수정이 닿지 않는다');
+    assert(src.includes('data: r?.data, error: r?.error'),
+      '호출자 모양이 바뀌었다 — 이 시험의 전제를 다시 확인해야 한다');
+  });
+
+  // Missing-column fallback still has to prove it received a list. An invalid
+  // IDENTITY response must not trigger LEGACY; that would hide a read failure.
+  for (const projection of ['IDENTITY', 'LEGACY'] as const) {
+    const expectedSelects = projection === 'IDENTITY'
+      ? [LIFECYCLE_SELECT_RISK, LIFECYCLE_SELECT_IDENTITY]
+      : [LIFECYCLE_SELECT_RISK, LIFECYCLE_SELECT_IDENTITY, LIFECYCLE_SELECT_LEGACY];
+    const fallbackQuery = (data: any) => {
+      const calls: string[] = [];
+      return { calls, fn: async (select: string) => {
+        calls.push(select);
+        if (select === LIFECYCLE_SELECT_RISK)
+          return { data: null, error: missingCol('entry_adverse_distance_pct') };
+        if (projection === 'LEGACY' && select === LIFECYCLE_SELECT_IDENTITY)
+          return { data: null, error: missingCol('execution_profile_id') };
+        return { data, error: null };
+      } };
+    };
+    for (const [label, data] of [
+      ['null', null], ['undefined', undefined], ['object', {}], ['string', 'rows'], ['number', 0],
+    ] as [string, any][]) {
+      test(`★ ${projection}: unreadable ${label} is not a successful empty list`, async () => {
+        const q = fallbackQuery(data);
+        const r = await loadLifecycleRows(q.fn);
+        eq(r.projection, null);
+        assert(r.error != null && /0건이라는 뜻이 아닙니다/.test(r.error));
+        eq(r.rows.length, 0);
+        eq(q.calls.join('|'), expectedSelects.join('|'), 'only a proven missing column permits another query');
+        const outcome = exitRunOutcome({ results: [],
+          lifecycleFailed: collectLifecycleFailures({ error: r.error, results: [] }) });
+        eq(outcome.status, 'FAILED');
+        eq(outcome.ok, false);
+        assert(outcome.errors != null && /0건이라는 뜻이 아닙니다/.test(outcome.errors));
+      });
+    }
+    for (const [label, rows] of [
+      ['empty', []], ['one row', [projection === 'LEGACY' ? rowLegacy() : rowWithIdentity()]],
+    ] as [string, any[]][]) {
+      test(`★ ${projection}: a real ${label} list keeps its projection and rows`, async () => {
+        const q = fallbackQuery(rows);
+        const r = await loadLifecycleRows(q.fn);
+        eq(r.projection, projection);
+        eq(r.error, null);
+        eq(r.rows, rows);
+        eq(q.calls.join('|'), expectedSelects.join('|'));
+        const outcome = exitRunOutcome({ results: [],
+          lifecycleFailed: collectLifecycleFailures({ error: r.error, results: [] }) });
+        eq(outcome.status, 'OK');
+        eq(outcome.ok, true);
+      });
+    }
+  }
 
   // ① 칸이 있으면 한 번에 읽는다
   test('★ 091까지 있으면 위험 스냅숏까지 한 번에 읽는다', () => {

@@ -60,6 +60,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { loadPlan, readMigrationFiles, checksumOf, LEGACY, MIG_DIR } from './gen-migration-manifest.mjs';
+import { preparePaperHalfMigration } from './lib/paper-half-policy-replay.mjs';
 
 const MODE = process.argv.includes('--apply') ? 'apply' : 'check';
 
@@ -563,7 +564,17 @@ async function applyOne(f, { approvedBy = null } = {}) {
   const name = f.name;
   const started = Date.now();
   say(approvedBy ? `적용(승인됨): ${name}` : `적용: ${name}`);
-  const r = psql(url, ['--single-transaction', '-f', join(MIG_DIR, name)], { timeoutMs: 300_000 });
+  let execution, r;
+  try {
+    execution = preparePaperHalfMigration(f, MIG_DIR);
+    if (execution.policyReplay) say('  원본 체크섬 고정 · 동일 정의의 PAPER 서비스 정책만 재실행 허용');
+    r = psql(url, ['--single-transaction', '-f', execution.path], { timeoutMs: 300_000 });
+  } catch (error) {
+    r = { ok: false, out: '', error: scrub(error?.message || error, url) };
+  } finally {
+    try { execution?.cleanup(); }
+    catch (error) { say(`::warning::임시 실행 파일 정리 실패: ${scrub(error?.message || error, url)}`); }
+  }
   const ms = Date.now() - started;
 
   if (!r.ok) {
@@ -599,7 +610,7 @@ async function applyOne(f, { approvedBy = null } = {}) {
     report.failed.push({ name, error: detail });
     return false;
   }
-  report.verified.push({ name, detail, ms, approved: Boolean(approvedBy) });
+  report.verified.push({ name, detail, ms, approved: Boolean(approvedBy), policyReplay: execution?.policyReplay === true });
   say(`  ✓ ${detail} (${ms}ms)`);
   return true;
 }

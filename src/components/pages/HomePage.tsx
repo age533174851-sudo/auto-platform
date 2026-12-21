@@ -1,4 +1,5 @@
 'use client';
+import { PaperOperationsOverview } from '@/components/trading/PaperOperationsOverview';
 import { A } from '@/lib/theme/colors';
 import { probeAuthToken } from '@/lib/auth/authToken';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
@@ -224,6 +225,7 @@ function HomePage({onNav,prices,currency,lang,onOpenAsset,authUser,onLogin}:{onN
           <ChevronRight size={20} color="#fff" style={{flexShrink:0}}/>
         </button>
       )}
+      {authUser && <PaperOperationsOverview onOpenPaper={() => onNav('paper')} />}
       {/* ── 쉬운 화면 — 기능이 많아도 첫 화면에서 바로 찾을 수 있어야 한다 ── */}
       <button onClick={()=>onNav('easy')} aria-label="쉬운 화면 열기" style={{
         width:'100%',minHeight:72,textAlign:'left',display:'flex',alignItems:'center',gap:13,

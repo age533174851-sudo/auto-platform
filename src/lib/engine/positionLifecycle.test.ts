@@ -206,15 +206,15 @@ export function runPositionLifecycleTests() {
   });
 
   test('주문 목록을 못 읽은 것과 0건은 다르다', () => {
-    eq(orphanCleanupPlan({ position: { ok: true, found: false }, orders: null, myStrategyId: 'x' }).code,
+    eq(orphanCleanupPlan({ position: { ok: true, found: false, qty: 0 }, orders: null, myStrategyId: 'x' }).code,
       'ORDERS_UNKNOWN');
-    eq(orphanCleanupPlan({ position: { ok: true, found: false }, orders: [], myStrategyId: 'x' }).code,
+    eq(orphanCleanupPlan({ position: { ok: true, found: false, qty: 0 }, orders: [], myStrategyId: 'x' }).code,
       'NOTHING_TO_DO');
   });
 
   test('취소에 실패한 것을 "정리 완료"로 적지 않는다', () => {
     const plan = orphanCleanupPlan({
-      position: { ok: true, found: false }, orders: [MINE, { id: '444', initial: { text: 't-mo1-20260814ETHUSDP0' } }],
+      position: { ok: true, found: false, qty: 0 }, orders: [MINE, { id: '444', initial: { text: 't-mo1-20260814ETHUSDP0' } }],
       myStrategyId: 'my-original-v1',
     });
     eq(cleanupOutcome({ plan, cancelled: ['111'] }).cleaned, false);
@@ -344,12 +344,12 @@ export function runPositionLifecycleTests() {
     ];
     // 옛 판정 방식이 왜 0을 줬는지 그대로 보여 둔다.
     eq(orphanCleanupPlan({
-      position: { ok: true, found: false }, orders: leftover, myStrategyId: 'smoke-test',
+      position: { ok: true, found: false, qty: 0 }, orders: leftover, myStrategyId: 'smoke-test',
     }).cancel.length, 0, '옛 방식은 0을 준다 — 그래서 PASS였다');
 
     // 새 판정은 통과시키지 않는다.
     const rv = residualVerdict({
-      position: { ok: true, found: false }, orders: leftover, myStrategyId: 'smoke-test',
+      position: { ok: true, found: false, qty: 0 }, orders: leftover, myStrategyId: 'smoke-test',
     });
     eq(rv.ok, false, '실제 잔여 2건인데 통과로 읽었다');
     eq(rv.code, 'UNKNOWN_PRESENT');
@@ -359,7 +359,7 @@ export function runPositionLifecycleTests() {
   test('P0-2. 걸었던 주문 번호가 아직 있으면 무조건 FAIL이다', () => {
     const leftover = [gatePriceOrder('444213', 'close_long', 2, '1870.6')];
     const rv = residualVerdict({
-      position: { ok: true, found: false }, orders: leftover,
+      position: { ok: true, found: false, qty: 0 }, orders: leftover,
       myStrategyId: 'smoke-test', ownedIds: ['444213', '444214'],
     });
     eq(rv.ok, false); eq(rv.code, 'KNOWN_ORDER_PRESENT');
@@ -380,7 +380,7 @@ export function runPositionLifecycleTests() {
       'POSITION_NOT_ZERO');
     eq(residualVerdict({ position: { ok: false, found: false }, orders: [], myStrategyId: 'smoke-test' }).code,
       'POSITION_NOT_ZERO');
-    eq(residualVerdict({ position: { ok: true, found: false }, orders: null, myStrategyId: 'smoke-test' }).code,
+    eq(residualVerdict({ position: { ok: true, found: false, qty: 0 }, orders: null, myStrategyId: 'smoke-test' }).code,
       'ORDERS_UNKNOWN');
   });
 
@@ -391,7 +391,7 @@ export function runPositionLifecycleTests() {
       gatePriceOrder('999', 'close_short', 1, '2100', 't-dl-20260814ETHUSDS0'), // 남의 것
     ];
     const plan = orphanCleanupPlan({
-      position: { ok: true, found: false }, orders: rows,
+      position: { ok: true, found: false, qty: 0 }, orders: rows,
       myStrategyId: 'smoke-test', ownedIds: ['444213', '444214'],
     });
     eq(plan.cancel.join(','), '444213,444214', '저장된 번호로도 못 지웠다');
@@ -402,12 +402,12 @@ export function runPositionLifecycleTests() {
   test('P0-4. 무관한 주문만 남으면 보존하고 PASS다 — Cancel All을 쓰지 않는다', () => {
     const foreign = [gatePriceOrder('999', 'close_short', 1, '2100', 't-dl-20260814ETHUSDS0')];
     const plan = orphanCleanupPlan({
-      position: { ok: true, found: false }, orders: foreign,
+      position: { ok: true, found: false, qty: 0 }, orders: foreign,
       myStrategyId: 'smoke-test', ownedIds: [],
     });
     eq(plan.cancel.length, 0, '남의 손절을 취소 목록에 넣었다');
     const rv = residualVerdict({
-      position: { ok: true, found: false }, orders: foreign, myStrategyId: 'smoke-test',
+      position: { ok: true, found: false, qty: 0 }, orders: foreign, myStrategyId: 'smoke-test',
     });
     eq(rv.ok, true); eq(rv.foreign.join(','), '999');
   });
@@ -415,12 +415,12 @@ export function runPositionLifecycleTests() {
   test('P0-4. 판별 못 한 무관한 주문도 자동으로 지우지 않는다 (FAIL로만 적는다)', () => {
     const unknownRow = [gatePriceOrder('777', 'close_long', 2, '1500')];
     const plan = orphanCleanupPlan({
-      position: { ok: true, found: false }, orders: unknownRow,
+      position: { ok: true, found: false, qty: 0 }, orders: unknownRow,
       myStrategyId: 'smoke-test', ownedIds: [],
     });
     eq(plan.cancel.length, 0, 'UNKNOWN을 취소했다 — Cancel All과 같아진다');
     const rv = residualVerdict({
-      position: { ok: true, found: false }, orders: unknownRow, myStrategyId: 'smoke-test',
+      position: { ok: true, found: false, qty: 0 }, orders: unknownRow, myStrategyId: 'smoke-test',
     });
     eq(rv.ok, false); eq(rv.code, 'UNKNOWN_PRESENT');
     assert(rv.reason.includes('자동으로 지우지도 않습니다'), rv.reason);

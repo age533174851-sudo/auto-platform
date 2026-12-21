@@ -69,6 +69,16 @@ const TEXT: Record<string, string> = {
   missing_symbol: '종목이 지정되지 않았습니다',
   symbol_required: '종목이 지정되지 않았습니다',
 
+  // ── 수로 읽지 못한 입력 ──
+  // 라우트가 `message`를 같이 보내지만, `error`만 읽는 화면도 있어서
+  // 코드만 와도 사람 문장이 나오게 둔다. **기본값으로 대체하지 않는다**는
+  // 것이 요점이다 — 못 읽은 예산을 1000 으로 읽으면 매수 상한이 열린다.
+  //
+  // `invalid_query_number` 는 이미 `/api/strategies/combined` 가 내고 있는데
+  // 표에 없었다. 그 화면은 지금 코드를 괄호에 담은 문장을 받는다.
+  invalid_query_number: '입력한 숫자를 읽지 못했습니다 — 쉼표·단위 없이 숫자만 적어 주세요',
+  invalid_budget: '예산은 0보다 커야 합니다',
+
   // ── 거래소 연결 ──
   connection_not_found: '거래소 연결을 찾지 못했습니다 — 지워졌거나 내 연결이 아닙니다',
   missing_connectionId: '거래소 연결이 지정되지 않았습니다 — 위쪽에서 연결을 고르세요',

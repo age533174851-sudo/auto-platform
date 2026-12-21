@@ -19,7 +19,7 @@ import {
   venueIdOf, isLostPrecisionId, parseErrorBody,
 } from './losslessJson';
 import {
-  setCoinMMarginType, findCoinMOrderByClientId,
+  setCoinMMarginType, findCoinMOrderByClientId, getCoinMSymbolRisk,
 } from './binanceCoinFutures';
 import { testGate } from './gate';
 import { testUpbit } from './upbit';
@@ -255,5 +255,64 @@ export function runLosslessJsonTests() {
       () => testUpbit('k', 's'));
     eq(r.success, false);
     assert(String(r.message).includes('잘못된 엑세스 키'), `받은 값: ${r.message}`);
+  });
+
+  // ── COIN-M 단건 위험 조회 — **다른 계약의 줄을 이 계약으로 읽지 않는다** ──
+  //
+  // `getCoinMSymbolRisk`는 "수량이 있는 줄을 먼저" 고르는데, 그 검색이
+  // **심볼을 보지 않았다.** 응답에 다른 계약(ETHUSD_PERP 5계약)이 섞여
+  // 있으면 BTCUSD_PERP를 물었는데 ETH 줄이 돌아왔다. 그 값은 그대로
+  //   · 진입 전 `existingPositionQty`(보호 주문 점검)
+  //   · 체결 후 실제 청산가 재확인(`stopBeyondLiq`)
+  //   · `closeCoinMPosition`의 되돌리기 수량·방향
+  // 으로 쓰인다 — 마지막은 BTCUSD_PERP에 ETH의 5계약·방향으로 청산
+  // 주문을 낸다는 뜻이다.
+  //
+  // 거래소가 `symbol`을 무시하고 여러 계약을 돌려주는지는 **실측하지
+  // 않았다**(dapi positionRisk의 공식 파라미터는 `marginAsset`·`pair`다).
+  // 이 시험은 응답에 다른 줄이 섞였을 때 **고르는 쪽**이 틀리지 않는지만 본다.
+  const okOnce = <T>(body: any, call: () => Promise<T>) => {
+    const real = (globalThis as any).fetch;
+    let hits = 0;
+    (globalThis as any).fetch = async () => {
+      hits++;
+      const text = JSON.stringify(body);
+      return { ok: true, status: 200, text: async () => text, json: async () => body } as any;
+    };
+    let p: Promise<T>;
+    try { p = call(); } finally { (globalThis as any).fetch = real; }
+    eq(hits, 1, '대상 함수가 동기 구간에서 fetch를 부르지 않았다 — 시험 전제가 깨졌다');
+    return p;
+  };
+  const row = (symbol: string, positionAmt: string, extra: Record<string, string> = {}) => ({
+    symbol, positionAmt, leverage: '100', marginType: 'isolated',
+    liquidationPrice: '0', entryPrice: '0', markPrice: '0', unRealizedProfit: '0', ...extra,
+  });
+
+  test('★ COIN-M 단건: 다른 계약의 열린 줄을 이 계약의 위험으로 돌려주지 않는다', async () => {
+    const r = await okOnce([
+      row('ETHUSD_PERP', '5', { liquidationPrice: '1800', positionSide: 'BOTH' }),
+      row('BTCUSD_PERP', '0'),
+    ], () => getCoinMSymbolRisk('k', 's', 'BTCUSD_PERP', true));
+    assert(r != null, 'BTCUSD_PERP 줄이 있는데 null');
+    eq(r!.symbol, 'BTCUSD_PERP', `다른 계약의 줄을 돌려줬다: ${JSON.stringify(r)}`);
+    eq(r!.contracts, 0, '이 계약은 비어 있다');
+  });
+
+  test('★ COIN-M 단건: 이 계약의 줄이 없으면 다른 계약으로 대신하지 않고 null', async () => {
+    const r = await okOnce([row('ETHUSD_PERP', '-3')],
+      () => getCoinMSymbolRisk('k', 's', 'BTCUSD_PERP', true));
+    eq(r, null, `다른 계약의 줄을 돌려줬다: ${JSON.stringify(r)}`);
+  });
+
+  test('COIN-M 단건: 헤지 모드 두 줄 중 수량 있는 줄을 고른다 (기존 동작 유지)', async () => {
+    const r = await okOnce([
+      row('ETHUSD_PERP', '7'),
+      row('BTCUSD_PERP', '0', { positionSide: 'LONG' }),
+      row('BTCUSD_PERP', '-2', { positionSide: 'SHORT' }),
+    ], () => getCoinMSymbolRisk('k', 's', 'BTCUSD_PERP', true));
+    assert(r != null, 'null');
+    eq(r!.symbol, 'BTCUSD_PERP');
+    eq(r!.contracts, -2);
   });
 }

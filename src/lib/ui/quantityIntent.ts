@@ -191,3 +191,41 @@ export function makeIntent(i: {
     display: shown,
   };
 }
+
+/**
+ * 증거금(비용) 칸에 무엇을 적을 수 있는가.
+ *
+ * 왜 판정을 여기 두나
+ * ───────────────────
+ * 주문판은 이 판정을 **세 자리**에서 따로 썼다. 좁은 폭의 비용 줄,
+ * 넓은 폭의 `비용(증거금)` 줄, 그리고 **보내기 전 확인창**이다. 앞의
+ * 둘은 `costKnown`을 보고 `확인 불가`를 적었는데 확인창만 그것을 보지
+ * 않아서, 같은 화면에서 패널은 `확인 불가`인데 확인창은
+ * `증거금 약 0.00 USDT`가 떴다 (실행으로 확인, 기준 main c91b3659):
+ *
+ *   시세를 못 읽은 시장가 · 수량을 코인 개수로 입력
+ *   → unitPx 0 · notional 0 · margin 0 · costKnown false
+ *   → 패널 `확인 불가` · 확인창 `증거금    약 0.00 USDT`
+ *
+ * 확인창의 `예상 최대 손실`과 `청산 거리`는 이미 `계산 불가` ·
+ * `확인 불가`로 적는다. **증거금만 0으로 적혔다.** 0은 '공짜'로
+ * 읽히는데 그 줄 바로 아래에 "실제 자금이 사용됩니다"가 있다.
+ *
+ * 그래서 판정을 한 곳으로 모은다. 글자는 화면이 만든다 — 숫자 서식은
+ * 터미널 테마(`fmtPrice`)에 있고 그것을 이 아래 계층으로 끌어오면
+ * 의존이 거꾸로 선다.
+ */
+export type OrderCostCell =
+  /** 가격이나 수량을 못 읽었다. **0으로 적지 않는다.** */
+  | { kind: 'unknown' }
+  /** 읽었고 쓸 증거금이 없다 (수량 미입력 등). */
+  | { kind: 'none' }
+  | { kind: 'amount'; usd: number };
+
+export function orderCostCell(margin: unknown, costKnown: boolean): OrderCostCell {
+  if (!costKnown) return { kind: 'unknown' };
+  const n = Number(margin);
+  // costKnown이 참이어도 숫자가 비유한일 수 있다 — 그때도 금액으로 적지 않는다.
+  if (!Number.isFinite(n) || n <= 0) return { kind: 'none' };
+  return { kind: 'amount', usd: n };
+}

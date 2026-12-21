@@ -9,7 +9,32 @@ import { runPortfolioBacktest, type StrategyLeg } from '@/lib/backtest/portfolio
 
 export default function PortfolioBacktestView({ legs, initialCapital = 10000000 }: { legs: StrategyLeg[]; initialCapital?: number }) {
   const result = useMemo(() => runPortfolioBacktest(legs, initialCapital), [legs, initialCapital]);
+
+  // **초기 자본을 못 읽었으면 수치를 적지 않고 이유를 적는다.**
+  // 조용히 사라지면 사용자는 전략이 없는 줄 안다 — 자본 칸이 문제라는
+  // 것을 알 수 없다.
+  if (!result.capitalOk) {
+    return (
+      <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 14, padding: '16px', marginTop: 14 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+          <Layers size={16} color="#8B5CF6" />
+          <span style={{ color: T.txt, fontWeight: 800, fontSize: 14 }}>포트폴리오 합산 성과</span>
+        </div>
+        <div style={{ color: T.muted, fontSize: 12 }}>
+          초기 자본을 양수로 읽지 못해 합산하지 않았습니다 — 초기 자본을 0보다 큰 값으로 입력해 주세요.
+        </div>
+      </div>
+    );
+  }
+
   if (!result.combined.length) return null;
+
+  // 자본을 읽었고 곡선이 있으면 합산 수치는 전부 수다. 화면이 `null`을
+  // 0으로 접지 않도록 여기서 한 번만 단언하고, 아래에서는 수로 쓴다.
+  const totalReturnPct = result.totalReturnPct ?? 0;
+  const maxDrawdownPct = result.maxDrawdownPct ?? 0;
+  const sharpe = result.sharpe ?? 0;
+  const diversificationBenefit = result.diversificationBenefit ?? 0;
 
   // SVG 합산 곡선
   const W = 300, H = 110, pad = 4;
@@ -33,15 +58,15 @@ export default function PortfolioBacktestView({ legs, initialCapital = 10000000 
       <div style={{ display: 'flex', gap: 8, marginBottom: 14 }}>
         <div style={{ flex: 1, background: T.alt, borderRadius: 10, padding: '10px 12px' }}>
           <div style={{ color: T.muted, fontSize: 10 }}>합산 수익률</div>
-          <div style={{ color: result.totalReturnPct >= 0 ? T.grn : T.red, fontSize: 17, fontWeight: 900 }}>{safePercent(result.totalReturnPct)}</div>
+          <div style={{ color: totalReturnPct >= 0 ? T.grn : T.red, fontSize: 17, fontWeight: 900 }}>{safePercent(totalReturnPct)}</div>
         </div>
         <div style={{ flex: 1, background: T.alt, borderRadius: 10, padding: '10px 12px' }}>
           <div style={{ color: T.muted, fontSize: 10 }}>포트폴리오 MDD</div>
-          <div style={{ color: T.red, fontSize: 17, fontWeight: 900 }}>-{result.maxDrawdownPct.toFixed(1)}%</div>
+          <div style={{ color: T.red, fontSize: 17, fontWeight: 900 }}>-{maxDrawdownPct.toFixed(1)}%</div>
         </div>
         <div style={{ flex: 1, background: T.alt, borderRadius: 10, padding: '10px 12px' }}>
           <div style={{ color: T.muted, fontSize: 10 }}>샤프</div>
-          <div style={{ color: result.sharpe >= 1 ? T.grn : T.muted, fontSize: 17, fontWeight: 900 }}>{result.sharpe.toFixed(2)}</div>
+          <div style={{ color: sharpe >= 1 ? T.grn : T.muted, fontSize: 17, fontWeight: 900 }}>{sharpe.toFixed(2)}</div>
         </div>
       </div>
 
@@ -52,9 +77,9 @@ export default function PortfolioBacktestView({ legs, initialCapital = 10000000 
       </svg>
 
       {/* 분산 효과 (핵심) */}
-      <div style={{ background: result.diversificationBenefit > 0 ? A(T.grn,'12') : T.alt, border: `1px solid ${result.diversificationBenefit > 0 ? A(T.grn,'30') : T.border}`, borderRadius: 12, padding: '13px', marginBottom: 14 }}>
+      <div style={{ background: diversificationBenefit > 0 ? A(T.grn,'12') : T.alt, border: `1px solid ${diversificationBenefit > 0 ? A(T.grn,'30') : T.border}`, borderRadius: 12, padding: '13px', marginBottom: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 10 }}>
-          <Shield size={15} color={result.diversificationBenefit > 0 ? T.grn : T.muted} />
+          <Shield size={15} color={diversificationBenefit > 0 ? T.grn : T.muted} />
           <span style={{ color: T.txt, fontSize: 12.5, fontWeight: 800 }}>분산 효과</span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -65,15 +90,15 @@ export default function PortfolioBacktestView({ legs, initialCapital = 10000000 
           <TrendingDown size={16} color={T.grn} />
           <div style={{ flex: 1, textAlign: 'center' }}>
             <div style={{ color: T.muted, fontSize: 9.5 }}>섞었을 때 (포트폴리오)</div>
-            <div style={{ color: T.grn, fontSize: 15, fontWeight: 800 }}>-{result.maxDrawdownPct.toFixed(1)}%</div>
+            <div style={{ color: T.grn, fontSize: 15, fontWeight: 800 }}>-{maxDrawdownPct.toFixed(1)}%</div>
           </div>
         </div>
-        {result.diversificationBenefit > 0.5 && (
+        {diversificationBenefit > 0.5 && (
           <div style={{ color: T.grn, fontSize: 11, fontWeight: 700, textAlign: 'center', marginTop: 8 }}>
-            전략을 섞어 최대 낙폭을 {result.diversificationBenefit.toFixed(1)}%p 줄였습니다
+            전략을 섞어 최대 낙폭을 {diversificationBenefit.toFixed(1)}%p 줄였습니다
           </div>
         )}
-        {result.diversificationBenefit <= 0.5 && (
+        {diversificationBenefit <= 0.5 && (
           <div style={{ color: T.muted, fontSize: 10.5, textAlign: 'center', marginTop: 8 }}>
             전략들의 상관관계가 높아 분산 효과가 크지 않습니다
           </div>

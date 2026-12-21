@@ -12,12 +12,14 @@
 // 그래서 여기서는 "이런 주문들을 이렇게 내면 된다"까지만 만들고,
 // 호출자가 그 목록을 하나씩 기존 주문 라우트로 보낸다.
 import { NextRequest, NextResponse } from 'next/server';
+import { readSpotHeld, readSpotTrades, spotTradesKnown } from '@/lib/markets/wallets';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/server';
 import {
   planSplit, planBracket, summarizeGuards,
   startTrailing, type PlanResult,
 } from '@/lib/strategies/spotOrderPlan';
 import { computeCostBasis } from '@/lib/markets/costBasis';
+import { bodyNumber } from '@/lib/markets/bodyNumber';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -67,6 +69,9 @@ export async function POST(req: NextRequest) {
   // "팔 수 있다"고 계획했다가 거래소에서 거부된다.
   let heldQty: number | null = null;
   let avgPrice: number | null = null;
+  /** 못 읽은 체결 줄 수. **목록을 못 읽었으면 `null`**(0 이 아니다) */
+  let tradesUnreadable: number | null = null;
+  let tradesUnknownReason = '';
   // **어느 거래소의 규격을 읽을지 정한다.** 연결이 없으면 실전이다 —
   // 테스트넷 연결이 있을 때만 테스트넷 규격으로 판정한다.
   let specTestnet = false;
@@ -84,24 +89,57 @@ export async function POST(req: NextRequest) {
         const base = symbol.replace(/USDT$|BUSD$|USDC$/, '');
 
         const balances = await bn.getBalancesBinance(conn.api_key || '', secret, conn.is_testnet === true);
-        const hit = (Array.isArray(balances) ? balances : [])
-          .find(b => String(b.currency).toUpperCase() === base);
         // 미체결에 묶인 물량은 팔 수 없다. free만 센다.
-        heldQty = hit ? Number(hit.free) || 0 : 0;
+        // 같은 판정을 복제하지 않는다 — `wallets.readSpotHeld` 가 정본이다.
+        // 이 경로는 **팔 수 있는 수량만** 센다(잠긴 수량은 팔 수 없다).
+        // 못 읽으면 `null` 이고, 아래 `heldQty == null` 분기가 그것을 막는다.
+        heldQty = readSpotHeld(balances, base, { freeOnly: true }).qty;
 
         const raw = await bn.getSpotTrades(conn.api_key || '', secret, symbol, 500, conn.is_testnet === true);
-        avgPrice = computeCostBasis(
-          raw
-            .map((t: any) => ({
-              time: Number(t.time) || 0,
-              isBuyer: !!t.isBuyer, qty: Number(t.qty), price: Number(t.price),
-              commission: Number(t.commission), commissionAsset: String(t.commissionAsset || ''),
-              baseAsset: base,
-            }))
-            .sort((a, b) => a.time - b.time),
-        ).avgPrice;
+        // 체결을 하나라도 못 읽으면 **평균가를 내지 않는다.** 판정은
+        // `wallets.readSpotTrades` 가 정본이다 — 네 호출부가 각자
+        // 시각을 `Number(…)` 로 읽고 0 으로 접어서, 시각을 못 읽은
+        // 체결이 가장 오래된 것이 되고 있었다(`computeCostBasis` 는
+        // 시간 오름차순을 계약으로 적어 뒀다).
+        const read = readSpotTrades(raw, base);
+        tradesUnreadable = read.unreadable;
+        tradesUnknownReason = read.reason;
+        avgPrice = spotTradesKnown(read) ? computeCostBasis(read.trades).avgPrice : null;
       }
     } catch { /* 못 읽으면 null로 남는다 — 아래 계획 함수가 거부한다 */ }
+  }
+
+  // ── 본문의 수는 **한 곳에서** 읽는다 ──
+  //
+  // 예전에는 분기마다 `Number(body.x)` 였다. `Number()` 는 수가 아닌 것도
+  // 수로 만들어서, 보내지 않은 가격이 계획에 들어갔다 (실행으로 확인):
+  // `{fromPrice:true}` → 가격 1 · `{fromPrice:'0x64'}` → 100 ·
+  // `{fromPrice:[100]}` → 100. 익절은 거부되긴 했지만 "익절가(1)가 평균
+  // 매수가 이하"라는 **거짓 사유**가 붙었다.
+  //
+  // 값이 **왔는데 수로 못 읽히면** 여기서 막고 어느 칸인지 적는다.
+  // 아예 안 온 칸은 막지 않는다 — 그것은 계획 함수가 자기 사유로 거부한다.
+  const NUMERIC_FIELDS: Record<string, readonly string[]> = {
+    split:    ['total', 'tranches', 'fromPrice', 'toPrice'],
+    bracket:  ['takeProfit', 'stopLoss', 'coverPct'],
+    trailing: ['entryPrice', 'trailPct'],
+  };
+  const nums: Record<string, number | null> = {};
+  const unreadable: string[] = [];
+  for (const key of NUMERIC_FIELDS[kind] ?? []) {
+    const raw = body?.[key];
+    if (raw == null) { nums[key] = null; continue; }
+    const n = bodyNumber(raw);
+    if (n == null) unreadable.push(key);
+    else nums[key] = n;
+  }
+  if (unreadable.length > 0) {
+    return NextResponse.json({
+      error: 'unreadable_number',
+      fields: unreadable,
+      message: `${unreadable.join(', ')} 에 수가 아닌 값이 왔습니다 — `
+             + '수로 읽지 못한 값으로 가격·수량을 만들지 않습니다',
+    }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
   }
 
   const minNotional = await fetchMinNotional(symbol, specTestnet);
@@ -113,10 +151,10 @@ export async function POST(req: NextRequest) {
     case 'split': {
       plan = planSplit({
         side: String(body.side).toUpperCase() === 'SELL' ? 'SELL' : 'BUY',
-        total: Number(body.total),
-        tranches: Number(body.tranches),
-        fromPrice: Number(body.fromPrice),
-        toPrice: Number(body.toPrice),
+        total: nums.total ?? NaN,
+        tranches: nums.tranches ?? NaN,
+        fromPrice: nums.fromPrice ?? NaN,
+        toPrice: nums.toPrice ?? NaN,
         minNotionalUsd: minNotional ?? undefined,
         heldQty: heldQty ?? undefined,
       });
@@ -126,23 +164,24 @@ export async function POST(req: NextRequest) {
       if (heldQty == null || avgPrice == null) {
         plan = {
           ok: false, orders: [],
-          warnings: ['보유 수량이나 평균 매수가를 확인하지 못해 익절·손절을 계획할 수 없습니다'],
+          warnings: ['보유 수량이나 평균 매수가를 확인하지 못해 익절·손절을 계획할 수 없습니다',
+            ...(tradesUnknownReason ? [tradesUnknownReason] : [])],
         };
         break;
       }
       plan = planBracket({
         heldQty, avgPrice,
-        takeProfit: body.takeProfit != null ? Number(body.takeProfit) : null,
-        stopLoss: body.stopLoss != null ? Number(body.stopLoss) : null,
-        coverPct: body.coverPct != null ? Number(body.coverPct) : undefined,
+        takeProfit: nums.takeProfit,
+        stopLoss: nums.stopLoss,
+        coverPct: nums.coverPct ?? undefined,
       });
       break;
     }
     case 'trailing': {
       // 트레일링은 주문을 만들지 않는다. 시작 상태만 돌려주고, 이후는
       // 서버가 가격을 보며 갱신한다 — 그래서 앱 보호다.
-      const entry = Number(body.entryPrice);
-      const pct = Number(body.trailPct);
+      const entry = nums.entryPrice ?? NaN;
+      const pct = nums.trailPct ?? NaN;
       if (!Number.isFinite(entry) || entry <= 0 || !Number.isFinite(pct) || pct <= 0 || pct >= 100) {
         plan = { ok: false, orders: [], warnings: ['시작가 또는 트레일링 비율이 유효하지 않습니다'] };
         break;
@@ -172,6 +211,8 @@ export async function POST(req: NextRequest) {
     marketType: 'SPOT',
     symbol, kind,
     heldQty, avgPrice, minNotional,
+    tradesUnreadable,
+    tradesUnknownReason: tradesUnknownReason || null,
     orders: plan.orders,
     warnings: plan.warnings,
     guards,

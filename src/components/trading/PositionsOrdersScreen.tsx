@@ -35,6 +35,7 @@ import { scopeForTarget } from '@/lib/trading/paperTarget';
 import { useInert } from '@/lib/ui/useInert';
 import { usePaperTarget } from '@/lib/trading/usePaperTarget';
 import { usePaperLedger } from '@/lib/trading/usePaperLedger';
+import { PaperOperationsOverview } from './PaperOperationsOverview';
 import { PaperOrderEntry } from './PaperOrderEntry';
 import type { TradeContext } from '@/lib/trading/tradeContext';
 
@@ -117,11 +118,11 @@ export function PositionsOrdersScreen({ auth, onPaperOrder }: PositionsOrdersScr
         reason={'모의 장부는 대기 주문을 받지 않습니다 — 낼 수 있는 것은 즉시 '
           + '체결뿐입니다. 없는 기능을 비어 있는 것처럼 적지 않습니다.'}
       />
-      <Locked
+      {auth && target.kind === 'DEFAULT' ? <PaperOperationsOverview recentOnly /> : <Locked
         title="주문 · 체결 내역"
         reason={'내역을 돌려주는 경로가 아직 없습니다. 만들어지면 여기에 붙습니다 — '
           + '그때까지 화면에서 지어내지 않습니다.'}
-      />
+      />}
     </div>
     <PaperCloseReviewSheet review={closeReview} scope={scopeForTarget(target)}/>
     </div>

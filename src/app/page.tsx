@@ -1,5 +1,6 @@
 'use client';
 import { useTheme } from '@/lib/theme/useTheme';
+import { watchControllerReplacement } from '@/lib/pwa/controllerLifecycle';
 import { MODE_LABEL, type ThemeMode } from '@/lib/theme/themeMode';
 import { A } from '@/lib/theme/colors';
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
@@ -420,7 +421,9 @@ export default function App() {
 
   useEffect(()=>{
     if(typeof window==='undefined') return;
+    let stopWatchingController: (() => void) | undefined;
     if('serviceWorker' in navigator){
+      stopWatchingController = watchControllerReplacement(navigator.serviceWorker, () => window.location.reload());
       // 빌드 id를 붙여 부른다. 파일 내용이 같아도 URL이 달라지면 브라우저가
       // 새 서비스워커로 보고 설치하고, sw.js는 이 값으로 캐시 이름을 짓는다.
       // (public/sw.js 맨 위 주석 참조 — 손으로 버전을 올리던 것을 없앴다)
@@ -436,11 +439,6 @@ export default function App() {
           });
         }).catch(()=>{});
 
-      // Auto-reload once when new SW takes control (gets fresh chunks)
-      let refreshing = false;
-      navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (!refreshing) { refreshing = true; window.location.reload(); }
-      });
     }
     const handleOnline  = ()=>setPwaOffline(false);
     const handleOffline = ()=>setPwaOffline(true);
@@ -453,11 +451,14 @@ export default function App() {
       setPwaInstallable(true);
     };
     window.addEventListener('beforeinstallprompt',handlePrompt);
-    window.addEventListener('appinstalled',()=>{setPwaInstallable(false);});
+    const handleInstalled = ()=>setPwaInstallable(false);
+    window.addEventListener('appinstalled',handleInstalled);
     return()=>{
+      stopWatchingController?.();
       window.removeEventListener('online',handleOnline);
       window.removeEventListener('offline',handleOffline);
       window.removeEventListener('beforeinstallprompt',handlePrompt);
+      window.removeEventListener('appinstalled',handleInstalled);
     };
   },[]);
 

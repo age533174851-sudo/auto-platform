@@ -5,6 +5,16 @@ export interface Asset {
   /** 화면에 적는 원화 환산가. **고정 환율이 곱해져 있다 — 실행에 쓰지 않는다** */
   p: number;
   c: number; v: string; t: AssetType; clr: string;
+  /**
+   * 24시간 거래량 **숫자**. 모르면 `null`이다.
+   *
+   * `v`는 `1.24T`·`412B`처럼 **단위 글자가 붙은 표시용 문자열**이고, 거래량을
+   * 못 받으면 `/api/prices`가 `'-'`를 넣는다. 그 문자열로 순위를 매기면
+   * `parseFloat('1.24T')`가 **1.24**여서 거래량이 가장 큰 종목이 맨 아래로
+   * 가고, `'-'`는 `NaN`이 되어 **비교자 자체가 깨진다** (실행으로 확인).
+   * 숫자가 필요한 곳은 이 칸을 읽는다 — `v`에서 되돌려 만들지 않는다.
+   */
+  vNum?: number | null;
   hasReal?: boolean;  // true if live price connected
   noData?: boolean;   // true if no API key configured
   cap?: string; sector?: string;

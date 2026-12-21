@@ -9,7 +9,10 @@
 //   · 자산을 모르면 낙폭·수익률은 null이다 (0을 넣으면 만점을 받는다)
 
 import { test, eq, assert, close } from '../../test/harness';
-import { aggregateStrategies, sharpeOf, paperRowToTrade, MIN_DAYS_FOR_SHARPE, type ClosedTrade } from './stats';
+import {
+  aggregateStrategies, sharpeOf, paperRowToTrade, MIN_DAYS_FOR_SHARPE, type ClosedTrade,
+  paperClosedRowView, paperClosedSummary,
+} from './stats';
 import { readClosedPaperRows } from './closedTradesRead';
 
 const DAY = 86_400_000;
@@ -195,6 +198,60 @@ export function runStatsTests() {
     eq(paperRowToTrade({ strategy_id: 'a', realized_pnl: '0', closed_at: at })?.realizedPnl, 0);
   });
 
+  console.log('[통계 — /api/paper/positions 최근 청산]');
+
+  const AT = new Date(NOW).toISOString();
+  const row = (realized_pnl: unknown, extra: Record<string, unknown> = {}) => ({
+    symbol: 'BTCUSDT', side: 'LONG', exit_reason: 'TP',
+    fill_price: 100, exit_price: 110, realized_pnl, pnl_pct: 10, closed_at: AT, ...extra,
+  });
+
+  test('최근 청산 줄: 손익을 못 읽었으면 0원(본전)이 아니라 null이다', () => {
+    // 화면(MockAutoTrade "최근 청산")은 null을 "확인 불가"로, 0을 "+0.00 USDT"로 그린다.
+    eq(paperClosedRowView(row(null)).realizedPnl, null);
+    eq(paperClosedRowView(row('')).realizedPnl, null);
+    eq(paperClosedRowView(row(undefined)).realizedPnl, null);
+    eq(paperClosedRowView(row('abc')).realizedPnl, null);
+    eq(paperClosedRowView(row(5, { pnl_pct: null })).pnlPct, null);
+    eq(paperClosedRowView(row(5, { exit_price: null })).exitPrice, null);
+    eq(paperClosedRowView(row(5, { fill_price: '' })).fillPrice, null);
+  });
+
+  test('최근 청산 줄: 읽힌 값은 그대로 — 진짜 0은 관측이다', () => {
+    const v = paperClosedRowView(row('0'));
+    eq(v.realizedPnl, 0);
+    eq(v.symbol, 'BTCUSDT');
+    eq(v.side, 'LONG');
+    eq(v.exitReason, 'TP');
+    eq(v.fillPrice, 100);
+    eq(v.exitPrice, 110);
+    eq(v.pnlPct, 10);
+    eq(v.closedAt, AT);
+    eq(paperClosedRowView(row(-3.5)).realizedPnl, -3.5);
+  });
+
+  test('요약: 손익을 못 읽은 줄이 있으면 합계·승률은 null — 0으로 세거나 패배로 세지 않는다', () => {
+    const s = paperClosedSummary([row(10), row(null), row(-4)]);
+    eq(s.closedCount, 3);
+    eq(s.unknownPnlCount, 1);
+    eq(s.totalPnl, null);
+    eq(s.winRate, null);
+  });
+
+  test('요약: 전부 읽히면 합계·승률을 낸다', () => {
+    const s = paperClosedSummary([row(10), row(0), row(-4), row('6')]);
+    eq(s.closedCount, 4);
+    eq(s.unknownPnlCount, 0);
+    eq(s.totalPnl, 12);
+    eq(s.winRate, 50);
+  });
+
+  test('요약: 청산이 없으면 합계 0 · 승률 null — 0건의 승률은 0%가 아니다', () => {
+    const s = paperClosedSummary([]);
+    eq(s.closedCount, 0);
+    eq(s.totalPnl, 0);
+    eq(s.winRate, null);
+  });
   // ── 청산 기록 읽기: 서버 행 상한에 잘린 것을 전부로 적지 않는다 ──
   //
   // 배분 라우트는 `.order(asc).limit(5000)` 한 번으로 읽었다. Supabase는
@@ -204,8 +261,11 @@ export function runStatsTests() {
   console.log('[통계 — 청산 기록 읽기]');
 
   /** PostgREST처럼 한 응답을 `cap`행으로 자르는 가짜 */
-  const fakeSb = (all: any[], cap = 1000, failAt: number | null = null) => {
+  const fakeSb = (all: any[], cap = 1000, failAt: number | null = null,
+    afterRead?: (call: number, all: any[]) => void) => {
     let calls = 0;
+    const orders: Array<{ column: string; ascending: boolean }> = [];
+    const ranges: number[][] = [];
     const sb: any = {
       from(table: string) {
         eq(table, 'paper_positions');
@@ -216,9 +276,11 @@ export function runStatsTests() {
           select: () => q,
           eq: (k: string, v: any) => { f[k] = v; return q; },
           gte: (_k: string, v: string) => { gte = v; return q; },
-          order: () => q,
+          order: (column: string, options: { ascending: boolean }) => {
+            orders.push({ column, ascending: options.ascending }); return q;
+          },
           limit: (n: number) => { hi = n - 1; return q; },
-          range: (a: number, b: number) => { lo = a; hi = b; return q; },
+          range: (a: number, b: number) => { lo = a; hi = b; ranges.push([a, b]); return q; },
           then: (res: any, rej: any) => {
             const n = calls++;
             if (failAt != null && n === failAt) {
@@ -228,14 +290,18 @@ export function runStatsTests() {
               .filter(r => r.user_id === f.user_id && r.paper_account_id === f.paper_account_id
                 && r.status === f.status && (gte == null || r.closed_at >= gte))
               .sort((a, b) => (a.closed_at < b.closed_at ? -1 : a.closed_at > b.closed_at ? 1
-                : String(a.id) < String(b.id) ? -1 : 1));
+                : String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
             const end = Math.min(hi + 1, rows.length, lo + cap);
-            return Promise.resolve({ data: rows.slice(lo, end), error: null }).then(res, rej);
+            const data = rows.slice(lo, end);
+            afterRead?.(n, all);
+            return Promise.resolve({ data, error: null }).then(res, rej);
           },
         };
         return q;
       },
       get calls() { return calls; },
+      get orders() { return orders; },
+      get ranges() { return ranges; },
     };
     return sb;
   };
@@ -294,5 +360,46 @@ export function runStatsTests() {
     const r = await readClosedPaperRows(fakeSb(all), Q);
     assert(r.ok);
     eq(r.rows?.length, 3);
+  });
+
+  test('같은 청산 시각 앞에 행이 삽입돼 페이지가 겹치면 부분 기록을 반환하지 않는다', async () => {
+    const at = new Date(NOW).toISOString();
+    const all = ['b', 'c', 'd', 'e'].map(id => ({ ...rowsOf(1)[0], id, closed_at: at }));
+    const sb = fakeSb(all, 2, null, (n, records) => {
+      if (n === 0) records.unshift({ ...records[0], id: 'a', realized_pnl: 100 });
+    });
+    const r = await readClosedPaperRows(sb, { ...Q, pageSize: 2 });
+    eq(r.ok, false, '중복/누락이 생긴 조회를 완전한 기록으로 인정했다');
+    eq(r.rows, null, '중복 행을 제거한 앞 페이지만으로 계속 배분하지 않는다');
+    eq(r.truncated, false); assert(!!r.reason, '조회 실패 근거를 남긴다');
+    eq(sb.calls, 2, '이미 겹친 페이지 뒤로 더 읽지 않는다');
+    eq(JSON.stringify(sb.ranges), '[[0,1],[2,3]]');
+    eq(JSON.stringify(sb.orders), JSON.stringify(Array.from({ length: 2 }, () => [
+      { column: 'closed_at', ascending: true }, { column: 'id', ascending: true },
+    ]).flat()));
+  });
+
+  test('한 페이지 안의 중복 ID도 합산하지 않고 실패한다', async () => {
+    const row = rowsOf(1)[0];
+    const sb = fakeSb([row, { ...row }]);
+    const r = await readClosedPaperRows(sb, Q);
+    eq(r.ok, false); eq(r.rows, null); eq(sb.calls, 1);
+  });
+
+  test('행 ID를 못 읽으면 중복 여부를 확인했다고 보고하지 않는다', async () => {
+    for (const id of [null, undefined, '', ' ']) {
+      const sb = fakeSb([{ ...rowsOf(1)[0], id }]);
+      const r = await readClosedPaperRows(sb, Q);
+      eq(r.ok, false); eq(r.rows, null); eq(sb.calls, 1);
+    }
+  });
+
+  test('같은 청산 시각이라도 고유 ID 네 행은 모두 보존한다', async () => {
+    const all = ['b', 'c', 'd', 'e'].map(id => ({ ...rowsOf(1)[0], id, closed_at: new Date(NOW).toISOString() }));
+    const sb = fakeSb(all, 2);
+    const r = await readClosedPaperRows(sb, { ...Q, pageSize: 2 });
+    eq(r.ok, true); eq(r.rows?.map(row => row.id).join(','), 'b,c,d,e');
+    eq(r.rows?.reduce((sum, row) => sum + row.realized_pnl, 0), 4);
+    eq(sb.calls, 3);
   });
 }

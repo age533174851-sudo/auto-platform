@@ -12,7 +12,7 @@ import type { TestResult, ExchangeBalance } from './types';
 //     testnet 값을 계산해 두고 Gate 갈래에서만 안 넘기고 있었다)
 // 화면에는 '테스트넷'이라고 적혀 있는 채로.
 import { gateBase } from './gateFutures';
-import { toGatePair } from './gateSpotPlan';
+import { toGatePair, gateSpotFillOf } from './gateSpotPlan';
 
 function signGate(method: string, path: string, qs: string, body: string, secret: string, ts: string): string {
   // Gate v4 규격: 본문은 SHA-512 '해시' (HMAC 아님). HMAC를 쓰면 POST 주문 서명이 실패한다.
@@ -119,8 +119,24 @@ export interface GateOrderResult {
   orderId?: string;
   symbol?:  string;
   side?:    string;
-  qty?:     number;
-  price?:   number;
+  /**
+   * **체결된** 수량. 모르면 null이다 — 0도, 요청 수량도 아니다.
+   *
+   * 예전에는 `parseFloat(d.amount || '0')`이었다. `d.amount`는 **주문
+   * 수량**(바로 위에서 `body.amount`로 보낸 값)이라, 호가에 걸려만 있는
+   * 지정가가 **전량 체결로 적혔다.** 칸이 아예 없으면 0이 되어 "체결 0"을
+   * 확인한 적 없이 단정했다. 같은 구멍을 Binance 쪽
+   * (`OrderResult.qty`)은 이미 막아 뒀다.
+   */
+  qty?:     number | null;
+  /**
+   * **체결** 평균가. 모르면 null이다.
+   *
+   * 예전에는 `parseFloat(d.price || d.fill_price || '0')`이었다. `d.price`가
+   * 먼저라 **지정가가 체결가로** 적혔고, 시장가는 `d.price`가 `'0'`(falsy)
+   * 이라 `fill_price`가 없으면 **체결가 0**이 됐다.
+   */
+  price?:   number | null;
   raw?:     any;
 }
 
@@ -175,14 +191,42 @@ export async function placeOrderGate(
     }
 
     const d = await gatePost('/api/v4/spot/orders', key, secret, body, testnet);
+
+    // 체결은 **정본 하나**로 읽는다 (`gateSpotPlan.gateSpotFillOf`).
+    // 같은 판단을 여기 다시 쓰면 `placeGateSpotOrder`와 갈린다 — 이
+    // 저장소가 반복해서 겪은 고장이다.
+    //
+    // 다만 **시장가 매수만은 `amount`가 코인 수량이 아니라 USDT 금액**이다
+    // (위 `body.amount` 분기가 그렇게 보낸다). 정본은 요청을 받지 않으므로
+    // 응답의 `amount - left`를 체결 수량으로 내는데, 그러면 25,500 USDT
+    // 주문이 **「25,500개 체결」**로 적히고 평균가는 25500/25500 = 1이 된다
+    // (실행으로 확인).
+    //
+    // 그래서 이 경우에는 **금액 칸을 뺀 응답으로 정본에 다시 묻는다.**
+    // 그러면 `filled_amount`·`filled_base_amount` 같은 **base 체결 증거만**
+    // 수량이 된다. 정본을 복제하거나 고치지 않는다 — 요청 문맥을 아는 쪽은
+    // 호출부인 여기뿐이고, 공유 정본(`gateSpotPlan.ts`)은 #1060이 잡고 있다.
+    // Gate MARKET BUY는 quantity fallback도 quote 금액이다. 필드 이름으로 단위가 바뀌지 않는다.
+    const quoteSized = opts.type === 'MARKET' && opts.side === 'BUY';
+    const fill = quoteSized ? gateSpotFillOf({ ...d, amount: null, left: null }) : gateSpotFillOf(d);
+    const filled = fill.filledQty;
+
     return {
       success: true,
-      message: '주문 체결',
+      // **접수와 체결을 구분한다.** 200을 받은 것은 거래소가 주문을
+      // 받았다는 뜻이지 붙었다는 뜻이 아니다.
+      message: filled == null
+        ? '주문 접수 — 체결 수량을 응답에서 읽지 못했습니다'
+        : filled === 0
+          ? '주문 접수 — 아직 체결되지 않았습니다'
+          : `주문 체결 ${filled}`,
       orderId: d.id,
       symbol:  d.currency_pair,
       side:    d.side,
-      qty:     parseFloat(d.amount || '0'),
-      price:   parseFloat(d.price || d.fill_price || '0'),
+      qty:     filled,
+      // **붙은 것이 있을 때만** 체결가를 적는다. 정본의 마지막 폴백은
+      // 주문 지정가라, 미체결에 그대로 쓰면 지정가가 체결가로 적힌다.
+      price:   filled != null && filled > 0 ? fill.avgPrice : null,
       raw:     d,
     };
   } catch (e: any) {
