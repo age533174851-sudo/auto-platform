@@ -7,7 +7,7 @@
 //  3. 분모가 0인데 나눠서 수익률이 ∞%로 나가는 것 — 대박으로 읽힌다
 //  4. 값을 못 받았는데 0으로 그려 '손익 0'처럼 보이는 것
 import { test, assert, eq } from '../../test/harness';
-import { derivePosition, closeSideFor } from './positionView';
+import { derivePosition, closeSideFor, readFuturesPositions, heldSymbolsOf } from './positionView';
 import { readFileSync, existsSync } from 'node:fs';
 
 const near = (a: number | null, b: number, eps = 1e-6) =>
@@ -322,5 +322,83 @@ export function runPositionViewTests() {
       code.includes('quantity: qty, reduceOnly: true,'),
       '청산 주문이 더 이상 derivePosition 의 수량을 쓰지 않습니다 — 관문이 비켜 갔습니다',
     );
+  });
+
+  // ── 포지션 목록을 못 읽은 것은 「포지션 없음」이 아니다 ─────────────
+  //
+  // 막으려는 사고: **살아 있는 손절을 「포지션 없는 보호 주문 — 취소하세요」로
+  // 적는 것.** `/api/binance/futures/account` 는 포지션 조회가 실패하면
+  // `positions: []` 를 보냈고(깃발 없음), Gate 는 `positionsReadable: false`
+  // 를 보냈지만 화면이 그 깃발을 읽지 않았다. 그래서 조회 실패가
+  //   · 포지션 탭: 「열린 포지션이 없습니다」
+  //   · 고아 보호주문 경고: 「포지션 없는 보호 주문 N건 … 아래 목록에서 취소하세요」
+  //   · 현물 vs 선물: 「선물 포지션 없음」 · 반쪽 순노출
+  // 로 그려졌다.
+  console.log('[선물 포지션 — 못 읽은 목록은 빈 목록이 아니다]');
+
+  test('계좌를 아직 못 받았으면 목록을 모른다', () => {
+    eq(readFuturesPositions(null).rows, null);
+    eq(readFuturesPositions(undefined).rows, null);
+  });
+
+  test('positionsReadable:false 면 빈 배열이 와도 목록을 모른다 (Gate·Binance 공통 깃발)', () => {
+    const r = readFuturesPositions({ positions: [], positionsReadable: false, positionMsg: '포지션 조회 실패: timeout' });
+    eq(r.rows, null, '조회 실패가 빈 목록으로 읽혔습니다');
+    assert(r.reason.includes('포지션 조회 실패: timeout'), '거래소가 준 사유가 사라졌습니다: ' + r.reason);
+    assert(r.reason.includes('없다는 뜻이 아닙니다'), r.reason);
+  });
+
+  test('positions 가 배열이 아니면 목록을 모른다', () => {
+    eq(readFuturesPositions({ positions: null }).rows, null);
+    eq(readFuturesPositions({ positions: { code: -1021 } }).rows, null);
+    eq(readFuturesPositions({}).rows, null);
+  });
+
+  test('읽었으면 그대로 돌려준다 — 진짜 0건은 0건이다', () => {
+    const empty = readFuturesPositions({ positions: [], positionsReadable: true });
+    assert(Array.isArray(empty.rows) && empty.rows.length === 0, '읽은 빈 목록이 사라졌습니다');
+    // 깃발이 없는 예전 응답도 배열이면 읽은 것으로 본다 (깃발 false 만 실패다)
+    const legacy = readFuturesPositions({ positions: [{ symbol: 'BTCUSDT', amount: 0.1 }] });
+    eq(legacy.rows?.length, 1);
+  });
+
+  test('보유 종목 집합 — 수량 0 은 보유가 아니고, 수량·종목을 못 읽은 줄이 있으면 집합을 모른다', () => {
+    const s = heldSymbolsOf([
+      { symbol: 'btcusdt', amount: '0.1' },
+      { symbol: 'ETHUSDT', amount: -2 },
+      { symbol: 'SOLUSDT', amount: 0 },
+    ]);
+    assert(s != null && s.has('BTCUSDT') && s.has('ETHUSDT') && !s.has('SOLUSDT'), String(s && [...s]));
+    eq(heldSymbolsOf(null), null, '목록을 모르면 보유 종목도 모른다');
+    // 예전 식 `Math.abs(Number(p?.amount ?? 0)) > 0` 은 이 줄을 「보유 없음」으로 읽었다
+    eq(heldSymbolsOf([{ symbol: 'BTCUSDT', amount: 'abc' }]), null, '못 읽은 수량이 보유 없음이 됐습니다');
+    eq(heldSymbolsOf([{ symbol: 'BTCUSDT', amount: null }]), null);
+    eq(heldSymbolsOf([{ amount: 1 }]), null, '종목을 모르는 줄이 무시됐습니다 — 그 줄이 찾는 종목일 수 있다');
+    eq(heldSymbolsOf([null as any]), null);
+  });
+
+  test('화면이 정본을 쓴다 — 포지션 탭·고아 경고·현물 vs 선물', () => {
+    const code = codeOf('src/components/terminal/BottomDock.tsx');
+    assert(
+      !code.includes("const positions: any[] = Array.isArray(acct?.positions) ? acct.positions : [];"),
+      '조회 실패를 빈 목록으로 접는 줄이 남아 있습니다',
+    );
+    assert(code.includes('readFuturesPositions(acct)'), '포지션 목록을 정본으로 읽지 않습니다');
+    assert(code.includes('heldSymbolsOf('), '고아 보호주문 판정이 보유 종목 정본을 쓰지 않습니다');
+    assert(
+      !code.includes('Math.abs(Number(p?.amount ?? p?.positionAmt ?? 0)) > 0'),
+      '못 읽은 수량을 보유 없음으로 읽는 줄이 남아 있습니다',
+    );
+    assert(
+      !code.includes('sum + (Number(p.amount) || 0)'),
+      '현물 vs 선물 탭이 못 읽은 선물 수량을 0으로 더합니다',
+    );
+    assert(code.includes('readSymbolPositions('), '현물 vs 선물 탭이 선물 수량 정본을 쓰지 않습니다');
+  });
+
+  test('Binance 선물 계좌 라우트가 포지션 조회 성패를 싣는다 (Gate 와 같은 모양)', () => {
+    const code = codeOf('src/app/api/binance/futures/account/route.ts');
+    assert(code.includes('positionsReadable: pos.success === true'),
+      'Binance 응답에 positionsReadable 이 없습니다 — 조회 실패가 빈 목록으로만 갑니다');
   });
 }
