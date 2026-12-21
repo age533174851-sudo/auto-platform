@@ -235,3 +235,104 @@ test('대조 — 정본 가림이 실제로 돈다 (정책 사본을 쓰지 않�
   assert.ok(r.comments[0].redactions.length >= 1,
     '정본 redact 가 돌지 않았다 — fixture 로 대체되어 있지 않은지 보라');
 });
+
+// 읽기에서도 답장이 이어져야 한다. 오래된 200개만 고르면 201번째 지원팀
+// 답변은 저장됐어도 사용자가 다시 열어 읽을 수 없다. 쿼리의 정렬·필터·제한을
+// 실제로 적용하는 저장소로 최신 공개 대화와 반환 순서를 함께 확인한다.
+function conversationDb(comments, { reportError = null, owner = UID,
+    messageError = null, messageData } = {}) {
+  let reads = 0;
+  const qFor = (table) => {
+    const filters = [];
+    let ordering = null;
+    let take = Infinity;
+    const q = {
+      select() { return q; },
+      eq(k, v) { filters.push([k, v]); return q; },
+      order(k, opts) { ordering = [k, opts.ascending]; return q; },
+      limit(n) { take = n; return q; },
+      async maybeSingle() {
+        assert.equal(table, 'feedback_reports');
+        if (reportError) return { data: null, error: reportError };
+        const ticket = { id: TICKET_ID, user_id: owner, status: 'REVIEWING' };
+        return { data: filters.every(([k,v]) => ticket[k] === v) ? ticket : null, error: null };
+      },
+      then(resolve, reject) {
+        assert.equal(table, 'feedback_comments'); reads++;
+        if (messageError) return Promise.resolve({ data: null, error: messageError }).then(resolve,reject);
+        if (messageData !== undefined) return Promise.resolve({ data: messageData, error: null }).then(resolve,reject);
+        let rows = comments.filter(r => filters.every(([k,v]) => r[k] === v));
+        if (ordering) {
+          const [k,asc] = ordering;
+          rows = [...rows].sort((a,b) => (a[k] < b[k] ? -1 : a[k] > b[k] ? 1 : 0) * (asc ? 1 : -1));
+        }
+        // New array only: the route must not reorder the backing ledger.
+        return Promise.resolve({ data: rows.slice(0,take), error: null }).then(resolve,reject);
+      },
+      insert() { throw Error('GET must not write'); },
+      update() { throw Error('GET must not write'); },
+    };
+    return q;
+  };
+  return { db: { from: qFor }, reads: () => reads };
+}
+function GETof(db, uid = UID) {
+  return load('src/app/api/feedback/reports/[id]/route.ts', {
+    'next/server': nextServer,
+    '@/lib/supabase/admin': { resolveUserId: async () => uid, getSupabaseAdmin: () => db },
+    '@/lib/feedback/ticket': ticketMod,
+    '@/lib/feedback/redact': redactMod,
+  }).GET;
+}
+const publicConversation = n => Array.from({length:n}, (_,i) => ({
+  id: `message-${i+1}`, report_id:TICKET_ID, internal:false,
+  author: i===n-1 ? 'STAFF' : 'USER', body:i===n-1 ? '새 지원팀 답변' : `후속 문의 ${i+1}`,
+  created_at:new Date(Date.UTC(2026,0,1,0,0,i)).toISOString(),
+}));
+const readConversation = (d,uid=UID) => GETof(d.db,uid)(reqOf(''), {params:{id:TICKET_ID}});
+for (const n of [201,205,400]) {
+  test(`대화 ${n}개: 마지막 지원팀 답변을 포함한 최근 200개가 시간순으로 읽힌다`, async () => {
+    const comments=publicConversation(n), snapshot=JSON.stringify(comments);
+    const d=conversationDb(comments), r=await readConversation(d);
+    assert.equal(r.status,200);
+    assert.equal(r.body.ok,true);
+    assert.deepEqual(r.body.messages.map(m=>m.id),comments.slice(-200).map(m=>m.id));
+    assert.equal(r.body.messages.at(-1).body,'새 지원팀 답변');
+    assert.equal(JSON.stringify(comments),snapshot,'읽기가 원본 장부를 정렬하지 않는다');
+  });
+}
+for (const n of [0,5,200]) {
+  test(`대화 ${n}개: 기존 공개 대화의 개수와 시간순을 유지한다`, async () => {
+    const comments=publicConversation(n),r=await readConversation(conversationDb(comments));
+    assert.equal(r.status,200);
+    assert.deepEqual(r.body.messages,comments);
+  });
+}
+test('최근 창의 제한 전에 내부 메모·다른 문의를 제외한다',async()=>{
+  const comments=publicConversation(205);
+  const foreign=Array.from({length:300},(_,i)=>({...comments.at(-1),id:`foreign-${i}`,report_id:'other',created_at:'2027-01-01T00:00:00Z'}));
+  const internal=Array.from({length:300},(_,i)=>({...comments.at(-1),id:`internal-${i}`,internal:true,created_at:'2027-01-01T00:00:00Z'}));
+  const r=await readConversation(conversationDb([...comments,...foreign,...internal]));
+  assert.equal(r.status,200);
+  assert.deepEqual(r.body.messages.map(m=>m.id),comments.slice(-200).map(m=>m.id));
+});
+test('소유자 조회 오류는 대화를 읽지 않고 503이다',async()=>{
+  const d=conversationDb(publicConversation(205),{reportError:{message:'synthetic'}}),r=await readConversation(d);
+  assert.equal(r.status,503);assert.equal(d.reads(),0);
+});
+test('다른 소유자의 문의는 대화를 읽지 않고 404다',async()=>{
+  const d=conversationDb(publicConversation(205),{owner:'other-user'}),r=await readConversation(d);
+  assert.equal(r.status,404);assert.equal(d.reads(),0);
+});
+test('미인증 상세 조회는 대화를 읽지 않고 401이다',async()=>{
+  const d=conversationDb(publicConversation(205)),r=await readConversation(d,null);
+  assert.equal(r.status,401);assert.equal(d.reads(),0);
+});
+test('대화 조회 오류를 빈 창으로 표시하지 않는다',async()=>{
+  const d=conversationDb([],{messageError:{message:'synthetic'}}),r=await readConversation(d);
+  assert.equal(r.status,503);assert.equal(r.body.ok,false);
+});
+test('배열이 아닌 대화를 빈 창으로 표시하지 않는다',async()=>{
+  const d=conversationDb([],{messageData:{}}),r=await readConversation(d);
+  assert.equal(r.status,503);assert.equal(r.body.ok,false);
+});

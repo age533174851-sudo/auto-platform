@@ -49,12 +49,14 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
   const m = await sb.from('feedback_comments')
     .select('id,author,body,created_at')
     .eq('report_id', params.id).eq('internal', false)   // ① 내부 메모는 고르지 않는다
-    .order('created_at', { ascending: true }).limit(200);
+    // 최근 대화를 먼저 고른 뒤 화면에는 시간순으로 돌려준다.
+    // 오래된 200개만 읽으면 새 지원팀 답변이 저장돼도 보이지 않는다.
+    .order('created_at', { ascending: false }).limit(200);
   if (m.error || !Array.isArray(m.data)) {
     return json({ ok: false, error: 'messages_unreadable',
       message: '대화 내용을 확인하지 못했습니다' }, 503);
   }
-  return json({ ok: true, ticket, messages: m.data });
+  return json({ ok: true, ticket, messages: [...m.data].reverse() });
 }
 
 /** 같은 문의에 한 줄 더. 새 문의를 만들지 않는다 */
