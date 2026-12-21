@@ -38,11 +38,19 @@ export function parseBrackets(raw: any): BracketTier[] {
   //   값이 들어갈 자리가 아니다.
   const coefRaw = raw?.notionalCoef;
   const coef = coefRaw == null ? undefined : Number(coefRaw);
+  // ★ **빠진 공제액(`cum`)을 0으로 채우지 않는다.**
+  //
+  //   여기 있던 `?? '0'`은 응답에 없는 값을 0으로 지어냈다. 1구간의 0은
+  //   진짜 값이지만 2구간 이상에서 0은 LONG 청산가를 낮춰 청산거리를
+  //   **넓게** 적는다 — 100배에서 낙관 쪽 오차다. 그리고 관문
+  //   (`assessLiquidationDistance`)은 빠진 공제액을 막도록 되어 있는데,
+  //   파서가 먼저 0으로 바꾸니 그 검사가 볼 기회가 없었다.
+  //   없으면 NaN으로 남겨 관문이 `MAINTENANCE_TIER_MISSING`으로 막게 한다.
   return arr
     .map((b: any): BracketTier => [
       parseFloat(b.notionalCap),
       parseFloat(b.maintMarginRatio),
-      parseFloat(b.cum ?? b.cumFastMaintenanceAmount ?? '0'),
+      parseFloat(b.cum ?? b.cumFastMaintenanceAmount),
       coef,
     ])
     .sort((a: BracketTier, b: BracketTier) => a[0] - b[0]);
