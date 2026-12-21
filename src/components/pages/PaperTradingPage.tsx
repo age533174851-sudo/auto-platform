@@ -12,7 +12,7 @@ import { safeNumber, formatKRW, safePercent } from '@/lib/format';
 import { ASSETS } from '@/data/assets';
 import type { Asset } from '@/types';
 import {
-  loadAccount, placeOrder, resetAccount, calcMetrics,
+  loadAccount, placeOrder, resetAccount, calcMetrics, holdingMark,
   type PaperAccount, type PaperOrder,
 } from '@/lib/paper/engine';
 // **이 화면의 장부는 정본이 아니다.** 브라우저에만 있고 통화도 체결 판정
@@ -247,6 +247,12 @@ export default function PaperTradingPage({
             ({safePercent(metrics.pnlPct)})
           </span>
         </div>
+        {/* 시세를 못 받은 종목은 평단으로 계산돼 있다 — 확정값처럼 그리지 않는다 */}
+        {metrics.unpricedSymbols.length > 0 && (
+          <div style={{ color: T.ylw, fontSize: 10, marginTop: 6 }}>
+            ⚠ 시세 미확인 {metrics.unpricedSymbols.length}종목({metrics.unpricedSymbols.join(', ')}) — 평단 기준 추정치입니다
+          </div>
+        )}
         <div style={{ display:'grid', gridTemplateColumns:'repeat(3, 1fr)', gap: 8, marginTop: 12,
           paddingTop: 12, borderTop:`1px solid ${T.border}` }}>
           <div>
@@ -367,10 +373,8 @@ export default function PaperTradingPage({
             보유 종목 ({holdings.length})
           </div>
           {holdings.map((p, i) => {
-            const cur = priceLookup(p.symbol) ?? p.avgPrice;
-            const value = cur * p.qty;
-            const pnl = (cur - p.avgPrice) * p.qty;
-            const pnlPct = p.avgPrice > 0 ? ((cur - p.avgPrice) / p.avgPrice) * 100 : 0;
+            // 시세가 없으면 손익은 null이다 — 평단을 현재가로 대신 써서 +₩0을 그리지 않는다
+            const { priced, value, pnl, pnlPct } = holdingMark(p, priceLookup);
             return (
               <div key={p.symbol} style={{ padding:'10px 14px',
                 borderBottom: i < holdings.length - 1 ? `1px solid ${T.border}` : 'none',
@@ -386,10 +390,16 @@ export default function PaperTradingPage({
                     <div style={{ color: T.txt, fontSize: 12, fontWeight: 700, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
                       {formatKRW(value)}
                     </div>
-                    <div style={{ color: pnl >= 0 ? T.grn : T.red,
-                      fontSize: 10, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
-                      {pnl >= 0 ? '+' : ''}{formatKRW(pnl)} ({safePercent(pnlPct)})
-                    </div>
+                    {priced && pnl != null ? (
+                      <div style={{ color: pnl >= 0 ? T.grn : T.red,
+                        fontSize: 10, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
+                        {pnl >= 0 ? '+' : ''}{formatKRW(pnl)}{pnlPct != null ? ` (${safePercent(pnlPct)})` : ''}
+                      </div>
+                    ) : (
+                      <div style={{ color: T.muted, fontSize: 10 }}>
+                        시세 미확인 · 평단 기준
+                      </div>
+                    )}
                   </div>
                   <button type="button" onClick={() => closeHolding(p)}
                     style={{ padding:'7px 12px', minHeight: 36, background: T.red, color:'#fff',
