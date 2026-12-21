@@ -13,6 +13,7 @@ import {
   accountStatusOf, unknownSummaryOf, looksLikeRawError, splitDiagnostics, statusNotice,
 } from './status';
 import { UNKNOWN_LABEL } from './display';
+import { readSafetyStatus, killActionResult } from './safetyPanel';
 
 export function runStatusTests() {
 
@@ -192,5 +193,84 @@ export function runStatusTests() {
   test('모름은 blocking이 아니다 — 빨간 박스를 늘리지 않는다', () => {
     eq(statusNotice('UNKNOWN', '값을 읽지 못했습니다').level, 'info');
     eq(statusNotice('WARNING', '지연되고 있습니다').level, 'warn');
+  });
+
+  // ── 안전 제어판 (SafetyDashboard) ──
+  //
+  // 안전 제어판(SafetyDashboard)이 **확인하지 못한 정지 상태**를
+  // 「자동매매 정상 운영 중」(초록)으로 적고, **실패한 정지 요청**을
+  // 아무 말 없이 넘기던 것을 고정한다.
+  //
+  //   ① `/api/safety?action=status`가 실패하면(`catch {}`) status가 null이고
+  //      `ks?.active`가 undefined → 초록 「정상 운영 중」.
+  //   ② 401·403·500 응답은 `{ error }`라 `killSwitch`가 없다 → 같은 초록.
+  //   ③ 「🛑 전체 정지」가 403을 받아도 응답을 보지 않고 사유칸을 비운 뒤
+  //      다시 읽는다 — 누른 사람은 정지했다고 믿는다.
+  test('★ 상태를 못 받았으면 정상이 아니라 모름이다', () => {
+    for (const [ok, body] of [
+      [false, null], [false, { error: 'x' }], [true, null], [true, undefined],
+      [true, { error: 'Unauthorized' }], [true, { killSwitch: null }],
+      [true, { killSwitch: {} }], [true, { killSwitch: { active: 'false' } }],
+      [true, { killSwitch: { active: 0 } }], [true, []], [true, 'ok'],
+    ] as const) {
+      const v = readSafetyStatus(ok, body);
+      eq(v.kill, 'UNKNOWN', `${ok} ${JSON.stringify(body)}`);
+      assert(!/정상/.test(v.headline), `모름인데 정상이라고 적었습니다: ${v.headline}`);
+    }
+  });
+
+  test('HTTP 실패면 본문이 「꺼짐」이어도 믿지 않는다', () => {
+    eq(readSafetyStatus(false, { killSwitch: { active: false } }).kill, 'UNKNOWN');
+  });
+
+  test('읽힌 상태는 그대로 — 켜짐/꺼짐', () => {
+    const on = readSafetyStatus(true, { killSwitch: { active: true, reason: '점검', activatedAt: '2026-12-09T00:00:00Z' } });
+    eq(on.kill, 'ACTIVE');
+    eq(on.reason, '점검');
+    eq(on.activatedAt, '2026-12-09T00:00:00Z');
+    const off = readSafetyStatus(true, { killSwitch: { active: false, reason: '' } });
+    eq(off.kill, 'INACTIVE');
+    // 이 스위치는 서버 메모리의 웹훅 차단 플래그다 — 자동매매 전체가
+    // 정상이라는 근거가 아니다.
+    assert(!/자동매매 정상/.test(off.headline), off.headline);
+  });
+
+  test('못 읽은 손실 칸은 0이 아니라 null이다', () => {
+    const v = readSafetyStatus(true, { killSwitch: { active: false } });
+    eq(v.dailyLossKRW, null);
+    eq(v.consecutiveLoss, null);
+    const bad = readSafetyStatus(true, { killSwitch: { active: false }, dailyLossKRW: '5', consecutiveLoss: NaN });
+    eq(bad.dailyLossKRW, null);
+    eq(bad.consecutiveLoss, null);
+    const neg = readSafetyStatus(true, { killSwitch: { active: false }, dailyLossKRW: -1, consecutiveLoss: 1.5 });
+    eq(neg.dailyLossKRW, null);
+    eq(neg.consecutiveLoss, null);
+    const good = readSafetyStatus(true, { killSwitch: { active: false }, dailyLossKRW: 0, consecutiveLoss: 2 });
+    eq(good.dailyLossKRW, 0);
+    eq(good.consecutiveLoss, 2);
+    // 상태 자체를 못 읽었으면 숫자도 싣지 않는다
+    eq(readSafetyStatus(false, { dailyLossKRW: 10, consecutiveLoss: 1 }).dailyLossKRW, null);
+  });
+
+  test('★ 정지 요청이 403이면 실패로 적는다 — 「정지했다」고 믿게 두지 않는다', () => {
+    const r = killActionResult(true, 403, { error: 'Unauthorized' });
+    eq(r.ok, false);
+    assert(/정지하지 못했습니다/.test(r.text), r.text);
+    const off = killActionResult(false, 403, { error: 'Unauthorized' });
+    eq(off.ok, false);
+    assert(/해제하지 못했습니다/.test(off.text), off.text);
+  });
+
+  test('200이어도 서버가 돌려준 상태가 요청과 다르면 성공이 아니다', () => {
+    eq(killActionResult(true, 200, { ok: true, state: { active: false } }).ok, false);
+    eq(killActionResult(true, 200, { ok: true }).ok, false);
+    eq(killActionResult(true, 200, null).ok, false);
+    eq(killActionResult(true, 500, { error: 'x' }).ok, false);
+    assert(/500/.test(killActionResult(true, 500, { error: 'x' }).text));
+  });
+
+  test('요청대로 바뀐 것이 확인되면 성공', () => {
+    eq(killActionResult(true, 200, { ok: true, state: { active: true } }).ok, true);
+    eq(killActionResult(false, 200, { ok: true, state: { active: false } }).ok, true);
   });
 }
