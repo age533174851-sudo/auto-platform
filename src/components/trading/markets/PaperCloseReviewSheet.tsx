@@ -17,6 +17,7 @@
 import React from 'react';
 import { C, FS, NUM } from '@/components/terminal/theme';
 import { formatMoneyForScope, type MoneyScope } from '@/lib/trading/gameMoney';
+import { fmtStatPrice } from '@/lib/trading/marketStats';
 import { CLOSE_SERVER_REPRICE_NOTE, type CloseRow, type CloseValue }
   from '@/lib/trading/paperCloseReview';
 import type { PaperCloseReview } from '@/lib/trading/usePaperCloseReview';
@@ -32,7 +33,9 @@ function valueText(v: CloseValue, scope: MoneyScope): string {
   switch (v.kind) {
     case 'TEXT': return v.text;
     case 'MONEY': return formatMoneyForScope(v.amount, scope);
-    case 'PRICE': return v.amount.toFixed(2);
+    // 자릿수는 크기로 정한다 — 0.00001234를 두 자리로 적으면 `0.00`이 되어
+    // "값이 0"으로 읽히고, 진입가와 손절가가 같은 글자가 된다.
+    case 'PRICE': return fmtStatPrice(v.amount);
     case 'QTY': return v.amount.toFixed(v.amount < 1 ? 6 : 4);
     case 'TIME': {
       const d = new Date(v.iso);

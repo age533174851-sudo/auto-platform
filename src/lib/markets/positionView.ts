@@ -9,6 +9,8 @@
 // 숫자로 보이기 때문에 눈으로는 틀린 걸 알 수 없다. 그래서 테스트가
 // 붙는 자리에 둔다.
 
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
+
 export interface RawPosition {
   symbol?: string;
   /**
@@ -73,7 +75,21 @@ export interface PositionView {
   roi: number | null;
 }
 
-const num = (v: any): number | null => (Number.isFinite(Number(v)) ? Number(v) : null);
+// **수 읽기는 정본 하나를 쓴다.** 예전에는 이 파일만의
+// `Number.isFinite(Number(v)) ? Number(v) : null` 이었는데, 그건 수가
+// 아닌 것도 수로 바꿔 준다 — 실행으로 확인한 값이다:
+//
+//   amount: true     -> 1      (수량 1개 보유로 그리고 청산 버튼이 열린다)
+//   amount: ['2']    -> 2
+//   amount: '0x10'   -> 16     (16배 큰 수량으로 청산 주문이 나간다)
+//   amount: null     -> 0      (Gate 계약 배수를 못 읽었을 때 라우트가
+//                               일부러 내보내는 값이다 — 0이 아니다)
+//
+// 마지막 줄이 핵심이다. `/api/binance/futures/account` 는 계약 배수를
+// 못 읽으면 `amount: null` 을 보내면서 "못 읽으면 null이다"라고 적어
+// 뒀는데, 읽는 쪽이 그 null 을 0으로 접고 있었다. 같은 판정이 두 곳에
+// 있으면 언젠가 갈린다 — 그래서 한 곳을 쓴다.
+const num = (v: any): number | null => positionAmountOrNull(v);
 
 /** 문자열 방향을 읽는다. 'LONG'/'SHORT'만 방향이다 — 'BOTH'·'FLAT'·빈 값은 아니다 */
 function sideField(v: any): 'LONG' | 'SHORT' | null {

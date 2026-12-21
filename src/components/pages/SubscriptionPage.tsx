@@ -33,6 +33,11 @@ const BADGE_INFO: Record<BadgeType,{label:string;color:string;icon:string}> = {
 };
 
 // ── Mock data ─────────────────────────────────────────────────
+// **이 화면의 구독 상태는 코드에 적힌 고정 예시다.** 실행해서 확인했다:
+// 「현재 플랜 Pro · 만료 2025-12-31 · 상태 활성 · 가입일 2025-01-15 ·
+// 관리자 부여 아니오」 가 전부 아래 상수에서 나오고 fetch 는 0회였다.
+// 기존의 「실제 결제 기능은 준비 중입니다」 는 **결제**에 대한 말이지
+// 플랜 자체가 지어낸 것이라는 말이 아니다 — 그래서 고지를 따로 적는다.
 const MOCK_CURRENT_USER: UserSubscription = {
   userId: 'usr_me',
   planType: 'pro',
@@ -151,6 +156,11 @@ function SubscriptionPage() {
         ))}
       </div>
 
+      <div style={{color:'#F59E0B',fontSize:10.5,fontWeight:800,marginBottom:12,lineHeight:1.45}}>
+        데모 — 아래 플랜·만료일·가입일·초대 코드는 모두 **코드에 적힌 고정 예시**입니다.
+        서버에서 조회한 내 구독 상태가 아닙니다.
+      </div>
+
       {/* ── MY PLAN ── */}
       {tab==='myplan'&&(
         <div>
@@ -195,7 +205,10 @@ function SubscriptionPage() {
 
           {/* Subscription info */}
           <Card style={{padding:'14px 16px',marginBottom:12}}>
-            <div style={{color:T.txt,fontWeight:700,marginBottom:10}}>구독 정보</div>
+            <div style={{color:T.txt,fontWeight:700,marginBottom:2}}>구독 정보</div>
+            <div style={{color:'#F59E0B',fontSize:9,fontWeight:700,marginBottom:10,lineHeight:1.45}}>
+              데모 값 — 「Pro · 활성 · 만료 2025-12-31」 은 내 구독을 조회한 결과가 아닙니다.
+            </div>
             {[
               {l:'플랜',v:<PlanBadge plan={sub.planType} size="sm"/>},
               {l:'상태',v:<Bdg c={sub.status==='active'?T.grn:T.red} ch={sub.status==='active'?'활성':'만료'}/>},

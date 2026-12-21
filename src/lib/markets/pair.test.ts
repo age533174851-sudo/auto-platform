@@ -8,7 +8,7 @@
 
 import { test, eq, assert } from '../../test/harness';
 import {
-  QUOTES, isSupportedQuote, isDollarQuote, isLeveragedToken, baseOf, acceptPair,
+  QUOTES, QUOTE_NAMES, isSupportedQuote, isDollarQuote, isLeveragedToken, baseOf, acceptPair,
 } from './pair';
 
 export function runPairTests() {
@@ -90,5 +90,13 @@ export function runPairTests() {
 
   test('목록에 중복이 없다', () => {
     eq(new Set(QUOTES).size, QUOTES.length);
+    // 이름 목록은 QUOTES를 펼쳐서 만든다. 베껴 적으면 또 갈라진다.
+    eq(new Set(QUOTE_NAMES).size, QUOTE_NAMES.length);
+    for (const q of QUOTES) {
+      assert((QUOTE_NAMES as readonly string[]).includes(q), `QUOTE_NAMES에 ${q}가 없다`);
+    }
+    // 띄울 수 있는 통화보다 **이름이 더 많다** — 상장이 끝난 BUSD가 남는다.
+    assert(QUOTE_NAMES.length > QUOTES.length, 'QUOTE_NAMES가 QUOTES보다 많아야 한다');
+    assert(!isSupportedQuote('BUSD'), 'BUSD는 띄울 수 있는 통화가 아니다');
   });
 }

@@ -108,16 +108,18 @@ export function runStopMoveTests() {
     eq(r.cancelledOld, 0, '못 읽은 개수를 지어내지 않는다');
   });
 
-  test('주문 번호를 못 받아도 기록 단계는 거친다 — 번호 없음도 기록 대상이다', async () => {
+  test('주문 번호를 못 받으면 기존 장부 번호를 덮어쓰지 않는다', async () => {
     const seen: any[] = [];
+    let storedId: string | null = 'sl-owned-old';
     const r = await moveStopSafely({
       symbol: 'BTCUSDT', side: 'LONG', newStop: 110,
       place: async () => ({ ok: true, orderId: null }),
-      record: async (id) => { seen.push(id); return { ok: true }; },
+      record: async (id) => { seen.push(id); storedId = id; return { ok: true }; },
       cancelOthers: async () => ({ cancelled: 0 }),
     });
-    eq(seen.length, 1, '적기를 건너뛰지 않는다');
-    eq(seen[0], null, '번호가 없다는 사실 그대로');
+    eq(seen.length, 0, '모르는 번호로 기존 소유 증거를 덮어쓰지 않는다');
+    eq(storedId, 'sl-owned-old', '옛 손절의 장부 번호를 보존한다');
+    eq(r.code, 'OLD_STOP_REMAINS');
   });
 
   // ══ 남길 번호를 모르면 옛 손절은 남는다 — 그것을 MOVED로 적지 않는다 ══
@@ -154,6 +156,37 @@ export function runStopMoveTests() {
     eq(calls.cancel, 0, '빈 번호로 나머지를 치우지 않는다');
     eq(r.code, 'OLD_STOP_REMAINS');
     eq(r.oldStopKept, true);
+  });
+
+  test('센티널·공백 번호는 장부에 넣지 않고 옛 손절 정리를 열지 않는다', async () => {
+    for (const orderId of [null, '', 'undefined', 'null', '0', ' ', ' undefined ', ' null ', ' 0 ']) {
+      const recorded: Array<string | null> = [];
+      let storedId: string | null = 'sl-owned-old';
+      let cancels = 0;
+      const r = await moveStopSafely({
+        symbol: 'BTCUSDT', side: 'LONG', newStop: 100,
+        place: async () => ({ ok: true, orderId }),
+        record: async id => { recorded.push(id); storedId = id; return { ok: true }; },
+        cancelOthers: async () => { cancels++; return { cancelled: 0 }; },
+      });
+      eq(recorded.length, 0, `미확인 번호 ${orderId}가 장부 callback에 들어갔다`);
+      eq(storedId, 'sl-owned-old', '옛 손절의 장부 번호를 보존한다');
+      eq(cancels, 0, `미확인 번호 ${orderId}로 옛 손절 정리를 열었다`);
+      eq(r.code, 'OLD_STOP_REMAINS'); eq(r.oldStopKept, true);
+      eq(r.newOrderId, null); eq(r.cancelledOld, 0);
+    }
+  });
+
+  test('정상 번호는 장부·정리·반환에서 같은 정규화 값을 쓴다', async () => {
+    const calls: string[] = [];
+    const r = await moveStopSafely({
+      symbol: 'BTCUSDT', side: 'SHORT', newStop: 90,
+      place: async () => ({ ok: true, orderId: ' new-1 ' }),
+      record: async id => { calls.push(`record:${id}`); return { ok: true }; },
+      cancelOthers: async id => { calls.push(`cancel:${id}`); return { cancelled: 1 }; },
+    });
+    eq(calls.join(','), 'record:new-1,cancel:new-1');
+    eq(r.newOrderId, 'new-1'); eq(r.code, 'MOVED'); eq(r.cancelledOld, 1);
   });
 
   // ══ 건너뛴 정리를 완전 성공으로 숨기지 않는다 ══

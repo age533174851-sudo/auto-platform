@@ -465,4 +465,78 @@ function modifyRouteFacts() {
     eq(r.status, 500);
     eq(r.json.error, 'update_failed');
   });
+
+  // ────────────────────────────────────────────────────────────────
+  // 레버리지 줄 — **확인창이 배율을 지어내지 않는다**
+  //
+  // 이 줄만 `numberOr` 를 쓰지 않고 따로 읽고 있었다. 실측(2026-12-08)으로
+  // 옆줄 「수량」과 갈려 있었다 — 같은 파일 안에서 경로가 둘이었다:
+  //
+  //     quantity=true  → 「수량을 읽지 못했습니다」   (옳다)
+  //     leverage=true  → 화면에 **「1배」**           (지어낸 값)
+  //     leverage=''/[] → 화면에 **「0배」**
+  //     leverage=-3    → 화면에 **「-3배」**
+  //
+  // 되돌릴 수 없는 청산을 누르기 직전 화면이다.
+  // ────────────────────────────────────────────────────────────────
+  console.log('[전량청산 확인창 — 배율을 지어내지 않는다]');
+
+  /** 장부가 준 칸이 수가 아닐 수 있다. 타입이 `number` 라도 응답은 jsonb 다 */
+  const levRow = (lev: unknown) =>
+    rowOf(closeRows(pos('p1', { leverage: lev as number })), 'LEVERAGE').value as any;
+
+  test('★ 수가 아닌 배율을 「1배」·「0배」로 적지 않는다', () => {
+    for (const bad of [true, false, '', '   ', [], {}, null, undefined, NaN, Infinity, -Infinity, '1e999', 'abc', '10배']) {
+      const v = levRow(bad);
+      eq(v.kind, 'UNKNOWN',
+        `leverage=${JSON.stringify(bad) ?? String(bad)} 를 화면에 "${v.text}" 로 적었다`);
+      eq(v.reason, '배율을 읽지 못했습니다');
+    }
+  });
+
+  test('★ 0 이하 배율은 배율이 아니다 — 「0배」·「-3배」를 적지 않는다', () => {
+    for (const bad of [0, '0', -3, '-3', -0.5, '-0.5']) {
+      const v = levRow(bad);
+      eq(v.kind, 'UNKNOWN', `leverage=${JSON.stringify(bad)} 를 화면에 "${v.text}" 로 적었다`);
+      assert(v.reason.includes('0 이하'), v.reason);
+    }
+  });
+
+  test('읽을 수 있는 배율은 그대로 적는다 — 문자열도 받는다', () => {
+    eq(levRow(10).text, '10배');
+    eq(levRow('10').text, '10배');
+    eq(levRow(' 12.5 ').text, '12.5배');
+    eq(levRow(1).text, '1배', '배율 1(격리 1배)은 정상값이다 — 막으면 현물이 막힌다');
+    eq(levRow(125).text, '125배');
+  });
+
+  test('★ 배율 판정이 옆줄과 같은 규칙을 쓴다 (경로가 둘이 아니다)', () => {
+    // 수가 아닌 같은 입력을 두 줄에 넣으면 **둘 다** 모름이어야 한다.
+    for (const bad of [true, '', [], {}, 'abc']) {
+      const rows = closeRows(pos('p1', { leverage: bad as number, quantity: bad as number }));
+      eq((rowOf(rows, 'LEVERAGE').value as any).kind, 'UNKNOWN', `배율: ${String(bad)}`);
+      eq((rowOf(rows, 'QUANTITY').value as any).kind, 'UNKNOWN', `수량: ${String(bad)}`);
+    }
+  });
+
+  test('★ numberOr 도 배열·객체를 0 으로 읽지 않는다 (예전엔 QTY(0) 이었다)', () => {
+    for (const key of ['fillPrice', 'quantity', 'margin'] as const) {
+      const rowKey = key === 'fillPrice' ? 'ENTRY_PRICE' : key === 'quantity' ? 'QUANTITY' : 'MARGIN';
+      for (const bad of [[], {}, true, false, '', '  ']) {
+        const v = rowOf(closeRows(pos('p1', { [key]: bad as number })), rowKey).value as any;
+        eq(v.kind, 'UNKNOWN',
+          `${key}=${JSON.stringify(bad) ?? String(bad)} 를 ${v.kind}(${v.amount}) 로 읽었다`);
+      }
+      // 수로 읽히는 문자열은 받는다
+      const ok = rowOf(closeRows(pos('p1', { [key]: ' 7.5 ' as any })), rowKey).value as any;
+      eq(ok.amount, 7.5, `${key}: 문자열 숫자를 못 읽었다`);
+    }
+  });
+
+  test('장부가 실제로 준 0·음수는 그대로 적는다 — 이 PR 이 넓히지 않은 범위', () => {
+    // 0 은 「못 읽은 것」이 아니라 장부가 준 값이다. 그 판정을 바꾸는 것은
+    // 별개 결정이므로 이 PR 은 건드리지 않는다 — 다만 사실로 고정해 둔다.
+    eq((rowOf(closeRows(pos('p1', { quantity: 0 })), 'QUANTITY').value as any).amount, 0);
+    eq((rowOf(closeRows(pos('p1', { quantity: -3 })), 'QUANTITY').value as any).amount, -3);
+  });
 }

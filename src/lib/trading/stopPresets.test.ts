@@ -3,7 +3,12 @@ import { test, eq, assert } from '../../test/harness';
 import {
   STOP_PCTS, isValidStopPct, previewStopPrice, stopChoiceOf, stopRequestFields,
 } from './stopPresets';
-import { tpslEditBody, readTpslEditValue } from './tpslEdit';
+import {
+  tpslEditBody, readTpslEditValue,
+  tpslPriceOrNull, tpslReference, tpslReferenceMessage,
+} from './tpslEdit';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 export function runStopPresetTests() {
   test('기존 주문폼의 손절 프리셋을 그대로 가져왔다', () => {
@@ -122,5 +127,140 @@ export function runStopPresetTests() {
     if (v.kind === 'SET') eq(v.price, 60000);
     const s = readTpslEditValue('60000');
     eq(s.kind === 'SET' ? s.price : null, 60000);
+  });
+
+  // ══════════ 방향 검사의 기준가 — 없으면 저장하지 않는다 ══════════
+  //
+  // `/api/paper/modify`는 "롱 손절이 기준가 위면 걸자마자 발동한다"를 막는다.
+  // 기준가는 시세 → 진입가 순이고, **둘 다 못 읽으면 검사가 없다.**
+  // 예전 라우트는 그 상태에서 저장하고도 "진입가 기준으로만 확인했습니다"를
+  // 적었다. `paper_positions.entry_price`는 `NUMERIC NOT NULL`이지만
+  // `CHECK`가 없어 **스키마가 0을 허용한다**(010).
+
+  test('★ 가격 칸: 참/거짓·빈칸·문자는 값이 아니다 — Number(true)는 1이다', () => {
+    for (const bad of [true, false, null, undefined, '', '   ', 'abc', NaN,
+                       Infinity, -Infinity, '1e999', 0, '0', -5, '-5', {}, []]) {
+      eq(tpslPriceOrNull(bad as unknown), null, `${String(bad)}이 가격으로 읽혔습니다`);
+    }
+    eq(tpslPriceOrNull(100), 100);
+    eq(tpslPriceOrNull('100.5'), 100.5);
+    eq(tpslPriceOrNull(' 60000 '), 60000);
+  });
+
+  test('시세가 읽히면 시세로 본다 — 발동 감시기와 같은 값이다', () => {
+    const r = tpslReference(100, 50);
+    eq(r.kind, 'MARK');
+    eq(r.kind === 'MARK' ? r.price : null, 100);
+  });
+
+  test('시세를 못 읽으면 진입가로 본다 — 느슨하지만 검사는 돈다', () => {
+    const r = tpslReference(null, '50');
+    eq(r.kind, 'ENTRY');
+    eq(r.kind === 'ENTRY' ? r.price : null, 50);
+    assert(/진입가 기준으로만/.test(tpslReferenceMessage(r)), tpslReferenceMessage(r));
+  });
+
+  test('★ 진입가 0은 기준가가 아니다 — 스키마가 0을 허용한다', () => {
+    eq(tpslReference(null, 0).kind, 'NONE');
+    eq(tpslReference(null, '0').kind, 'NONE');
+  });
+
+  test('★ 둘 다 못 읽으면 NONE — 그 문구는 "확인했습니다"가 아니다', () => {
+    for (const bad of [null, undefined, '', 'abc', true, NaN, 0, -1]) {
+      eq(tpslReference(null, bad as unknown).kind, 'NONE', `entry=${String(bad)}`);
+      eq(tpslReference(bad as unknown, bad as unknown).kind, 'NONE', `both=${String(bad)}`);
+    }
+    const m = tpslReferenceMessage({ kind: 'NONE' });
+    assert(!/확인했습니다/.test(m), `확인하지 않았는데 "확인했습니다"를 적습니다: ${m}`);
+    assert(/바꾸지 않았습니다/.test(m), m);
+  });
+
+  // ── 실제 라우트 ──
+  //
+  // 전역 mock은 쓰지 않는다. 허용 목록에 없는 의존은 던진다.
+  async function modifyRoute(pos: any, body: any) {
+    const routeFile = join(__dirname, '..', '..', 'app', 'api', 'paper', 'modify', 'route.js');
+    const js = readFileSync(routeFile, 'utf8');
+    let wrote: any = null;
+    const dependencies: Record<string, unknown> = {
+      'next/server': require('next/server'),
+      '@/lib/supabase/admin': {
+        resolveUserId: async () => 'u1',
+        getSupabaseAdmin: () => ({
+          from: () => {
+            const q: any = {
+              eq: () => q,
+              maybeSingle: async () => ({ data: pos, error: null }),
+              update: (patch: any) => { wrote = patch; return q; },
+            };
+            q.select = (cols: string) => cols === 'id'
+              ? Promise.resolve({ data: [{ id: 'p1' }], error: null }) : q;
+            return q;
+          },
+        }),
+      },
+      // 시세를 못 읽는 상태 — 발동 감시기도 못 읽는 그 상태다
+      '@/lib/engine/paperPriceSource': {
+        readPaperMarkPrice: async () => ({ ok: false, code: 'NO_PRICE', reason: '시세 없음' }),
+        paperPriceFailed: () => true,
+      },
+      // ★ 판정 정본은 스텁하지 않는다 — 라우트가 실제로 부르는 그 파일이다.
+      '@/lib/trading/tpslEdit': require('./tpslEdit'),
+    };
+    const fixtureRequire = (id: string) => {
+      if (!(id in dependencies)) throw new Error('fixture dependency not allowed: ' + id);
+      return dependencies[id];
+    };
+    const fixtureFetch = async () => { throw new Error('fixture network not allowed'); };
+    const compiled = { exports: {} as any };
+    new Function('require', 'module', 'exports', 'fetch', js)(
+      fixtureRequire, compiled, compiled.exports, fixtureFetch);
+    const res = await compiled.exports.POST({
+      headers: { get: () => 'fixture' }, json: async () => body,
+    });
+    return { status: res.status as number, body: await res.json(), wrote };
+  }
+
+  const OPEN_POS = (o: Record<string, unknown> = {}) => ({
+    id: 'p1', user_id: 'u1', symbol: 'BTCUSDT', side: 'LONG',
+    status: 'open', entry_price: '100', market: 'SPOT', ...o,
+  });
+
+  test('★ 라우트: 진입가가 읽히면 그것으로 막는다 (관문이 도는지 — 대조군)', async () => {
+    const r = await modifyRoute(OPEN_POS(), { positionId: 'p1', stopLoss: 150 });
+    eq(r.status, 400);
+    eq(r.body.error, 'stop_wrong_side');
+    eq(r.wrote, null);
+  });
+
+  test('★ 라우트: 기준가가 없으면 저장하지 않는다 — 즉시 발동값이 통과하던 자리', async () => {
+    for (const bad of [0, '0', null, '', 'abc', true]) {
+      const r = await modifyRoute(OPEN_POS({ entry_price: bad }),
+        { positionId: 'p1', stopLoss: 150 });
+      eq(r.status, 503, `entry_price=${String(bad)}`);
+      eq(r.body.error, 'no_reference_price');
+      eq(r.wrote, null, `entry_price=${String(bad)}에서 DB에 썼습니다`);
+      assert(!/확인했습니다/.test(String(r.body.message)),
+        `확인하지 않았는데 "확인했습니다"를 적습니다: ${r.body.message}`);
+    }
+  });
+
+  test('★ 라우트: 진입가 기준으로 통과한 저장은 그 사실을 값으로 적는다', async () => {
+    const r = await modifyRoute(OPEN_POS(), { positionId: 'p1', stopLoss: 90 });
+    eq(r.status, 200);
+    eq(r.body.ok, true);
+    eq(r.wrote.stop_loss, 90);
+    eq(r.body.refPrice, 100);
+    eq(r.body.refIsMark, false);
+    eq(r.body.refBasis, 'ENTRY');
+    assert(/진입가 기준으로만/.test(String(r.body.message)), String(r.body.message));
+  });
+
+  test('★ 라우트: 기준가를 못 읽으면 보호값 지우기도 저장하지 않는다', async () => {
+    const r = await modifyRoute(OPEN_POS({ entry_price: 0 }),
+      { positionId: 'p1', stopLoss: null, takeProfit: null });
+    eq(r.status, 503);
+    eq(r.body.error, 'no_reference_price');
+    eq(r.wrote, null, '확인 불가 상태에서 기존 보호값을 지웠습니다');
   });
 }

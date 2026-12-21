@@ -12,6 +12,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { loadFuturesCreds } from '@/lib/exchanges/loadCreds';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -50,7 +51,21 @@ export async function POST(req: NextRequest) {
         message: `Gate 계약 이름을 만들 수 없습니다 (${symbol})` }, { status: 400 });
     }
     const pos = await gf.getPositionGateFutures(creds.key!, creds.secret!, contract, creds.testnet!);
-    const size = Number(pos?.size ?? 0);
+    // ── "못 읽었다"를 "닫을 포지션이 없다"로 답하지 않는다 ──
+    //
+    // `getPositionGateFutures`는 못 읽으면 null이다. 예전의
+    // `Number(pos?.size ?? 0)`은 그 null(과 깨진 size)을 0으로 바꿔
+    // `ok: true · '닫을 포지션이 없습니다'`를 냈다 — 포지션은 열린 채로
+    // 사람은 닫을 것이 없다고 읽고 손을 뗀다. 기존 엄격 숫자 판정을 쓴다.
+    // gatePositionToRisk의 Number(size)는 공백/false/[]도 0으로 만들므로
+    // 수량 증거로 사용하지 않는다. 명시적인 숫자/십진 문자열 0만 0이다.
+    const size = positionAmountOrNull(pos?.size);
+    if (size === null) {
+      return NextResponse.json({ ok: false, queued: false, executed: false, closedQty: 0,
+        fullClose: false, testnet: creds.testnet, exchange: 'gate',
+        message: `${contract} 포지션을 읽지 못했습니다 — 닫을 포지션이 없는 것과 다릅니다. 다시 시도하세요` },
+        { status: 502, headers: { 'Cache-Control': 'no-store' } });
+    }
     if (!size) {
       return NextResponse.json({ ok: true, queued: false, executed: true, closedQty: 0,
         fullClose: false, testnet: creds.testnet, exchange: 'gate',
@@ -81,14 +96,36 @@ export async function POST(req: NextRequest) {
 
     // 부분 종료. reduce_only로 반대 방향 수량만큼 보낸다.
     try {
-      await gf.placeOrderGateFutures(creds.key!, creds.secret!, {
-        contract, size: size > 0 ? -want : want, price: '0', tif: 'ioc', reduceOnly: true,
+      const requestedSize = size > 0 ? -want : want;
+      const order = await gf.placeOrderGateFutures(creds.key!, creds.secret!, {
+        contract, size: requestedSize, price: '0', tif: 'ioc', reduceOnly: true,
       }, creds.testnet!);
+      // IOC acceptance can mean zero or partial fill. Only a terminal response
+      // for this contract and signed quantity can substantiate the closed amount.
+      // Validate before gateFillOf: its Number() coercion is not fill evidence.
+      const orderSize = positionAmountOrNull(order?.size);
+      const left = positionAmountOrNull(order?.left);
+      const id = order?.id;
+      const identified = (typeof id === 'number' && Number.isSafeInteger(id) && id > 0)
+        || (typeof id === 'string' && /^[1-9]\d*$/.test(id));
+      const evidence = identified && order?.contract === contract && order?.status === 'finished'
+        && orderSize === requestedSize && Number.isSafeInteger(orderSize)
+        && left !== null && Number.isSafeInteger(left) && Math.abs(left) <= want
+        && (left === 0 || Math.sign(left) === Math.sign(requestedSize));
+      const filled = evidence ? gp.gateFillOf(order).filledQty : null;
+      const complete = filled === want;
+      const fillStatus = filled === null ? 'UNCONFIRMED' : filled === 0 ? 'UNFILLED'
+        : complete ? 'FILLED' : 'PARTIAL';
       return NextResponse.json({
-        ok: true, queued: false, executed: true, closedQty: want, fullClose: false,
+        ok: complete, queued: false, requestSubmitted: true,
+        executed: filled !== null && filled > 0,
+        closedQty: filled, requestedQty: want, fullClose: false, fillStatus,
         testnet: creds.testnet, exchange: 'gate',
-        message: `${want}계약 종료 (요청 ${pct}%)`,
-      }, { headers: { 'Cache-Control': 'no-store' } });
+        message: filled === null
+          ? '부분 종료 주문 응답 수신 · 체결 수량 미확인. 거래소 주문·포지션을 확인하기 전 같은 요청을 반복하지 마세요'
+          : `${filled}계약 체결 (요청 ${want}계약 · ${pct}%)`
+            + (complete ? '' : ' · 요청 수량 전부가 체결되지 않았습니다. 포지션을 새로 조회해 잔여 수량을 확인하세요'),
+      }, { status: complete ? 200 : 502, headers: { 'Cache-Control': 'no-store' } });
     } catch (e: any) {
       return NextResponse.json({ ok: false, executed: false, exchange: 'gate',
         message: `부분 종료 실패: ${e?.message || e}` },

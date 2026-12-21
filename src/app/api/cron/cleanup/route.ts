@@ -16,7 +16,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
 import {
-  planCleanup, checkDeleteSize, DEFAULT_RULES,
+  planCleanup, checkDeleteSize, readExactCount, DEFAULT_RULES,
   MIN_RETENTION_DAYS, MAX_DELETE_PER_RUN,
 } from '@/lib/maintenance/retention';
 
@@ -73,12 +73,16 @@ export async function GET(req: NextRequest) {
       const q = await ((sb as any).from(item.table) as any)
         .select('*', { count: 'exact', head: true })
         .lt(item.column, item.cutoff);
-      if (!q.error) eligible = Number(q.count) || 0;
-      else base.skipped = `개수 조회 실패: ${q.error.message}`;
+      // 못 센 것을 0으로 적지 않는다 (#448) — 0이면 '지울 것 없음'이나
+      // '전체 삭제 검사 생략'으로 읽힌다.
+      eligible = readExactCount(q);
+      if (eligible == null) {
+        base.skipped = q?.error ? `개수 조회 실패: ${q.error.message}` : '개수 조회 실패: 개수가 오지 않았습니다';
+      }
 
       const t = await ((sb as any).from(item.table) as any)
         .select('*', { count: 'exact', head: true });
-      if (!t.error) total = Number(t.count) || 0;
+      total = readExactCount(t);
     } catch (e: any) {
       base.skipped = `조회 중 오류: ${e?.message || e}`;
     }
@@ -88,7 +92,7 @@ export async function GET(req: NextRequest) {
 
     if (eligible == null) { results.push(base); continue; }
 
-    const size = checkDeleteSize(eligible, total ?? 0);
+    const size = checkDeleteSize(eligible, total);
     if (!size.ok) {
       base.skipped = size.reason;
       results.push(base);

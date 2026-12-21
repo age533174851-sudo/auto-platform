@@ -227,4 +227,170 @@ export function runPaperBotPerfViewTests() {
     eq(v.mark, null);
   });
 
+  // ── ⑤ 읽은 뒤 뺀 행과 못 읽은 행은 다르다 ──
+  //
+  // 위의 ①~④는 **조회 전체**가 실패한 경우를 막는다. 조회는 성공하고
+  // **일부 행만** 못 읽히는 경우가 남아 있었다.
+
+  test('★★ 증거금을 못 읽은 청산이 있으면 수익률을 적지 않는다', () => {
+    // 실측(2026-12-05) — 이 관문이 없을 때:
+    //   손익 5건 전부(+100) / 증거금 3건만(300) → "+33.3%"
+    //   전부 읽혔다면 분모 500 → "+20.0%"
+    // 분자와 분모의 범위가 다른 비율은 **어떤 범위의 수익률도 아니다.**
+    const p = summarizeBotPerf({ rows: [
+      closed({ realized_pnl: 20, margin: 100 }),
+      closed({ realized_pnl: 20, margin: 100 }),
+      closed({ realized_pnl: 20, margin: 100 }),
+      closed({ realized_pnl: 20, margin: null }),
+      closed({ realized_pnl: 20, margin: 'abc' }),
+    ], botIds: [BOT] })[BOT];
+    eq(p.closed, 5);
+    eq(p.realizedPnl, 100, '더한 것이 전부 사실인 합은 그대로 적는다');
+    eq(p.marginMissing, 2);
+    eq(p.roiPct, null, '부분 분모로 수익률을 적으면 부풀려진다');
+    const v = perfView(p);
+    eq(v.rate, null, '수익률 칸은 비운다');
+    assert(v.note!.includes('증거금 미기록 2건'), v.note!);
+    eq(v.incomplete, true);
+    eq(v.mark, '일부');
+    assert(v.detailTitle.includes('증거금을 못 읽어 수익률을 적지 않습니다'), v.detailTitle);
+  });
+
+  test('증거금이 전부 읽히면 수익률은 그대로 적는다', () => {
+    const p = summarizeBotPerf({ rows: [
+      closed({ realized_pnl: 20, margin: 100 }),
+      closed({ realized_pnl: 20, margin: 100 }),
+    ], botIds: [BOT] })[BOT];
+    eq(p.marginMissing, 0);
+    eq(p.marginSum, 200);
+    eq(p.roiPct, 20);
+    eq(perfView(p).rate, '+20.0%');
+  });
+
+  test('★★ 상태를 못 읽은 행을 청산도 보유도 아닌 것으로 버리지 않는다', () => {
+    // isClosedStatus·isOpenStatus 가 문자열만 상태로 보므로, null·''·숫자인
+    // 행은 둘 다에 안 걸려 조용히 사라졌다 — "청산 4건"이 "청산 1건"이 됐다.
+    const p = summarizeBotPerf({ rows: [
+      closed(),
+      closed({ status: null }),
+      closed({ status: '' }),
+      closed({ status: 12345 }),
+    ], botIds: [BOT] })[BOT];
+    eq(p.closed, 1);
+    eq(p.statusMissing, 3);
+    const v = perfView(p);
+    assert(v.note!.includes('상태 미기록 3건'), v.note!);
+    eq(v.incomplete, true);
+  });
+
+  test('읽을 수 있는 다른 상태는 "못 읽음"이 아니다', () => {
+    // PENDING·CANCELED 는 읽고 나서 세지 않기로 한 것이다. 이것까지
+    // "못 읽었다"로 세면 정상 운영이 전부 불완전으로 표시된다.
+    const p = summarizeBotPerf({ rows: [
+      closed(),
+      closed({ status: 'PENDING' }),
+      closed({ status: 'CANCELED' }),
+    ], botIds: [BOT] })[BOT];
+    eq(p.closed, 1);
+    eq(p.statusMissing, 0);
+    eq(perfView(p).incomplete, false);
+  });
+
+  test('★★ 소유 봇을 못 읽은 행과 남의 봇의 행을 구분한다', () => {
+    // 남의 행을 빼는 것은 옳다 — 남의 장부다. 그러나 소유자를 **못 읽은**
+    // 행은 이 봇의 것일 수도 있어서, 빼면 그만큼 적게 센다.
+    const out = summarizeBotPerf({ rows: [
+      closed(),
+      closed({ strategy_id: null }),
+      closed({ strategy_id: 99 }),
+      closed({ strategy_id: '' }),
+      closed({ strategy_id: OTHER }),
+    ], botIds: [BOT, OTHER] });
+    eq(out[BOT].closed, 1);
+    eq(out[OTHER].closed, 1);
+    // 어느 봇인지 모르므로 **두 봇에 같이** 적는다
+    eq(out[BOT].ownerMissing, 3);
+    eq(out[OTHER].ownerMissing, 3);
+    assert(perfView(out[BOT]).note!.includes('소유 봇 미기록 3건'), perfView(out[BOT]).note!);
+  });
+
+  test('행 자체가 객체가 아니어도 소유 미기록으로 센다', () => {
+    const out = summarizeBotPerf({ rows: [null, 'x', 7, closed()] as any, botIds: [BOT] });
+    eq(out[BOT].closed, 1);
+    eq(out[BOT].ownerMissing, 3);
+  });
+
+  test('남의 봇의 행만 있으면 미기록이 아니다 — 내 장부가 비어 있는 것이다', () => {
+    const p = summarizeBotPerf({ rows: [closed({ strategy_id: OTHER })], botIds: [BOT] })[BOT];
+    eq(p.closed, 0);
+    eq(p.ownerMissing, 0);
+    eq(p.realizedPnl, null);
+    eq(perfView(p).incomplete, false);
+  });
+
+  test('새 칸을 안 넘긴 예전 BotPerf 리터럴도 그대로 동작한다', () => {
+    // 하위 호환. undefined 는 "세어 보지 않았다"이고 0 은 "세어 봤고 없다"다.
+    const v = perfView({ closed: 2, open: 0, realizedPnl: 10, marginSum: 100,
+      roiPct: 10, pnlMissing: 0, partial: false, unreadable: false });
+    eq(v.rate, '+10.0%');
+    eq(v.incomplete, false);
+    eq(v.mark, null);
+  });
+
+  test('유효하지 않은 증거금이 정상 분모와 섞여도 완전한 수익률을 적지 않는다', () => {
+    for (const margin of [0, '0', -1, '-1', false, true, '  ', [], [100], {},
+      null, undefined, NaN, Infinity, 'abc']) {
+      const p = summarizeBotPerf({ rows: [closed({ realized_pnl: 20 }),
+        closed({ realized_pnl: 20, margin })], botIds: [BOT] })[BOT];
+      eq(p.realizedPnl, 40, '확인된 손익 합은 보존한다');
+      eq(p.marginSum, 100);
+      eq(p.marginMissing, 1, `유효하지 않은 증거금: ${String(margin)}`);
+      eq(p.roiPct, null);
+      eq(perfView(p).rate, null);
+      eq(perfView(p).incomplete, true);
+    }
+  });
+
+  test('손익을 못 읽은 행의 증거금을 읽어도 부분 분자로 수익률을 적지 않는다', () => {
+    for (const realized_pnl of [null, undefined, 'abc', false, true, '  ', [], [20], {},
+      NaN, Infinity]) {
+      const p = summarizeBotPerf({ rows: [closed({ realized_pnl: 20 }),
+        closed({ realized_pnl })], botIds: [BOT] })[BOT];
+      eq(p.realizedPnl, 20);
+      eq(p.pnlMissing, 1, `확인되지 않은 손익: ${String(realized_pnl)}`);
+      eq(p.marginSum, 200);
+      eq(p.roiPct, null);
+      const v = perfView(p);
+      eq(v.rate, null);
+      eq(v.incomplete, true);
+      assert(v.detailTitle.includes('손익을 못 읽어'), v.detailTitle);
+    }
+  });
+
+  test('실제 손익 0과 숫자 문자열 및 다른 봇 제외는 그대로 집계한다', () => {
+    const p = summarizeBotPerf({ rows: [
+      closed({ realized_pnl: 0 }), closed({ realized_pnl: '0', margin: '100' }),
+      closed({ realized_pnl: ' 20.5 ', margin: ' 100 ' }),
+      closed({ realized_pnl: -5.5, margin: '1e2' }),
+      closed({ strategy_id: OTHER, realized_pnl: true, margin: false }),
+    ], botIds: [BOT] })[BOT];
+    eq(p.closed, 4);
+    eq(p.realizedPnl, 15);
+    eq(p.marginSum, 400);
+    eq(p.pnlMissing, 0);
+    eq(p.marginMissing, 0);
+    eq(p.roiPct, 3.75);
+    eq(perfView(p).incomplete, false);
+    const zero = summarizeBotPerf({ rows: [closed({ realized_pnl: 20 }),
+      closed({ realized_pnl: 0 })], botIds: [BOT] })[BOT];
+    eq(zero.roiPct, 10);
+    eq(perfView(zero).rate, '+10.0%');
+  });
+
+  test('조회 실패는 여전히 "확인 불가"이고 불완전 표식을 안 붙인다', () => {
+    const p = summarizeBotPerf({ rows: null, botIds: [BOT], unreadable: true })[BOT];
+    const v = perfView(p);
+    eq(v.amount, '확인 불가');
+    eq(v.incomplete, false, '읽지 못한 것은 불완전한 합계가 아니라 합계가 없는 것이다');
+  });
 }

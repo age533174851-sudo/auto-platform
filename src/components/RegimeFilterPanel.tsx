@@ -3,30 +3,24 @@ import { A } from '@/lib/theme/colors';
 // RegimeFilterPanel — 종목별 시장 국면 + 전략 적합도 표시.
 import React, { useState, useEffect, useMemo } from 'react';
 import { T } from '@/lib/constants';
-import { Compass, Check, AlertTriangle, TrendingUp, TrendingDown, Activity, Minus } from 'lucide-react';
+import { Compass, Check, AlertTriangle, TrendingUp, TrendingDown, Activity, Minus, ShieldAlert } from 'lucide-react';
 import { detectRegime, strategyFitsRegime, type RegimeResult } from '@/lib/autotrade/regime';
+import { useSymbolCloses } from './hooks/useSymbolCloses';
 
 const STRAT_LABEL: Record<string, string> = {
   ema_cross: 'EMA 추세', breakout: '브레이크아웃', rsi_reversal: 'RSI 역추세',
   funding_rate: '펀딩 모멘텀', ai_strategy: 'AI 국면', dca: '정기적립',
 };
 
-// 종목 최근 가격 배열을 받아 국면 판정. prices가 없으면 데모용 시뮬 시계열 생성.
-function usePrices(symbol: string, live?: number[]): number[] {
-  return useMemo(() => {
-    if (live && live.length >= 10) return live;
-    // 데모: 종목명 해시로 결정적 시계열 (추세/횡보 다양하게)
-    const seed = symbol.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
-    const trend = (seed % 3) - 1;  // -1,0,1
-    const out: number[] = []; let p = 100;
-    for (let i = 0; i < 40; i++) {
-      const noise = (Math.sin(seed + i * 1.7) * 0.5 + Math.cos(seed * 0.3 + i) * 0.5);
-      p += trend * 0.4 + noise * (0.8 + (seed % 5) * 0.3);
-      out.push(p);
-    }
-    return out;
-  }, [symbol, live]);
-}
+// 봉은 공용 훅 한 곳에서 읽는다(`useSymbolCloses`). 여기에 있던
+// `usePrices` 는 종목 이름의 **글자 코드 합**으로 사인파를 만들어 그것을
+// 국면 판정에 넣었다 — `BTC`·`CTB`·`TCB` 가 글자합이 같아 셋 다 같은
+// 「횡보 · ER 5% · 변동성 0.73%」 였고, `ETH` 는 실제 시세와 무관하게
+// 「하락 추세 · ER 82%」 로 적혀 사용자의 EMA 추세 전략에 85점을 줬다.
+//
+// 못 읽었으면 `closes` 가 `null` 이고, 그러면 국면을 **판정하지 않는다** —
+// 빈 배열을 `detectRegime` 에 넘기면 ER 0 · 변동성 0 이 되어
+// 「횡보 (박스권)」 이라는 멀쩡한 판정이 나온다.
 
 function RegimeIcon({ r }: { r: RegimeResult }) {
   if (r.regime === 'TREND_UP') return <TrendingUp size={18} color={r.color} />;
@@ -46,8 +40,9 @@ export default function RegimeFilterPanel({ strategies = [] }: { strategies?: { 
   const [sel, setSel] = useState(symbols[0] || 'BTC');
   useEffect(() => { if (!symbols.includes(sel)) setSel(symbols[0] || 'BTC'); }, [symbols, sel]);
 
-  const prices = usePrices(sel);
-  const regime = useMemo(() => detectRegime(prices), [prices]);
+  const { closes: prices, reason: priceReason } = useSymbolCloses(sel);
+  const regime: RegimeResult | null = useMemo(
+    () => (prices ? detectRegime(prices) : null), [prices]);
   const stratsForAsset = strategies.filter(s => s.asset === sel);
 
   return (
@@ -72,6 +67,20 @@ export default function RegimeFilterPanel({ strategies = [] }: { strategies?: { 
         ))}
       </div>
 
+      {/* 봉을 못 읽었다 — 국면·ER·변동성·적합도를 적지 않는다 */}
+      {regime == null ? (
+        <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', background: T.card, border: `1px solid ${T.border}`, borderRadius: 14, padding: '14px 16px' }}>
+          <ShieldAlert size={15} color={T.muted} style={{ flexShrink: 0, marginTop: 1 }} />
+          <div>
+            <div style={{ color: T.txt, fontSize: 12.5, fontWeight: 700, marginBottom: 3 }}>국면을 판정하지 않았습니다</div>
+            <div style={{ color: T.sub, fontSize: 11, lineHeight: 1.5 }}>{priceReason}</div>
+            <div style={{ color: T.muted, fontSize: 10.5, lineHeight: 1.5, marginTop: 4 }}>
+              추정 시세로 국면·추세 강도·변동성을 적지 않습니다 — 횡보라는 뜻도 아닙니다.
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
       {/* 현재 국면 */}
       <div style={{ background: regime.color + '14', border: `1px solid ${regime.color}40`, borderRadius: 14, padding: '14px 16px', marginBottom: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 9, marginBottom: 8 }}>
@@ -128,6 +137,8 @@ export default function RegimeFilterPanel({ strategies = [] }: { strategies?: { 
             );
           })}
         </div>
+      )}
+        </>
       )}
 
       <div style={{ color: T.muted, fontSize: 10, lineHeight: 1.5, marginTop: 10 }}>

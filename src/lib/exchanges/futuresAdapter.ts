@@ -750,12 +750,13 @@ export async function futuresCancelProtection(
 export async function futuresCancelOrder(
   ex: FuturesExchange,
   key: string, secret: string, testnet: boolean,
-  args: { symbol?: string | null; orderId: string | number; bucket?: 'price' | 'normal' | null },
+  args: { symbol?: string | null; orderId: string | number; bucket?: 'price' | 'normal' | null;
+          strictBucket?: boolean },
 ): Promise<{ success: boolean; message: string }> {
   if (ex === 'gate') {
     const gf = await import('./gateFutures');
     const r = await gf.cancelOrderGateFutures(key, secret, args.orderId, {
-      bucket: args.bucket ?? null, testnet,
+      bucket: args.bucket ?? null, strictBucket: args.strictBucket, testnet,
     });
     return { success: r.success, message: r.message };
   }

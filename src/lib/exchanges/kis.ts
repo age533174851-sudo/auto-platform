@@ -297,10 +297,16 @@ export async function testKisConnection(creds: KisCreds, cache: TokenCache | nul
   if (!bal.ok) {
     return { ok: false, message: `앱키는 맞는데 계좌 조회가 안 됩니다: ${bal.message}`, cacheNote: t.cacheNote };
   }
-  const n = bal.holdings?.length ?? 0;
+  // 보유 줄은 읽었지만 **수량을 못 읽은 줄**이 있을 수 있다. 그것을
+  // 종목 수에서 빼면 사용자는 가진 것보다 적게 가졌다고 읽는다.
+  // 예수금을 '확인 불가'로 적는 것과 같은 규칙을 보유에도 쓴다.
+  const rows = bal.holdings;
+  const n = rows?.length ?? 0;
+  const unknownQty = (rows ?? []).filter(h => h.quantity == null).length;
   return {
     ok: true,
     message: `${creds.env === 'PAPER' ? '모의투자' : '실전'} 연결됨 · 보유 ${n}종목`
+      + (unknownQty > 0 ? ` (그중 ${unknownQty}종목은 수량 확인 불가)` : '')
       + (bal.cash == null ? ' · 예수금 확인 불가' : ` · 예수금 ${Math.round(bal.cash).toLocaleString('ko-KR')}원`),
     cacheNote: t.cacheNote,
   };
