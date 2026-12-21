@@ -18,7 +18,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { timingSafeEqual } from 'crypto';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { incomeToEvents, nextIngestFrom, type IncomeRow } from '@/lib/ledger/incomeIngest';
-import { ingestTargetsOf } from '@/lib/ledger/ingestTargets';
+import { ingestTargetsOf, ingestUserIdsOf } from '@/lib/ledger/ingestTargets';
 import { ingestStatePatchOf } from '@/lib/ledger/ingestState';
 
 export const dynamic = 'force-dynamic';
@@ -46,8 +46,20 @@ export async function POST(req: NextRequest) {
   let userIds: string[] = [];
   if (uid) userIds = [uid];
   else if (admin) {
-    const { data } = await (sb as any).from('exchange_connections').select('user_id');
-    userIds = Array.from(new Set((Array.isArray(data) ? data : []).map((r: any) => String(r.user_id))));
+    // Both existing fixes share one decoder. A failed/partial read must not
+    // become an empty successful run; the worker already reports HTTP errors.
+    let ids: string[] | null = null;
+    try {
+      const { data, error: usersErr } = await (sb as any).from('exchange_connections').select('user_id');
+      ids = ingestUserIdsOf(data, usersErr);
+    } catch { /* Rejected DB promises have the same unreadable contract. */ }
+    if (ids == null) {
+      return NextResponse.json({
+        ok: false, error: 'users_unreadable', users: null,
+        message: '수집할 사용자 목록을 읽지 못했습니다 — 사용자가 없다는 뜻이 아닙니다',
+      }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+    }
+    userIds = ids;
   } else {
     return NextResponse.json({ ok: false, error: 'auth_required' }, { status: 401 });
   }
