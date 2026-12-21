@@ -145,6 +145,34 @@ export interface VetoResult {
   summary: string;
 }
 
+/**
+ * 확인하지 못한 규칙을 **한 문장으로.** 없으면 `null`.
+ *
+ * ★ 왜 함수로 빼는가 — 같은 사실을 세 곳이 보고한다
+ * ─────────────────────────────────────────────────
+ *   ① `evaluateVeto`의 `summary`
+ *   ② `dailyBattle.evaluateBattle`의 `reason`   ← **여기가 비어 있었다**
+ *   ③ `tradingPipeline.applyVetoToSignal`의 `reason`
+ *
+ * ③은 자기 자리에 "같은 판단이 두 곳에 있으면 갈라진다"고 적어 두고도
+ * 문장을 따로 들고 있었고, ②는 아예 적지 않았다. 그래서 숫자가 깨진
+ * 입력에서 ①은 "확인 못 한 11개는 통과가 아닙니다"라고 말하는데 ②는
+ * "LONG 우세 (64 : 36) · 5개 축 중 3개 동의"만 말했다(실행 확인). 화면이
+ * 읽는 문장은 ②다.
+ *
+ * `CLAUDE.md`: "경로가 둘인데 한쪽만 고침 — 같은 판단이 두 곳에 있으면
+ * 언젠가 갈린다."
+ */
+export function vetoUnverifiedNote(
+  r: { unverified?: readonly VetoCode[] | null } | null | undefined,
+  rules: VetoRule[] = DEFAULT_VETO_RULES,
+): string | null {
+  const u = Array.isArray(r?.unverified) ? (r!.unverified as readonly VetoCode[]) : [];
+  if (u.length === 0) return null;
+  const label = (c: VetoCode) => rules.find(x => x.code === c)?.label ?? c;
+  return `확인 못 한 ${u.length}개는 통과가 아닙니다: ${u.map(label).join(', ')}`;
+}
+
 export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_RULES): VetoResult {
   const enabled = new Set(rules.filter(r => r.enabled).map(r => r.code));
   const label = (c: VetoCode) => rules.find(r => r.code === c)?.label ?? c;
@@ -331,9 +359,9 @@ export function evaluateVeto(input: VetoInput, rules: VetoRule[] = DEFAULT_VETO_
 
   // **판정하지 못한 것을 통과로 적지 않는다.** 차단 여부(`vetoed`)는
   // 바꾸지 않는다 — 여기서 고치는 것은 "무엇을 확인했다고 말하는가"다.
-  const unverifiedNote = unverified.length
-    ? ` · 확인 못 한 ${unverified.length}개는 통과가 아닙니다: ${unverified.map(label).join(', ')}`
-    : '';
+  // 문장은 `vetoUnverifiedNote` 하나에만 있다 — 아래 참조.
+  const note = vetoUnverifiedNote({ unverified }, rules);
+  const unverifiedNote = note ? ` · ${note}` : '';
 
   const summary = vetoed
     ? `${hits.length}개 조건에서 진입 차단: ${hits.map(h => h.label).join(', ')}${unverifiedNote}`

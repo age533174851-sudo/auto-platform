@@ -22,6 +22,9 @@ import { paperEventTimeNow } from '@/lib/engine/paperEventTime';
 import {
   parseChallengeCreate, challengeCreateRejected, challengeEndsAt, challengeView,
 } from '@/lib/engine/paperChallengeApi';
+import {
+  challengePnlOf, CHALLENGE_ACCOUNT_COLS, CHALLENGE_POSITION_COLS,
+} from '@/lib/engine/paperChallengePnl';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -47,6 +50,49 @@ async function balancesOf(sb: any, accountIds: string[]): Promise<Map<string, nu
       if (r?.id && Number.isFinite(v)) out.set(String(r.id), v);
     }
   } catch { /* 못 읽었다 — 비워 둔다 */ }
+  return out;
+}
+
+/**
+ * 계좌 줄과 그 계좌의 열린 포지션을 읽는다 — **수익률을 적으려면 현금만으로는
+ * 모자란다.** 못 읽은 계좌는 맵에 넣지 않으므로 `challengeView`가 수익률 대신
+ * 이유를 적는다 (0% 로 적지 않는다).
+ */
+async function pnlPiecesOf(sb: any, accountIds: string[]): Promise<Map<string, any>> {
+  const out = new Map<string, any>();
+  if (!accountIds.length) return out;
+  let accounts: any[] = [];
+  try {
+    const { data, error } = await (sb as any).from('paper_accounts')
+      .select(CHALLENGE_ACCOUNT_COLS).in('id', accountIds);
+    if (error || !Array.isArray(data)) return out;   // 못 읽었다 — 비워 둔다
+    accounts = data;
+  } catch { return out; }
+
+  // 포지션은 **계좌마다 따로** 읽는다.
+  //
+  // `.in('paper_account_id', [...])` 한 번이 질의 수로는 싸지만,
+  // `scripts/check-paper-account-scope.mjs` 가 좁힘으로 인정하는 모양은
+  // `.eq('paper_account_id', …)`(또는 포지션 id)뿐이다. 그 관문은
+  // **전용 계좌(챌린지 등)의 장부가 섞이는 것**을 막으려고 있고, 모양을
+  // 넓히는 쪽이 아니라 관문이 아는 모양으로 읽는 쪽이 맞다. 계좌 수만큼
+  // 늘지만 서로 기다리지 않는다.
+  //
+  // 조회가 실패한 계좌는 맵에 넣지 않는다 — **0건으로 읽지 않는다.**
+  // 그 계좌의 수익률은 「계산 불가」가 되고, 그것이 지어낸 숫자보다 맞다.
+  const pairs = await Promise.all(accounts.map(async (a: any) => {
+    if (a?.id == null) return null;
+    try {
+      const { data, error } = await (sb as any).from('paper_positions')
+        .select(CHALLENGE_POSITION_COLS)
+        .eq('paper_account_id', a.id)
+        .eq('status', 'open');
+      if (error || !Array.isArray(data)) return null;
+      const pieces = challengePnlOf(a, data);
+      return pieces ? ([String(a.id), pieces] as [string, any]) : null;
+    } catch { return null; }
+  }));
+  for (const kv of pairs) if (kv) out.set(kv[0], kv[1]);
   return out;
 }
 
@@ -81,12 +127,18 @@ export async function GET(req: NextRequest) {
   }
 
   const rows = data;
-  const bal = await balancesOf(sb, rows.map((r: any) => String(r.paper_account_id)));
+  const ids = rows.map((r: any) => String(r.paper_account_id));
+  const bal = await balancesOf(sb, ids);
+  const pnl = await pnlPiecesOf(sb, ids);
 
   return NextResponse.json({
     ok: true,
-    challenges: rows.map((r: any) => challengeView(r,
-      bal.has(String(r.paper_account_id)) ? bal.get(String(r.paper_account_id)) as number : null)),
+    challenges: rows.map((r: any) => challengeView(
+      r,
+      bal.has(String(r.paper_account_id)) ? bal.get(String(r.paper_account_id)) as number : null,
+      // **못 읽었으면 넘기지 않는다.** `challengeView`가 수익률 대신
+      // 왜 못 구했는지를 적는다 — 0% 로 적지 않는다.
+      pnl.get(String(r.paper_account_id)))),
   }, { headers: { 'Cache-Control': 'no-store' } });
 }
 

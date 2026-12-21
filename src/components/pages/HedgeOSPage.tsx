@@ -15,7 +15,19 @@ import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
 
 
 
-/* ── Mock data for HedgeOS ──
+/* ── HedgeOS 의 고정 예시 데이터 ──
+ *
+ * **이 화면의 숫자는 거래소를 조회해서 받은 값이 아니다.** 총자산
+ * ₩93,335,000 · 청산가 ₩70,400,000 · 「Binance 출금 권한 없음」 전부
+ * 아래 상수에서 나온다. 실행해서 확인했고, 고지가 한 줄도 없었다.
+ *
+ * 지어낸 수를 **지우는 것**이 맞지만 잔고·포지션·키 권한을 실제로 읽는
+ * 경로를 붙이는 것은 기능 결정이다. 그 전까지는 이 저장소의 기존 규칙
+ * (`src/lib/ui/demoDisclosure.test.ts`)대로 **데모라고 말한다** —
+ * `WalkForwardPanel`·`DailyStrategyPanel`·`StrategyFactoryPanel`·
+ * `EnginePanel` 이 쓰는 그 규칙이고, 이제 이 화면도 그 목록에 있다.
+ *
+ * ── 원래 주석 ──
  *
  * 이 화면의 JSX는 WunderPage에서 옮겨 왔는데 타입 선언과 목업 데이터가
  * 따라오지 않았다. 그래서 JSX는 w.color / w.name / w.icon / w.type /
@@ -139,6 +151,10 @@ function HedgeOSPage() {
               {ks.active&&<Bdg c={T.red} ch="🚨 긴급 정지 활성화"/>}
             </div>
             <div style={{color:T.muted,fontSize:10}}>Kill Switch · 드로다운 보호 · 유니파이드 월렛 · AI 포트폴리오 · 거래소 모니터</div>
+            <div style={{color:'#F59E0B',fontSize:10,fontWeight:800,marginTop:4,lineHeight:1.45}}>
+              데모 — 이 화면의 잔고·포지션·청산가·API 권한은 모두 **코드에 적힌 고정 예시**입니다.
+              거래소를 조회한 값이 아니며 실제 자산·실측 위험이 아닙니다.
+            </div>
           </div>
           <div style={{display:'flex',gap:6,alignItems:'center'}}>
             <button onClick={()=>setProMode(v=>!v)} style={{background:proMode?A(T.prp,'20'):'transparent',color:proMode?T.prp:T.muted,border:`1px solid ${proMode?T.prp:T.border}`,borderRadius:8,padding:'4px 9px',fontSize:10,fontWeight:700,cursor:'pointer'}}>{proMode?'PRO':'👤 일반'}</button>
@@ -206,6 +222,7 @@ function HedgeOSPage() {
           <Card style={{padding:'16px',marginBottom:12}}>
             <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:12}}>
               <div style={{color:T.txt,fontWeight:700}}>드로다운 보호</div>
+              <div style={{color:'#F59E0B',fontSize:9,fontWeight:700,marginTop:2}}>데모 수치 — 실제 손실 집계가 아닙니다</div>
               <Bdg c={dd.mode==='normal'?T.grn:dd.mode==='cooldown'?T.ylw:T.red} ch={dd.mode==='normal'?'정상':dd.mode==='cooldown'?'쿨다운':'방어 모드'}/>
             </div>
             {[
@@ -232,6 +249,7 @@ function HedgeOSPage() {
           <Card style={{padding:'14px 16px',marginBottom:12,border:`1px solid ${liqAlert?T.red:T.border}30`}}>
             <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:10}}>
               <div style={{color:T.txt,fontWeight:700}}>청산 위험 모니터</div>
+              <div style={{color:'#F59E0B',fontSize:9,fontWeight:700,marginTop:2}}>데모 포지션 — 보유하고 있는 포지션이 아닙니다</div>
               <button onClick={()=>setLiqAlert(v=>!v)} style={{background:liqAlert?A(T.red,'20'):T.acg,color:liqAlert?T.red:T.acl,border:`1px solid ${liqAlert?T.red:T.acl}40`,borderRadius:8,padding:'4px 10px',fontSize:10,fontWeight:700,cursor:'pointer'}}>{liqAlert?'알림 ON':'🔕 알림 OFF'}</button>
             </div>
             {(MOCK_LIQ_POSITIONS||[]).map(p=><LiqGauge key={p.asset} pos={p}/>)}
@@ -239,7 +257,11 @@ function HedgeOSPage() {
 
           {/* API permission check */}
           <Card style={{padding:'14px 16px'}}>
-            <div style={{color:T.txt,fontWeight:700,marginBottom:10}}>API 권한 보안 검사</div>
+            <div style={{color:T.txt,fontWeight:700,marginBottom:2}}>API 권한 보안 검사</div>
+            <div style={{color:'#F59E0B',fontSize:9,fontWeight:700,marginBottom:10,lineHeight:1.45}}>
+              데모 — 키 권한을 조회한 적이 없습니다. 아래 체크는 고정 예시이며,
+              「출금 권한 없음」 을 확인했다는 뜻이 아닙니다.
+            </div>
             {Object.entries(MOCK_API_PERMS).map(([ex,perm])=>(
               <div key={ex} style={{marginBottom:10,paddingBottom:10,borderBottom:`1px solid ${T.border}`}}>
                 <div style={{color:T.txt,fontSize:12,fontWeight:700,marginBottom:6}}>{ex}</div>

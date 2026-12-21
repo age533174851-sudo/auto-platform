@@ -2,7 +2,9 @@
 // Docs: https://docs.upbit.com/
 import { createHmac, createHash, randomUUID } from 'crypto';
 import { parseLossless, parseErrorBody } from './losslessJson';
+import { exchangeBalanceIsConfirmedEmpty, exchangeBalanceTotal } from './types';
 import type { TestResult, ExchangeBalance } from './types';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 const BASE = 'https://api.upbit.com';
 
@@ -35,15 +37,9 @@ export async function testUpbit(key: string, secret: string): Promise<TestResult
   try {
     const data = await upbitFetch('/v1/accounts', key, secret);
     const balances: ExchangeBalance[] = (Array.isArray(data) ? data : [])
-      .filter((b: any) => parseFloat(b.balance) + parseFloat(b.locked) > 0)
-      .slice(0, 20)
-      .map((b: any) => ({
-        currency: b.currency,
-        free:     parseFloat(b.balance),
-        locked:   parseFloat(b.locked),
-        total:    parseFloat(b.balance)+parseFloat(b.locked),
-        valueKRW: parseFloat(b.avg_buy_price||'0') * (parseFloat(b.balance)+parseFloat(b.locked)),
-      }));
+      .map(rowOf)
+      .filter((b: ExchangeBalance) => !exchangeBalanceIsConfirmedEmpty(b))
+      .slice(0, 20);
     return {
       success: true, message: `연결 성공 · ${balances.length}개 자산`, balances,
       permissions: { read: true, trading: false, withdrawal: false },
@@ -54,15 +50,33 @@ export async function testUpbit(key: string, secret: string): Promise<TestResult
   }
 }
 
+/**
+ * 잔고 한 줄을 읽는 **정본**. 연결 시험과 잔고 조회가 같은 응답을
+ * 같게 읽는다.
+ *
+ * 예전에는 `parseFloat(b.balance)+parseFloat(b.locked)>0`으로 걸렀다.
+ * 한 칸만 수가 아니어도 합이 `NaN`이라 비교가 거짓이 되어 **보유 중인
+ * 자산이 목록에서 통째로 사라졌다.** 0.5 BTC를 들고 있어도 `locked`가
+ * 수가 아니면 화면에 그 줄이 없었다.
+ *
+ * 평가액도 **양쪽을 다 읽었을 때만** 적는다 — 매수평균가를 못 읽었는데
+ * `|| '0'`으로 메우면 ₩0이 「0원짜리 자산」으로 보인다.
+ */
+function rowOf(b: any): ExchangeBalance {
+  const free = positionAmountOrNull(b?.balance);
+  const locked = positionAmountOrNull(b?.locked);
+  const total = exchangeBalanceTotal(free, locked);
+  const avg = positionAmountOrNull(b?.avg_buy_price);
+  return {
+    currency: String(b?.currency ?? ''),
+    free, locked, total,
+    valueKRW: avg != null && total != null ? avg * total : undefined,
+  };
+}
+
 export async function getBalancesUpbit(key: string, secret: string): Promise<ExchangeBalance[]> {
   const data = await upbitFetch('/v1/accounts', key, secret);
   return (Array.isArray(data) ? data : [])
-    .filter((b: any) => parseFloat(b.balance)+parseFloat(b.locked)>0)
-    .map((b: any) => ({
-      currency: b.currency,
-      free:     parseFloat(b.balance),
-      locked:   parseFloat(b.locked),
-      total:    parseFloat(b.balance)+parseFloat(b.locked),
-      valueKRW: parseFloat(b.avg_buy_price||'0')*(parseFloat(b.balance)+parseFloat(b.locked)),
-    }));
+    .map(rowOf)
+    .filter((b: ExchangeBalance) => !exchangeBalanceIsConfirmedEmpty(b));
 }

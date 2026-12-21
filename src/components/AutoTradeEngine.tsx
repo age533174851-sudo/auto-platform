@@ -59,8 +59,15 @@ export default function AutoTradeEngine() {
         if (!guard.pass) {
           // 한도 도달이면 전략 모두 비활성화
           if (guard.shouldDisable) {
-            await autoDisableAllStrategies(guard.reason || '리스크 한도 도달');
-            // 비활성화 로그
+            const stopped = await autoDisableAllStrategies(guard.reason || '리스크 한도 도달');
+            const stopFailed = stopped.listReadFailed || stopped.failed.length > 0
+              || stopped.disabled !== stopped.attempted;
+            // 브라우저 알림 권한과 무관하게 실제 저장 결과를 남긴다.
+            const stopReason = stopFailed
+              ? `자동매매 정지 미완료: ${stopped.note || `${stopped.disabled}/${stopped.attempted}개 비활성화 확인`}`
+              : stopped.attempted > 0
+                ? `자동매매 전체 정지: ${guard.reason}`
+                : `리스크 한도로 신규 진입 차단: ${guard.reason}`;
             saveLog({
               id:           `log-${Date.now()}-guard`,
               strategyId:   'risk-guard',
@@ -68,14 +75,14 @@ export default function AutoTradeEngine() {
               asset:        '-',
               timeframe:    '-' as any,
               action:       'buy',
-              status:       'blocked',
+              status:       stopFailed ? 'error' : 'blocked',
               at:           Date.now(),
               mode:         'paper',
               conditionsAll:  0,
               conditionsPass: 0,
               conditionDetails: [],
               indicators:    {},
-              reason:        `자동매매 전체 정지: ${guard.reason}`,
+              reason:        stopReason,
             });
           }
           // 쿨다운이면 그냥 이번 tick 스킵 (다음 tick에서 다시 시도)
@@ -195,7 +202,7 @@ export default function AutoTradeEngine() {
             // 경제지표 회피 게이트 (CPI/FOMC/NFP)
             if (strat.avoidEconEvents) {
               try {
-                const { checkEventWindow, parseCalendarEvents } = await import('@/lib/risk/eventGuard');
+                const { checkEventWindow, parseCalendarEventsRead } = await import('@/lib/risk/eventGuard');
                 const cr = await fetch('/api/calendar');
                 const cd = await cr.json();
                 // `data`와 `events` 둘 다 본다. 예전에는 `cd.events`만 봤는데
@@ -204,9 +211,34 @@ export default function AutoTradeEngine() {
                 const rawEvents = (cd.data || cd.events || []).map((e: any) => ({
                   id: e.id, title: e.event || e.title, impact: e.impact,
                   date: e.date, time: e.time, at: e.dateTime ? new Date(e.dateTime).getTime() : undefined,
+                  // **`time_known`을 같이 넘긴다.** 이게 빠지면 FRED 행이
+                  // 점 이벤트가 된다 — 라우트는 "시각을 모른다"고 표시해
+                  // 주는데(`time_known: false`), 저장된 timestamp 는
+                  // `<날짜>T00:00:00Z` 라서 회피 창이 자정에 걸리고 정작
+                  // 발표 시각에는 열린다. 표시를 여기서 버리면 그 표시를
+                  // 만든 이유가 통째로 사라진다.
+                  time_known: e.time_known,
                 }));
-                const events = parseCalendarEvents(rawEvents);
-                const guard = checkEventWindow(events, { beforeMin: 30, afterMin: 60, minImpact: 'high' });
+                const read = parseCalendarEventsRead(rawEvents);
+                // **확인하지 못한 것을 '회피 대상 없음'으로 넘기지 않는다.**
+                // 판정과 흐름은 그대로 둔다(진입을 막는 것은 매매 정책
+                // 변경이라 승인이 필요하다) — 대신 그 사실을 장부에 남겨
+                // 회피가 켜져 있는데 아무것도 막지 않은 회차를 사람이
+                // 구분할 수 있게 한다.
+                if (read.listUnreadable || read.unreadable > 0) {
+                  saveLog({
+                    id: `log-${Date.now()}-${strat.id.slice(-6)}-econ`,
+                    strategyId: strat.id, strategyName: strat.name,
+                    asset: strat.asset, timeframe: strat.timeframe,
+                    action: strat.action, status: 'error', at: Date.now(), mode: strat.mode,
+                    conditionsAll: evaluation.details.length, conditionsPass: evaluation.passCount,
+                    conditionDetails: evaluation.details, indicators: snapshot,
+                    reason: read.listUnreadable
+                      ? '경제지표 회피: 일정 목록을 받지 못했습니다 — 일정이 0건이라는 뜻이 아닙니다'
+                      : `경제지표 회피: 일정 ${read.unreadable}건의 발표 시각을 읽지 못해 회피 판정에서 빠졌습니다`,
+                  });
+                }
+                const guard = checkEventWindow(read.events, { beforeMin: 30, afterMin: 60, minImpact: 'high' });
                 if (guard.blocked) {
                   saveLog({
                     id: `log-${Date.now()}-${strat.id.slice(-6)}`,
@@ -219,7 +251,23 @@ export default function AutoTradeEngine() {
                   });
                   continue;
                 }
-              } catch {}
+              } catch (e) {
+                // **빈 `catch {}` 였다.** `/api/calendar` 가 실패하거나
+                // 응답이 JSON 이 아니면 조용히 삼키고 그대로 진입으로
+                // 내려갔다 — 회피를 켜 둔 사용자에게는 "지표 근처가
+                // 아니었다"와 구분되지 않는다. 흐름은 그대로 두고
+                // (막는 것은 승인 사항) 그 사실만 장부에 남긴다.
+                saveLog({
+                  id: `log-${Date.now()}-${strat.id.slice(-6)}-econerr`,
+                  strategyId: strat.id, strategyName: strat.name,
+                  asset: strat.asset, timeframe: strat.timeframe,
+                  action: strat.action, status: 'error', at: Date.now(), mode: strat.mode,
+                  conditionsAll: evaluation.details.length, conditionsPass: evaluation.passCount,
+                  conditionDetails: evaluation.details, indicators: snapshot,
+                  reason: '경제지표 회피: 일정을 확인하지 못해 회피 없이 진행했습니다 — '
+                    + String((e as any)?.message ?? e).slice(0, 120),
+                });
+              }
             }
 
             // 시장상태(레짐) 게이트 — 나쁜 장에서 진입 차단
@@ -253,7 +301,23 @@ export default function AutoTradeEngine() {
                   });
                   continue;
                 }
-              } catch {}
+              } catch (e) {
+                // **경제지표 게이트와 같은 결함이다.** 레짐 계산이 던지면
+                // 빈 `catch {}` 가 삼키고 그대로 진입으로 내려갔다 —
+                // `marketFilter` 를 걸어 둔 사용자에게는 "장이 괜찮았다"와
+                // 구분되지 않는다. 한 회차에 한쪽만 고치면 CLAUDE.md 가
+                // 적어 둔 "경로가 둘인데 한쪽만 고침"이 된다.
+                saveLog({
+                  id: `log-${Date.now()}-${strat.id.slice(-6)}-regimeerr`,
+                  strategyId: strat.id, strategyName: strat.name,
+                  asset: strat.asset, timeframe: strat.timeframe,
+                  action: strat.action, status: 'error', at: Date.now(), mode: strat.mode,
+                  conditionsAll: evaluation.details.length, conditionsPass: evaluation.passCount,
+                  conditionDetails: evaluation.details, indicators: snapshot,
+                  reason: '시장상태 차단: 레짐을 확인하지 못해 필터 없이 진행했습니다 — '
+                    + String((e as any)?.message ?? e).slice(0, 120),
+                });
+              }
             }
 
             // ── live 모드: 실제 거래소 주문 ──────────────────────

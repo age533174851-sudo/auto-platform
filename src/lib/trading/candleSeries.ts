@@ -55,8 +55,38 @@ export interface RawBars {
   openTimes: number[];
 }
 
-function ok(...v: number[]): boolean {
-  return v.every(x => typeof x === 'number' && Number.isFinite(x));
+/** 10진수 표기만. `0x10` · `1,000` · `Infinity` · 빈칸은 수가 아니다. */
+const DECIMAL = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * 봉 값으로 **읽을 수 있는 수만** 통과시킨다. 못 읽으면 `null`이다.
+ *
+ * `Number()`를 쓰면 읽지 못한 것이 숫자처럼 보이게 된다:
+ *
+ *   Number(null) = 0 · Number([]) = 0 · Number(' ') = 0
+ *   Number([100]) = 100 · Number('0x10') = 16 · Number(true) = 1
+ *
+ * 뒤의 셋은 **양수**라서 `> 0` 검사도 그냥 지나간다. 그 값이 봉이 되면
+ * 사용자는 있지도 않았던 가격을 보고 진입한다.
+ *
+ * 차트의 모든 수(시각·시가·고가·저가·종가·거래량·현재가·간격)가
+ * 이 한 자리를 쓴다 — 자리가 둘이면 언젠가 한쪽만 고쳐진다.
+ */
+export function barNumber(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!DECIMAL.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/** 가격으로 읽을 수 있는 수. **0과 음수는 가격이 아니다** — 못 읽은 것이다. */
+export function barPrice(v: unknown): number | null {
+  const n = barNumber(v);
+  return n !== null && n > 0 ? n : null;
 }
 
 /**
@@ -73,12 +103,12 @@ export function barsToCandles(bars: RawBars | null | undefined): Candle[] {
   const out: Candle[] = [];
   const n = bars.openTimes.length;
   for (let i = 0; i < n; i++) {
-    const t = Number(bars.openTimes[i]);
-    const o = Number(bars.opens?.[i]);
-    const h = Number(bars.highs?.[i]);
-    const l = Number(bars.lows?.[i]);
-    const c = Number(bars.closes?.[i]);
-    if (!ok(t, o, h, l, c) || t <= 0 || o <= 0 || h <= 0 || l <= 0 || c <= 0) continue;
+    const t = barPrice(bars.openTimes[i]);   // 시각도 0·음수면 봉이 아니다
+    const o = barPrice(bars.opens?.[i]);
+    const h = barPrice(bars.highs?.[i]);
+    const l = barPrice(bars.lows?.[i]);
+    const c = barPrice(bars.closes?.[i]);
+    if (t === null || o === null || h === null || l === null || c === null) continue;
     out.push({ time: Math.floor(t / 1000), open: o, high: h, low: l, close: c });
   }
   // 차트는 시간순을 요구한다. venue가 뒤집어 줘도 여기서 맞춘다.
@@ -96,9 +126,9 @@ export function barsToVolumes(bars: RawBars | null | undefined): VolumeBar[] {
   const byTime = new Map<number, number>();
   const n = bars.openTimes?.length ?? 0;
   for (let i = 0; i < n; i++) {
-    const t = Math.floor(Number(bars.openTimes[i]) / 1000);
-    const v = Number(bars.volumes?.[i]);
-    if (Number.isFinite(t) && Number.isFinite(v) && v >= 0) byTime.set(t, v);
+    const ms = barPrice(bars.openTimes[i]);
+    const v = barNumber(bars.volumes?.[i]);   // 거래량 0은 읽은 값이다
+    if (ms !== null && v !== null && v >= 0) byTime.set(Math.floor(ms / 1000), v);
   }
   const out: VolumeBar[] = [];
   for (const c of candles) {
@@ -123,8 +153,8 @@ export function barsToVolumes(bars: RawBars | null | undefined): VolumeBar[] {
  */
 export function applyLivePrice(candle: Candle | null | undefined, price: any): Candle | null {
   if (!candle) return null;
-  const p = price == null || price === '' ? NaN : Number(price);
-  if (!Number.isFinite(p) || p <= 0) return candle;
+  const p = barPrice(price);
+  if (p === null) return candle;
   return {
     time: candle.time,
     open: candle.open,                       // ★ 건드리지 않는다
@@ -175,8 +205,8 @@ export function isFreshResponse(responseGeneration: number, currentGeneration: n
 export function candlesMatchInterval(
   candles: Candle[], expectedMs: number | null | undefined,
 ): boolean | null {
-  const want = Number(expectedMs);
-  if (!Number.isFinite(want) || want <= 0) return null;
+  const want = barPrice(expectedMs);
+  if (want === null) return null;
   if (!Array.isArray(candles) || candles.length < 2) return null;
   // 가장 흔한 간격을 본다. 거래소 점검으로 빈 구간이 있어도 흔들리지 않는다.
   const gaps = new Map<number, number>();

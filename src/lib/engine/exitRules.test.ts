@@ -1,5 +1,6 @@
 import { test, eq, assert } from '../../test/harness';
-import { exitOnBar, exitOnMark, type ExitPos, type Bar } from './exitRules';
+import { exitOnBar, exitOnMark, exitSide, type ExitPos, type Bar } from './exitRules';
+import { checkExitTrigger, applySlippage, computeClose, unrealizedPnl, type PaperFill } from './paperExecution';
 import { planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 
 export function runExitRulesTests() {
@@ -369,4 +370,247 @@ export function runExitRulesTests() {
       }
     });
   }
+
+  // ══ 같은 판단이 두 곳에 있다 — 둘을 서로 재 본다 ═══════════════
+  //
+  // `paperExecution.checkExitTrigger` 는 이 파일의 `exitOnBar` 와 같은 일을
+  // 한다(청산 → 손절 → 익절). 그런데 가격 칸을 날것으로 비교해서, **값이
+  // 아니라 「구하지 못했다」는 표식인 `0` · `-1` · `null` 을 가격으로 읽었다.**
+  // 2026-12-09 실측(고치기 전):
+  //
+  //     liquidationPrice 0 · -1 · null  → SHORT 가 LIQUIDATION
+  //     stopLoss         0 · -1         → SHORT 가 SL
+  //     takeProfit       0 · -1         → LONG  이 TP
+  //
+  // 같은 입력에 `exitOnBar` 는 전부 「안 걸림」이다. 호환 helper도 그 판정에
+  // 위임하고 아래 시험이 두 경로를 서로 잰다. 설정 가격의 숫자 문자열 허용과
+  // 봉 가격의 엄격한 숫자 판독은 서로 다른 기존 계약이므로 함께 보존한다.
+  {
+    // 각 줄이 **한 칸만** 비정상이 되게, 나머지 두 칸은 이 봉에 절대 안 걸리는
+    // 값으로 둔다. 봉은 high 101 / low 99, 진입 100.
+    const BAR = { high: 101, low: 99, last: 100 };
+    const SAFE = {
+      LONG: { liquidationPrice: 50, stopLoss: 50, takeProfit: 500 },
+      SHORT: { liquidationPrice: 500, stopLoss: 500, takeProfit: 1 },
+    } as const;
+    const fill = (side: 'LONG' | 'SHORT', over: Record<string, unknown> = {}): PaperFill => ({
+      side, entryPrice: 100, fillPrice: 100, quantity: 1, notional: 100,
+      leverage: 10, margin: 10, entryFee: 0.04, ...SAFE[side], ...over,
+    } as PaperFill);
+    const posOf = (side: 'LONG' | 'SHORT', over: Partial<ExitPos> = {}): ExitPos => ({
+      side, entry: 100, stop: SAFE[side].stopLoss, takeProfit: SAFE[side].takeProfit,
+      liquidation: SAFE[side].liquidationPrice, openedAt: H, ...over,
+    });
+    const BAD = [0, -1, null, undefined, NaN] as unknown[];
+
+    test('★ 세 칸이 정상이면 이 봉에서는 아무것도 걸리지 않는다 (대조군)', () => {
+      eq(checkExitTrigger(fill('LONG'), BAR), null);
+      eq(checkExitTrigger(fill('SHORT'), BAR), null);
+    });
+
+    test('★ 구하지 못한 청산가·손절·익절은 체결을 만들지 않는다', () => {
+      const bad: string[] = [];
+      for (const side of ['LONG', 'SHORT'] as const) {
+        for (const field of ['liquidationPrice', 'stopLoss', 'takeProfit'] as const) {
+          for (const v of BAD) {
+            const r = checkExitTrigger(fill(side, { [field]: v }), BAR);
+            if (r != null) bad.push(`${side} ${field}=${String(v)} → ${r}`);
+          }
+        }
+      }
+      assert(bad.length === 0, bad.join(' | '));
+    });
+
+    test('★ 같은 청산 입력에 두 경로가 같은 답을 낸다 — 다시 갈리지 않는다', () => {
+      const bad: string[] = [];
+      for (const side of ['LONG', 'SHORT'] as const) {
+        for (const v of BAD) {
+          const a = checkExitTrigger(fill(side, { liquidationPrice: v }), BAR);
+          const b = exitOnBar(posOf(side, { liquidation: v as number }),
+            bar(100, 101, 99, 100), CFG);
+          const bReason = b ? b.reason : null;
+          if (a !== bReason) bad.push(`${side} liq=${String(v)}: checkExitTrigger=${String(a)} vs exitOnBar=${String(bReason)}`);
+        }
+      }
+      assert(bad.length === 0, bad.join(' | '));
+    });
+
+    test('★ 정상 값은 그대로 걸린다 — 막는 쪽으로 과하게 가지 않았다', () => {
+      eq(checkExitTrigger(fill('SHORT', { liquidationPrice: 101 }), BAR), 'LIQUIDATION');
+      eq(checkExitTrigger(fill('LONG', { liquidationPrice: 99 }), BAR), 'LIQUIDATION');
+      eq(checkExitTrigger(fill('SHORT', { stopLoss: 101 }), BAR), 'SL');
+      eq(checkExitTrigger(fill('LONG', { stopLoss: 99 }), BAR), 'SL');
+      eq(checkExitTrigger(fill('SHORT', { takeProfit: 99 }), BAR), 'TP');
+      eq(checkExitTrigger(fill('LONG', { takeProfit: 101 }), BAR), 'TP');
+    });
+
+    test('★ 설정 가격의 숫자 문자열은 기존처럼 청산·손절·익절에 쓰인다', () => {
+      for (const side of ['LONG', 'SHORT'] as const) {
+        for (const field of ['liquidationPrice', 'stopLoss', 'takeProfit'] as const) {
+          const hit = field === 'takeProfit'
+            ? (side === 'LONG' ? 101 : 99) : (side === 'LONG' ? 99 : 101);
+          const reason = field === 'liquidationPrice' ? 'LIQUIDATION' : field === 'stopLoss' ? 'SL' : 'TP';
+          eq(checkExitTrigger(fill(side, { [field]: String(hit) }), BAR), reason,
+            `${side} ${field}: 설정 가격과 봉 가격의 읽기 계약을 섞지 않는다`);
+        }
+        eq(checkExitTrigger(fill(side, {
+          liquidationPrice: '100', stopLoss: '100', takeProfit: '100',
+        }), BAR), 'LIQUIDATION', '동시에 닿으면 숫자 문자열에서도 청산을 먼저 본다');
+      }
+    });
+
+    test('★ 숫자로 바꿀 수 있어도 비숫자 봉은 체결 근거가 아니다', () => {
+      for (const side of ['LONG', 'SHORT'] as const) {
+        const hit = side === 'LONG' ? { liquidationPrice: 99 } : { liquidationPrice: 101 };
+        for (const value of [true, false, '99', '101', [99], {}, '0x1', Infinity, -Infinity]) {
+          for (const field of ['high', 'low'] as const) {
+            eq(checkExitTrigger(fill(side, hit), { ...BAR, [field]: value } as any), null,
+              `${side} ${field}=${String(value)}: 봉은 변환하지 않는다`);
+          }
+        }
+      }
+    });
+
+    test('★ 봉을 못 읽으면 아무것도 판정하지 않는다 — 모르는 봉으로 청산을 적지 않는다', () => {
+      const bad: string[] = [];
+      for (const side of ['LONG', 'SHORT'] as const) {
+        // 걸릴 수밖에 없는 값을 넣어 두고 봉만 망가뜨린다
+        const hit = side === 'LONG' ? { liquidationPrice: 99 } : { liquidationPrice: 101 };
+        for (const v of BAD) {
+          for (const key of ['high', 'low'] as const) {
+            const r = checkExitTrigger(fill(side, hit), { ...BAR, [key]: v } as any);
+            if (r != null) bad.push(`${side} bar.${key}=${String(v)} → ${r}`);
+          }
+        }
+      }
+      assert(bad.length === 0, bad.join(' | '));
+    });
+  }
+
+  // ── 방향을 못 읽으면 닫지 않는다 ─────────────────────────
+  //
+  // 예전 판정은 `'SHORT'` 가 아닌 **모든 값을 롱**으로 읽었다. 숏의
+  // 손절·청산가는 진입가보다 **위**에 있으므로 롱 부등호(`저가 <= 청산가`)는
+  // 숏이 이익 구간일 때조차 참이다 — 기준 SHA `b1032e91` 코드에 직접 돌려
+  // 본 값(숏 진입 100 · 손절 105 · 익절 90 · 청산 112 · 현재가 97):
+  //
+  //   side 'SHORT'  -> null (옳다)
+  //   side 'short' · 'Short' · 'SELL' · '' · null · undefined · 0
+  //                 -> LIQUIDATION @ 97 「청산가 112 도달」
+  //
+  // **이익 중인 숏이 청산으로 닫히고 그 체결이 모의 장부에 남았다.**
+  test('★ 방향을 못 읽으면 닫지 않는다 — 이익 중인 숏을 청산으로 적지 않는다', () => {
+    const shortPos = (side: unknown): ExitPos => ({
+      side, entry: 100, stop: 105, takeProfit: 90, liquidation: 112, openedAt: H,
+    } as any);
+    const bad: string[] = [];
+
+    // 방향을 **모르는** 값: 닫지 않는다
+    for (const side of ['SELL', 'BUY', '', '  ', 'longg', null, undefined, 0, 1, true, [], {}] as unknown[]) {
+      const hit = exitOnMark(shortPos(side), 97, H + 1000, CFG);
+      if (hit !== null) {
+        bad.push(`side=${String(JSON.stringify(side))}: ${hit.reason} @ ${hit.price} — 닫으면 안 된다`);
+      }
+    }
+
+    // 같은 값을 **다르게 적은 것**은 읽는다 — 'SHORT' 와 똑같이 판정돼야 한다
+    const canon = exitOnMark(shortPos('SHORT'), 97, H + 1000, CFG);
+    eq(canon, null, '대조군: 이익 중인 숏은 닫히지 않는다');
+    for (const side of ['short', 'Short', ' SHORT ', 'sHoRt'] as string[]) {
+      const hit = exitOnMark(shortPos(side), 97, H + 1000, CFG);
+      if (hit !== null) bad.push(`side='${side}': ${hit.reason} — 'SHORT' 와 같아야 한다`);
+    }
+    // 그리고 숏이 **실제로 손절에 닿으면** 표기가 달라도 닫힌다 (관문이 전부를 막은 것이 아니다)
+    for (const side of ['SHORT', 'short', ' Short '] as string[]) {
+      const hit = exitOnMark(shortPos(side), 106, H + 1000, CFG);
+      if (hit?.reason !== 'SL') bad.push(`side='${side}' 현재가 106: ${hit?.reason ?? 'null'} — SL 이어야 한다`);
+    }
+    // 롱도 대소문자만 다른 표기를 읽는다
+    for (const side of ['long', 'LONG', ' Long '] as string[]) {
+      const hit = exitOnMark({ side, entry: 100, stop: 98, takeProfit: 104, liquidation: 90, openedAt: H } as any,
+        97, H + 1000, CFG);
+      if (hit?.reason !== 'SL') bad.push(`롱 side='${side}' 현재가 97: ${hit?.reason ?? 'null'} — SL 이어야 한다`);
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
+  test('★ exitSide — 표기 차이는 읽고, 모르는 값은 null 이다', () => {
+    const bad: string[] = [];
+    for (const [v, want] of [
+      ['LONG', 'LONG'], ['long', 'LONG'], [' Long ', 'LONG'], ['\tLONG\n', 'LONG'],
+      ['SHORT', 'SHORT'], ['short', 'SHORT'], [' sHoRt ', 'SHORT'],
+    ] as Array<[string, string]>) {
+      const got = exitSide(v);
+      if (got !== want) bad.push(`exitSide(${JSON.stringify(v)}) = ${String(got)} ≠ ${want}`);
+    }
+    // 주문 표기(BUY|SELL)를 포지션 방향으로 **옮기지 않는다** — 지어내는 것이다
+    for (const v of ['BUY', 'SELL', 'buy', 'sell', 'LONGG', 'SHORTS', '', ' ', null, undefined,
+                     0, 1, -1, NaN, true, false, [], ['LONG'], {}] as unknown[]) {
+      const got = exitSide(v);
+      if (got !== null) bad.push(`exitSide(${String(JSON.stringify(v))}) = ${String(got)} — null 이어야 한다`);
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
+
+  // ── 방향 표기가 돈을 뒤집던 것 ─────────────────────────────
+  //
+  // `paperExecution` 의 세 자리가 `side === 'LONG'` 글자 비교였다. 그 글자와
+  // 다른 모든 값이 숏으로 읽혔고, `paperStore.closePaperPosition` 은
+  // `side: pos.side` 로 DB 값을 날것으로 넘긴다(`paperStore.ts:209`).
+  // `paper_positions.side` 에는 CHECK 가 없다(`010_paper_trading.sql:14`).
+  //
+  // 기준 SHA `b1032e91` 에서 실행 — 롱 진입 100 을 110 에 닫는다(실제 +10):
+  //
+  //   side 'LONG'                     -> realizedPnl +10 · 미실현 +10 · 슬리피지 101
+  //   side 'long' · 'Long' · ' LONG '  -> realizedPnl -10 · 미실현 -10 · 슬리피지  99
+  //
+  // 이익이 손실로 **모의 장부와 계좌 잔고에** 적히고, 진입 슬리피지는
+  // 유리한 쪽으로 붙는다(그 함수 머리말이 막으려는 낙관 편향 그대로다).
+  test('★ 방향 표기만 달라도 손익 부호가 뒤집히지 않는다', () => {
+    const fill = (side: unknown): PaperFill => ({
+      side, entryPrice: 100, fillPrice: 100, quantity: 1, notional: 100,
+      leverage: 1, margin: 100, entryFee: 0, liquidationPrice: 50,
+    } as any);
+    const bad: string[] = [];
+
+    // 롱: 110 에 닫으면 +10 이어야 한다
+    for (const side of ['LONG', 'long', 'Long', ' LONG ', '\tlong\n'] as string[]) {
+      const c = computeClose(fill(side), 110, 'TP', { feeRatePct: 0 });
+      if (c.realizedPnl !== 10) bad.push(`롱 side='${side}' 실현손익 ${c.realizedPnl} ≠ +10`);
+      const u = unrealizedPnl(fill(side), 110);
+      if (u.pnl !== 10) bad.push(`롱 side='${side}' 미실현 ${u.pnl} ≠ +10`);
+      // 진입 슬리피지는 **불리한 쪽**이다 — 롱은 더 비싸게 산다
+      const sl = applySlippage(100, side as any, 1);
+      if (sl !== 101) bad.push(`롱 side='${side}' 슬리피지 ${sl} ≠ 101 (유리한 쪽으로 붙었다)`);
+    }
+
+    // 숏: 110 에 닫으면 -10 이어야 한다 (대조군 — 숏 판정이 깨지지 않았다)
+    for (const side of ['SHORT', 'short', ' Short '] as string[]) {
+      const c = computeClose(fill(side), 110, 'SL', { feeRatePct: 0 });
+      if (c.realizedPnl !== -10) bad.push(`숏 side='${side}' 실현손익 ${c.realizedPnl} ≠ -10`);
+      const sl = applySlippage(100, side as any, 1);
+      if (sl !== 99) bad.push(`숏 side='${side}' 슬리피지 ${sl} ≠ 99`);
+    }
+    assert(bad.length === 0, bad.join('\n  '));
+  });
+
+  // **아직 못 고친 절반을 시험으로 못 박는다.**
+  //
+  // `'SELL'` · `''` · `null` 처럼 **방향을 아예 모르는** 값은 이 세 함수가
+  // 거부할 수 없다 — `computeClose` 는 `PaperClose` 를 반드시 돌려주고,
+  // 거부는 호출부가 해야 한다(`paperStore` 가 `entryFee` 를 그렇게 막는다).
+  // 그 파일은 열린 PR #379 · #380 이 잡고 있다. 지금 동작은 **숏과 같다** —
+  // 바뀌지 않았다는 것을 적어 두어, 누가 고칠 때 이 줄이 먼저 빨개진다.
+  test('★ 방향을 아예 모르는 값은 아직 숏으로 계산된다 (호출부 점유 · 미해결 기록)', () => {
+    const fill = (side: unknown): PaperFill => ({
+      side, entryPrice: 100, fillPrice: 100, quantity: 1, notional: 100,
+      leverage: 1, margin: 100, entryFee: 0, liquidationPrice: 50,
+    } as any);
+    for (const side of ['SELL', 'BUY', '', null, undefined, 0] as unknown[]) {
+      eq(computeClose(fill(side), 110, 'SL', { feeRatePct: 0 }).realizedPnl, -10,
+        `side=${String(JSON.stringify(side))} 가 숏과 다른 답을 냈다 — 이 시험을 고치기 전에 호출부 거부를 먼저 넣어야 한다`);
+    }
+  });
+
 }

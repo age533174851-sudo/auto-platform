@@ -12,6 +12,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { snapshotFromCandles, evaluateAll } from '@/lib/autotrade/engine';
+import { conditionShape } from '@/lib/strategies/conditionShape';
 import { fetchCandles, isCandleError } from '@/lib/marketCandles';
 import type { StrategyCondition } from '@/lib/strategies/types';
 
@@ -85,6 +86,24 @@ export async function POST(req: NextRequest) {
 
   if (!TF_MAP[timeframe]) {
     return NextResponse.json({ error: 'unsupported_timeframe' }, { status: 400 });
+  }
+
+  // ★ 조건 줄의 **모양**을 평가기보다 먼저 본다.
+  //
+  // `conditions` 는 요청 본문이다. `[null]` 한 줄이면 `evaluateAll` 이
+  // 예외를 던지고 이 라우트는 **500** 이 된다 — 화면에는 "평가 실패
+  // (status 500)" 만 남아 무엇이 잘못됐는지 알 수 없다
+  // (`conditionShape.ts` 에 실행값이 있다).
+  //
+  // 봉을 받아오기 **전에** 본다. 읽을 수 없는 본문으로 거래소를 부르지
+  // 않는다. 판정은 봇 경로(`userStrategySignal`)와 **같은 함수**다 —
+  // 두 벌이면 화면과 봇이 다른 답을 낸다.
+  const shape = conditionShape(conditions);
+  if (!shape.readOk) {
+    return NextResponse.json(
+      { error: 'unreadable_condition', message: shape.why, unreadableAt: shape.unreadableAt },
+      { status: 400 },
+    );
   }
 
   // 조건 평가도 종가만 있으면 되므로 시장을 가리지 않는다.

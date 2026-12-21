@@ -240,7 +240,15 @@ export async function getCoinMSymbolRisk(
 ): Promise<CoinMPosition | null> {
   try {
     const d = await dapiSigned('GET', '/dapi/v1/positionRisk', key, secret, testnet, { symbol });
-    const rows = Array.isArray(d) ? d : [d];
+    // **이 계약의 줄만** 본다. 아래 "수량 있는 줄 먼저" 검색이 심볼을 보지
+    // 않아, 응답에 다른 계약(ETHUSD_PERP 5계약)이 섞이면 BTCUSD_PERP를
+    // 물었는데 ETH 줄이 돌아왔다 — 그 수량·방향이 보호 주문 점검, 청산가
+    // 재확인, `closeCoinMPosition`의 되돌리기 주문으로 그대로 흘렀다.
+    // (dapi positionRisk의 공식 파라미터는 `marginAsset`·`pair`라 `symbol`이
+    // 걸러 준다고 기대할 수 없다.) 이 계약의 줄이 없으면 null — 모름이다.
+    const want = symbol.toUpperCase();
+    const rows = (Array.isArray(d) ? d : [d])
+      .filter((p: any) => String(p?.symbol || '').toUpperCase() === want);
     // 헤지 모드에서는 같은 심볼이 LONG/SHORT 두 행으로 온다. 수량이 있는 행을
     // 먼저 고르고, 없으면 첫 행(설정값만 있는 행)을 쓴다.
     //

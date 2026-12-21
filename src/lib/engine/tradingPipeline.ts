@@ -15,7 +15,10 @@
 //
 // 이 모듈이 없으면 각 부품은 만들어져 있어도 실제로는 호출되지 않는다.
 import { evaluateBattle, type BattleInput, type BattleResult } from '../strategies/dailyBattle';
-import { evaluateVeto, type VetoInput, type VetoResult, type VetoRule } from '../strategies/riskVeto';
+import {
+  evaluateVeto, vetoUnverifiedNote,
+  type VetoInput, type VetoResult, type VetoRule,
+} from '../strategies/riskVeto';
 import { computeAtrBaseline } from '../strategies/volatilityBaseline';
 import { buildExpansionGate } from '../strategies/expansionMode';
 import { openLadderGate, releaseReservation, type LadderGateResult } from '../strategies/ladderGate';
@@ -406,13 +409,13 @@ export async function applyVetoToSignal(sb: any, input: SignalVetoInput): Promis
     calendar: { available: status.available, eventCount: status.eventCount, reason: status.reason },
     volatility: { available: volAvailable, currentAtrPct, baselineAtrPct, note: volNote },
     blockedBy: veto.vetoed ? veto.hits.map(h => h.code).join(',') : undefined,
+    // **같은 판단이 두 곳에 있으면 갈라진다.** 그 문장을 여기서 다시
+    // 만들지 않고 `vetoUnverifiedNote` 정본을 부른다 — 예전에는 같은
+    // 사실을 이 자리에서 따로 조립했고, `dailyBattle`은 아예 적지 않았다.
     reason: veto.vetoed
       ? `외부 신호(${input.side})가 위험 규칙에 의해 차단됨 — ${veto.hits.map(h => h.label).join(', ')}`
-      // **같은 판단이 두 곳에 있으면 갈라진다.** `veto.summary`가 이미
-      // 확인 못 한 규칙을 적으므로 여기서도 같은 사실을 적는다 — 판정
-      // 못 한 것을 "통과"라고 적지 않는다.
-      : veto.unverified.length
-        ? `Veto ${veto.checkedCount}개만 판정 · 확인 못 한 ${veto.unverified.length}개는 통과가 아닙니다`
+      : vetoUnverifiedNote(veto, input.vetoRules)
+        ? `Veto ${veto.checkedCount}개만 판정 · ${vetoUnverifiedNote(veto, input.vetoRules)}`
         : `Veto ${veto.checkedCount}개 조건 통과`,
   };
 }

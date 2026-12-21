@@ -11,7 +11,9 @@ import {
   SPOT_UNAVAILABLE, FUTURES_UNAVAILABLE,
   type SpotWallet, type FuturesWallet,
   readSpotHeld, readSpotAmounts, spotTotalKnown,
+  readSpotTrades, spotTradesKnown,
 } from './wallets';
+import { computeCostBasis } from './costBasis';
 
 const spot = (over: Partial<SpotWallet> = {}): SpotWallet => ({
   ok: true, usdt: 1000,
@@ -459,5 +461,173 @@ export function runWalletTests() {
     const spot = readFileSync(join(process.cwd(), ROUTES[0]), 'utf8');
     assert(spot.includes('spotTotalKnown('), '총액 관문을 쓰지 않는다');
     assert(spot.includes('readSpotAmounts('), '잔고 목록 판정을 쓰지 않는다');
+
+    // ★ 체결 판정도 같은 세 라우트가 정본을 쓴다. 각자 정렬하면 또 갈린다.
+    for (const rel of ROUTES) {
+      const src = readFileSync(join(process.cwd(), rel), 'utf8');
+      assert(src.includes('readSpotTrades('), `${rel}: 체결 정본을 부르지 않는다`);
+      assert(src.includes('spotTradesKnown('), `${rel}: 못 읽은 체결 관문을 쓰지 않는다`);
+      // 못 읽은 시각을 0 으로 접던 그 식, 칸 없는 방향을 매도로 읽던 그 식
+      assert(!src.includes('Number(t.time) || 0'), `${rel}: 다시 시각을 0 으로 접는다`);
+      assert(!src.includes('!!t.isBuyer'), `${rel}: 다시 칸 없는 방향을 매도로 읽는다`);
+    }
+  });
+
+  // ────────────────────────────────────────────────────────────────
+  // 체결 내역 — **못 읽은 줄이 평균 매수가를 바꾸지 않는다**
+  //
+  // `computeCostBasis` 는 "시간 오름차순 입력을 가정한다 — 순서가
+  // 뒤집히면 원가가 틀린다"를 자기 주석에 계약으로 적어 뒀는데, 네
+  // 호출부가 전부 `Number(t.time) || 0` 으로 읽어서 **시각을 못 읽은
+  // 체결이 가장 오래된 것**이 되고 있었다. 실측값은 아래 시험에 그대로
+  // 들어 있다.
+  // ────────────────────────────────────────────────────────────────
+  console.log('[체결 내역 — 못 읽은 줄을 평균가에 섞지 않는다]');
+
+  /** 거래소가 주는 모양: 수량·가격·수수료는 문자열, 시각은 숫자 */
+  const T = (over: Record<string, unknown> = {}) => ({
+    id: 1, time: 1000, isBuyer: true, qty: '1', price: '100',
+    commission: '0', commissionAsset: 'USDT', ...over,
+  });
+
+  test('목록이 아니면 못 읽은 수가 null 이다 — 0 이 아니다', () => {
+    for (const v of [null, undefined, {}, 'x', 7]) {
+      const r = readSpotTrades(v, 'BTC');
+      eq(r.unreadable, null, `${JSON.stringify(v) ?? String(v)} 를 "체결 0건"으로 읽었다`);
+      eq(r.trades.length, 0);
+      eq(spotTradesKnown(r), false);
+      assert(r.reason.includes('거래가 없다는 뜻이 아닙니다'), r.reason);
+    }
+    eq(spotTradesKnown(null), false, 'null 을 "읽었다"로 읽었다');
+  });
+
+  test('빈 목록은 진짜 0 건이다 — 그건 읽은 것이다', () => {
+    const r = readSpotTrades([], 'BTC');
+    eq(r.unreadable, 0);
+    eq(r.total, 0);
+    eq(spotTradesKnown(r), true, '빈 체결 내역을 "못 읽었다"로 막으면 신규 계좌가 막힌다');
+  });
+
+  test('기초자산 이름이 비면 거부한다 — 수수료가 수량을 줄였는지 알 수 없다', () => {
+    for (const b of ['', '   ', null as any, undefined as any]) {
+      const r = readSpotTrades([T()], b);
+      eq(r.unreadable, null, `base=${JSON.stringify(b)} 인데 평균가를 냈다`);
+      eq(spotTradesKnown(r), false);
+    }
+  });
+
+  test('정상 체결은 시간 오름차순으로 정렬된다', () => {
+    const r = readSpotTrades(
+      [T({ id: 3, time: 3000 }), T({ id: 1, time: 1000 }), T({ id: 2, time: 2000 })], 'BTC');
+    eq(r.unreadable, 0);
+    eq(r.trades.map(t => t.time).join(','), '1000,2000,3000');
+    eq(r.trades[0].baseAsset, 'BTC');
+  });
+
+  test('★ 시각을 못 읽은 체결이 있으면 평균가를 내지 않는다 (예전엔 가장 오래된 것이 됐다)', () => {
+    // 매수 1@100 → 매도 1@200 → 매수 1@300.  올바른 값: 보유 1 · 평균가 300
+    const rows = (badTime: unknown) => [
+      T({ id: 1, time: 1000, isBuyer: true,  qty: '1', price: '100' }),
+      T({ id: 2, time: badTime, isBuyer: false, qty: '1', price: '200' }),
+      T({ id: 3, time: 3000, isBuyer: true,  qty: '1', price: '300' }),
+    ];
+    // 기준: 시각이 정상이면 평균가 300
+    const ok = readSpotTrades(rows(2000), 'BTC');
+    eq(ok.unreadable, 0);
+    eq(computeCostBasis(ok.trades).avgPrice, 300, '정상 입력의 평균가가 300 이 아니다');
+
+    // 예전 식 `Number(t.time) || 0` 이 만들던 값: 평균가 200 · 보유 2
+    for (const bad of [null, undefined, '', 'abc', {}, [], true, false, NaN, 0, -5]) {
+      const r = readSpotTrades(rows(bad), 'BTC');
+      eq(r.unreadable, 1, `time=${JSON.stringify(bad) ?? String(bad)} 를 읽었다고 적었다`);
+      eq(r.trades.length, 0, '못 읽은 줄이 있는데 체결을 돌려줬다 — 일부로 낸 평균 원가가 나간다');
+      eq(spotTradesKnown(r), false);
+      assert(r.reason.includes('평균 원가가 아닙니다'), r.reason);
+    }
+  });
+
+  test('★ isBuyer 칸이 없는 것은 매도가 아니다 (예전엔 실현손익을 지어냈다)', () => {
+    // 매수 2@100 → (방향 모름) 1@500.  예전 식은 매도로 읽어 실현손익 400 을 적었다.
+    const rows = (dir: unknown) => [
+      T({ id: 1, time: 1000, isBuyer: true, qty: '2', price: '100' }),
+      { id: 2, time: 2000, qty: '1', price: '500', commission: '0', commissionAsset: 'USDT',
+        ...(dir === undefined ? {} : { isBuyer: dir }) },
+    ];
+    for (const dir of [undefined, 'true', 'false', 1, 0, null, {}]) {
+      const r = readSpotTrades(rows(dir), 'BTC');
+      eq(r.unreadable, 1, `isBuyer=${JSON.stringify(dir) ?? String(dir)} 를 방향으로 읽었다`);
+      eq(r.trades.length, 0);
+    }
+    // 실제 boolean 이면 읽는다
+    const buy = readSpotTrades(rows(true), 'BTC');
+    eq(buy.unreadable, 0);
+    const basis = computeCostBasis(buy.trades);
+    eq(basis.qty, 3);
+    eq(basis.realizedPnl, 0, '매수를 매도로 읽어 실현손익을 지어냈다');
+  });
+
+  test('★ 수량·가격을 못 읽은 줄은 조용히 버려지지 않고 거부된다', () => {
+    for (const field of ['qty', 'price'] as const) {
+      for (const bad of [null, undefined, '', '  ', 'abc', {}, [], true, false, NaN, 0, '0', -1, '-1']) {
+        const r = readSpotTrades([T(), T({ id: 2, time: 2000, [field]: bad })], 'BTC');
+        eq(r.unreadable, 1, `${field}=${JSON.stringify(bad) ?? String(bad)} 를 읽었다고 적었다`);
+        eq(r.trades.length, 0, `${field} 를 못 읽은 줄을 버리고 나머지로 평균가를 냈다`);
+      }
+    }
+  });
+
+  test('수수료 0 은 정상이고, 못 읽은 수수료·음수는 거부한다', () => {
+    eq(readSpotTrades([T({ commission: '0' })], 'BTC').unreadable, 0, '수수료 0 을 막았다 — 면제 계정이 막힌다');
+    eq(readSpotTrades([T({ commission: 0 })], 'BTC').unreadable, 0);
+    for (const bad of [null, undefined, '', 'abc', {}, true, -1, '-0.5', NaN]) {
+      eq(readSpotTrades([T({ commission: bad })], 'BTC').unreadable, 1,
+        `commission=${JSON.stringify(bad) ?? String(bad)} 를 읽었다고 적었다`);
+    }
+  });
+
+  test('수수료 자산을 모르면 거부한다 — 그 수수료가 수량을 줄였는지 알 수 없다', () => {
+    for (const bad of [null, undefined, '', '   ', 7, {}, true]) {
+      eq(readSpotTrades([T({ commissionAsset: bad })], 'BTC').unreadable, 1,
+        `commissionAsset=${JSON.stringify(bad) ?? String(bad)} 인데 읽었다고 적었다`);
+    }
+    // 기초자산으로 낸 수수료는 받은 수량을 줄인다 — 대소문자가 갈리면 그 보정이 사라진다
+    const r = readSpotTrades([T({ qty: '2', price: '100', commission: '0.1', commissionAsset: 'btc' })], 'BTC');
+    eq(r.unreadable, 0);
+    eq(r.trades[0].commissionAsset, 'BTC', '소문자 자산명이 기초자산과 갈렸다');
+    eq(computeCostBasis(r.trades).qty, 1.9, '코인으로 낸 수수료가 보유에서 빠지지 않았다');
+  });
+
+  test('문자열 숫자를 받는다 — 거래소가 문자열로 준다', () => {
+    const r = readSpotTrades([T({ qty: ' 1.5 ', price: '200.25', time: '1500' })], 'BTC');
+    eq(r.unreadable, 0);
+    eq(r.trades[0].qty, 1.5);
+    eq(r.trades[0].price, 200.25);
+    eq(r.trades[0].time, 1500);
+  });
+
+  test('같은 밀리초의 분할 체결은 id 로 가른다 — 순서가 원가를 바꾼다', () => {
+    // 같은 ms 에 매수 1@100 과 매도 1@100. 매수가 먼저여야 원가가 맞는다.
+    const r = readSpotTrades([
+      T({ id: 9, time: 1000, isBuyer: false, qty: '1', price: '100' }),
+      T({ id: 8, time: 1000, isBuyer: true,  qty: '1', price: '100' }),
+    ], 'BTC');
+    eq(r.unreadable, 0);
+    eq(r.trades.map(t => t.isBuyer).join(','), 'true,false', 'id 순서를 쓰지 않았다');
+  });
+
+  test('id 를 못 읽으면 받은 순서를 유지한다 — 지어낸 순서를 넣지 않는다', () => {
+    const r = readSpotTrades([
+      T({ id: null, time: 1000, isBuyer: true,  qty: '1', price: '100' }),
+      T({ id: 'x',  time: 1000, isBuyer: false, qty: '1', price: '100' }),
+    ], 'BTC');
+    eq(r.unreadable, 0, 'id 는 원가 계산에 필요하지 않다 — 그것으로 거부하면 안 된다');
+    eq(r.trades.map(t => t.isBuyer).join(','), 'true,false');
+  });
+
+  test('객체가 아닌 줄도 센다', () => {
+    const r = readSpotTrades([T(), null, 7, 'x', undefined], 'BTC');
+    eq(r.unreadable, 4);
+    eq(r.total, 5);
+    eq(r.trades.length, 0);
   });
 }

@@ -286,13 +286,18 @@ export function runTradingHistoryTests() {
 
   const historySource = (data: unknown) => {
     const filters: [string, unknown][] = [];
+    let exactCount = false;
     const query: any = {
-      select: () => query,
+      select: (_columns: string, options?: { count?: string }) => {
+        exactCount = options?.count === 'exact';
+        return query;
+      },
       eq: (key: string, value: unknown) => { filters.push([key, value]); return query; },
       gte: () => query,
       order: () => query,
       limit: () => query,
-      then: (resolve: any, reject: any) => Promise.resolve({ data, error: null }).then(resolve, reject),
+      then: (resolve: any, reject: any) => Promise.resolve({ data, error: null,
+        count: exactCount && Array.isArray(data) ? data.length : null }).then(resolve, reject),
     };
     return { sb: { from: () => query }, filters };
   };

@@ -10,7 +10,7 @@
 // 대신 여기서는 **순서와 실패 시 상태**를 정해 준다. 그게 결합 전략에서
 // 가장 중요한 정보다.
 import { NextRequest, NextResponse } from 'next/server';
-import { readSpotHeld } from '@/lib/markets/wallets';
+import { readSpotHeld, readSpotTrades, spotTradesKnown } from '@/lib/markets/wallets';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/server';
 import {
   planCombined, checkHedgeHealth, estimateFundingCost,
@@ -85,6 +85,9 @@ export async function GET(req: NextRequest) {
   // "선물 없음 → 전량 숏"처럼 정반대 계획이 나온다.
   let spotQty: number | null = null;
   let spotAvgPrice: number | null = null;
+  /** 못 읽은 체결 줄 수. **목록을 못 읽었으면 `null`**(0 이 아니다) */
+  let spotTradesUnreadable: number | null = null;
+  let spotAvgPriceUnknownReason = '';
   /**
    * 현물 평가손익. **평균가나 현재가를 모르면 null이다.**
    *
@@ -120,18 +123,19 @@ export async function GET(req: NextRequest) {
         spotQty = readSpotHeld(balances, base).qty;
 
         const raw = await bn.getSpotTrades(apiKey, secret, symbol, 500, testnet);
-        const basis = computeCostBasis(
-          raw.map((t: any) => ({
-            time: Number(t.time) || 0,
-            isBuyer: !!t.isBuyer, qty: Number(t.qty), price: Number(t.price),
-            commission: Number(t.commission), commissionAsset: String(t.commissionAsset || ''),
-            baseAsset: base,
-          })).sort((a, b) => a.time - b.time),
-        );
-        spotAvgPrice = basis.avgPrice;
-        // **평가손익 판정을 여기서 새로 적지 않는다.** 정본이 이미 있고,
-        // 평균가나 현재가를 모르면 null을 돌려준다.
-        spotPnl = unrealizedPnl(basis, price);
+        // **정렬·칸 판정도 여기서 새로 적지 않는다.** `wallets.readSpotTrades`
+        // 가 정본이다 — 하나라도 못 읽으면 체결을 돌려주지 않으므로, 일부로
+        // 낸 평균 원가가 전체 평균 원가로 적히지 않는다.
+        const read = readSpotTrades(raw, base);
+        spotTradesUnreadable = read.unreadable;
+        spotAvgPriceUnknownReason = read.reason;
+        if (spotTradesKnown(read)) {
+          const basis = computeCostBasis(read.trades);
+          spotAvgPrice = basis.avgPrice;
+          // **평가손익 판정을 여기서 새로 적지 않는다.** 정본이 이미 있고,
+          // 평균가나 현재가를 모르면 null을 돌려준다.
+          spotPnl = unrealizedPnl(basis, price);
+        }
       } catch { /* null 유지 */ }
 
       try {
@@ -197,6 +201,8 @@ export async function GET(req: NextRequest) {
     ok: true,
     symbol, price,
     spotQty, spotAvgPrice, futuresQty, futuresPnlUsd, futuresMarginUsd,
+    spotTradesUnreadable,
+    spotAvgPriceUnknownReason: spotAvgPriceUnknownReason || null,
     /** 현물 평가손익 — 평균가·현재가 중 하나라도 모르면 null이다 */
     spotPnl,
     fundingPct, overheatScore,

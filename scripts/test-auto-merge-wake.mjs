@@ -165,6 +165,7 @@ function runPostMergeFixture(options={}) {
       {name:'auto-merge-gate',status:'completed',conclusion:'success'},
       {name:'verify',status:'completed',conclusion:o.failedCheck?'failure':'success'}]};
     else if(method==='GET'&&path.endsWith('/status'))data={statuses:[]};
+    else if(method==='GET'&&path==='/actions/runs')data={total_count:0,workflow_runs:[]};
     else if(method==='POST'&&u.pathname==='/graphql')data={data:{repository:{pullRequest:{
       reviewThreads:{nodes:[]},reviews:{totalCount:0}}}}};
     else if(method==='GET'&&/^\\/issues\\/\\d+\\/comments$/.test(path))data=[];

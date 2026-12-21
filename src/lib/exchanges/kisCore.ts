@@ -16,6 +16,8 @@
 // 아무것도 안 됐다. 거래소가 바뀌어도 같은 함정이 있다는 뜻이라, 아예
 // 응답 해석을 한 함수로 못 박는다.
 
+import { positionAmountOrNull } from '../engine/closeEvidence';
+
 export type KisEnv = 'PAPER' | 'LIVE';
 export type KisSide = 'BUY' | 'SELL';
 export type KisOrderType = 'MARKET' | 'LIMIT';
@@ -279,11 +281,13 @@ export function priceFrom(res: KisResult): number | null {
 export interface KisHolding {
   symbol: string;
   name: string;
-  quantity: number;
-  avgPrice: number;
-  currentPrice: number;
-  evalAmount: number;
-  pnl: number;
+  /** 보유 수량. **못 읽었으면 null — 0이 아니다** */
+  quantity: number | null;
+  avgPrice: number | null;
+  currentPrice: number | null;
+  evalAmount: number | null;
+  /** 평가손익. **못 읽었으면 null — 0(본전)이 아니다** */
+  pnl: number | null;
 }
 
 /**
@@ -298,7 +302,22 @@ export function holdingsFrom(res: KisResult): KisHolding[] | null {
   // '보유 없음'으로 읽으면 자산이 0으로 보인다.
   if (!rows) return null;
 
-  const num = (v: any) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+  // **못 읽은 칸은 null이다. 0이 아니다.**
+  //
+  // 예전에는 `Number.isFinite(n) ? n : 0` 이었다. 그 한 줄이 두 가지를
+  // 만들었다 (이 함수를 실제로 돌려 잰 값, main ee08802a):
+  //
+  //   hldg_qty 가 null · 없음 · '' · 'abc' → 수량 0 → 바로 아래
+  //     `quantity > 0` 필터가 **그 줄을 통째로 버렸다.** 응답에 있는
+  //     종목이 "보유 없음"이 됐다 — 바로 위에서 "배열이 아니면 빈 배열로
+  //     바꾸지 않는다"고 적어 둔 것과 같은 실수를 줄 단위로 한 것이다.
+  //   evlu_pfls_amt 가 null → 손익 0 → 화면에 **"본전"** 으로 적힌다.
+  //   evlu_amt · pchs_avg_pric 이 비면 평가금액·평단이 **0원**이 된다.
+  //
+  // 같은 파일의 `cashFrom` 은 이미 "없으면 null이다. 0으로 두면 '돈이
+  // 없다'가 되는데 그건 확인한 사실이 아니라 못 읽은 것이다" 라고 적고
+  // 그대로 하고 있었다 — 판단이 한 파일 안에서 갈려 있었다.
+  const num = (v: unknown): number | null => positionAmountOrNull(v);
   return rows
     .map((r: any) => ({
       symbol: String(r?.pdno || ''),
@@ -309,7 +328,9 @@ export function holdingsFrom(res: KisResult): KisHolding[] | null {
       evalAmount: num(r?.evlu_amt),
       pnl: num(r?.evlu_pfls_amt),
     }))
-    .filter(h => h.symbol && h.quantity > 0);
+    // **확인된 0주는 뺀다**(KIS는 당일 전량 매도한 종목도 한동안 0주로
+    // 남긴다). **못 읽은 수량은 빼지 않는다** — '있다 · 모른다'다.
+    .filter(h => h.symbol && (h.quantity == null || h.quantity > 0));
 }
 
 /**
