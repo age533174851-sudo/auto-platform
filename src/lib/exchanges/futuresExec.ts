@@ -1193,6 +1193,32 @@ export async function futuresSetTpsl(t: ExecTarget, input: TpslInput): Promise<T
     }
     const spec = await gf.getGateContractSpec(contract, t.testnet).catch(() => null);
 
+    // ── 규격 검사를 **지우기 전에** 한다 ──
+    //
+    // 예전에는 아래의 DELETE가 먼저였다. 잡이 도착했을 때 가격이 이미 새
+    // 손절 너머로 돌아가 있으면(LONG 본전 이동 직후 되밀림 등) 규격이
+    // "즉시 발동"으로 거부되는데, 그때 걸려 있던 정상 손절은 **이미 지워진
+    // 뒤**였다 — 새 것도 옛 것도 없는 무보호 포지션.
+    //
+    // 그래서 교체(replaceExisting)일 때는 요청된 것 중 **하나라도** 걸 수
+    // 없으면 아무것도 지우지도 보내지도 않는다. 기존 보호가 그대로 남고,
+    // 실패는 실패로 돌려준다. 교체가 아닐 때의 동작은 그대로다.
+    const tpSpec = hasTp
+      ? gp.gateTakeProfitSpec(input.positionSide, input.tpPrice, input.refPrice, spec) : null;
+    const slSpec = hasSl
+      ? gp.gateStopSpec(input.positionSide, input.slPrice, input.refPrice, spec) : null;
+
+    if (input.replaceExisting && ((tpSpec && !tpSpec.ok) || (slSpec && !slSpec.ok))) {
+      const keep = ' — 기존 손절·익절은 지우지 않고 그대로 둡니다';
+      return tpslOutcome(
+        // 보내지 않은 것은 성공이 아니다 — 규격이 맞았어도 ok: false.
+        tpSpec ? { ok: false, orderId: null,
+          message: tpSpec.ok ? '보내지 않음 (손절을 걸 수 없어 교체를 중단)' + keep : tpSpec.reason + keep } : null,
+        slSpec ? { ok: false, orderId: null,
+          message: slSpec.ok ? '보내지 않음 (익절을 걸 수 없어 교체를 중단)' + keep : slSpec.reason + keep } : null,
+      );
+    }
+
     if (input.replaceExisting) {
       // Gate의 조건부 주문은 전부 전량 청산형이다. 계약 단위로 지운다.
       try {
@@ -1205,8 +1231,8 @@ export async function futuresSetTpsl(t: ExecTarget, input: TpslInput): Promise<T
     let tp: TpslOutcome['tp'] = null;
     let sl: TpslOutcome['sl'] = null;
 
-    if (hasTp) {
-      const s = gp.gateTakeProfitSpec(input.positionSide, input.tpPrice, input.refPrice, spec);
+    if (tpSpec) {
+      const s = tpSpec;
       if (!s.ok) tp = { ok: false, orderId: null, message: s.reason };
       else {
         const r = await gf.placeStopGateFutures(t.key, t.secret, {
@@ -1217,8 +1243,8 @@ export async function futuresSetTpsl(t: ExecTarget, input: TpslInput): Promise<T
           message: s.note ? `${r.message} · ${s.note}` : r.message };
       }
     }
-    if (hasSl) {
-      const s = gp.gateStopSpec(input.positionSide, input.slPrice, input.refPrice, spec);
+    if (slSpec) {
+      const s = slSpec;
       if (!s.ok) sl = { ok: false, orderId: null, message: s.reason };
       else {
         const r = await gf.placeStopGateFutures(t.key, t.secret, {
