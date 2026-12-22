@@ -12,7 +12,7 @@ import { safeNumber, formatKRW, safePercent } from '@/lib/format';
 import { ASSETS } from '@/data/assets';
 import type { Asset } from '@/types';
 import {
-  loadAccount, placeOrder, resetAccount, calcMetrics,
+  loadAccount, placeOrder, resetAccount, calcMetrics, valuePaperHolding,
   type PaperAccount, type PaperOrder,
 } from '@/lib/paper/engine';
 // **이 화면의 장부는 정본이 아니다.** 브라우저에만 있고 통화도 체결 판정
@@ -62,11 +62,15 @@ export default function PaperTradingPage({
     return Array.isArray(src) ? src : [];
   }, [prices]);
 
+  // **평가는 받아 온 시세로만 한다.** 시세가 아직 안 왔을 때 `ASSETS`의
+  // 고정값으로 평가하면 언제 것인지 모르는 가격이 총자산으로 적힌다.
+  // 검색 목록(`sourceAssets`)은 고정값을 써도 되지만 평가는 아니다.
   const priceMap = useMemo(() => {
     const m = new Map<string, number>();
-    sourceAssets.forEach(a => m.set(a.id, safeNumber(a.p, 0)));
+    const live = Array.isArray(prices) ? prices : [];
+    live.forEach(a => m.set(a.id, safeNumber(a.p, 0)));
     return m;
-  }, [sourceAssets]);
+  }, [prices]);
 
   const priceLookup = useCallback((symbol: string) => {
     const p = priceMap.get(symbol);
@@ -99,8 +103,9 @@ export default function PaperTradingPage({
       notify('error', '이 장부에서는 청산할 수 없습니다', legacyLedgerNotice(LEDGER));
       return;
     }
-    const cur = priceLookup(p.symbol) ?? p.avgPrice;
-    if (cur <= 0) { notify('error', '청산 실패', '현재가를 알 수 없습니다'); return; }
+    // 평단으로 대신 청산하지 않는다 — 시세를 모르면 청산가도 모른다.
+    const cur = valuePaperHolding(p, priceLookup).price;
+    if (cur == null) { notify('error', '청산 실패', '현재가를 알 수 없습니다'); return; }
     const result = placeOrder(account, { symbol: p.symbol, name: p.name, side: 'sell', price: cur, qty: p.qty });
     if (result.ok && result.account) {
       setAccount(result.account);
@@ -237,16 +242,22 @@ export default function PaperTradingPage({
       <Card style={{ marginBottom: 10, padding:'14px 16px' }}>
         <div style={{ color: T.muted, fontSize: 10, marginBottom: 3 }}>총 자산 (현금 + 평가)</div>
         <div style={{ color: T.txt, fontSize: 26, fontWeight: 900, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums', marginBottom: 6 }}>
-          {formatKRW(metrics.totalEquity)}
+          {metrics.totalEquity == null ? '확인 불가' : formatKRW(metrics.totalEquity)}
         </div>
+        {metrics.pnl == null ? (
+          <div data-testid="paper-legacy-unpriced" style={{ color: T.muted, fontSize: 11 }}>
+            보유 {metrics.unpriced}종목의 시세를 받지 못해 총자산·손익을 계산하지 않았습니다 — 본전이라는 뜻이 아닙니다
+          </div>
+        ) : (
         <div style={{ display:'flex', gap: 10, alignItems:'center', fontSize: 13 }}>
           <span style={{ color: metrics.pnl >= 0 ? T.grn : T.red, fontWeight: 800 }}>
             {metrics.pnl >= 0 ? '▲' : '▼'} {formatKRW(Math.abs(metrics.pnl))}
           </span>
           <span style={{ color: metrics.pnl >= 0 ? T.grn : T.red, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
-            ({safePercent(metrics.pnlPct)})
+            ({metrics.pnlPct == null ? '—' : safePercent(metrics.pnlPct)})
           </span>
         </div>
+        )}
         <div style={{ display:'grid', gridTemplateColumns:'repeat(3, 1fr)', gap: 8, marginTop: 12,
           paddingTop: 12, borderTop:`1px solid ${T.border}` }}>
           <div>
@@ -258,14 +269,14 @@ export default function PaperTradingPage({
           <div>
             <div style={{ color: T.muted, fontSize: 9 }}>평가</div>
             <div style={{ color: T.txt, fontSize: 12, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums', fontWeight: 700 }}>
-              {formatKRW(metrics.positionValue)}
+              {metrics.positionValue == null ? '확인 불가' : formatKRW(metrics.positionValue)}
             </div>
           </div>
           <div>
             <div style={{ color: T.muted, fontSize: 9 }}>승률</div>
-            <div style={{ color: metrics.winRate >= 50 ? T.grn : T.red,
+            <div style={{ color: metrics.winRate == null ? T.muted : metrics.winRate >= 50 ? T.grn : T.red,
               fontSize: 12, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums', fontWeight: 700 }}>
-              {metrics.winRate.toFixed(1)}%
+              {metrics.winRate == null ? '—' : `${metrics.winRate.toFixed(1)}%`}
             </div>
           </div>
         </div>
@@ -367,10 +378,8 @@ export default function PaperTradingPage({
             보유 종목 ({holdings.length})
           </div>
           {holdings.map((p, i) => {
-            const cur = priceLookup(p.symbol) ?? p.avgPrice;
-            const value = cur * p.qty;
-            const pnl = (cur - p.avgPrice) * p.qty;
-            const pnlPct = p.avgPrice > 0 ? ((cur - p.avgPrice) / p.avgPrice) * 100 : 0;
+            // 상단 합계와 **같은 함수**로 평가한다. 시세를 모르면 평단으로 채우지 않는다.
+            const { value, pnl, pnlPct } = valuePaperHolding(p, priceLookup);
             return (
               <div key={p.symbol} style={{ padding:'10px 14px',
                 borderBottom: i < holdings.length - 1 ? `1px solid ${T.border}` : 'none',
@@ -384,11 +393,12 @@ export default function PaperTradingPage({
                 <div style={{ textAlign:'right', display:'flex', alignItems:'center', gap: 10 }}>
                   <div>
                     <div style={{ color: T.txt, fontSize: 12, fontWeight: 700, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
-                      {formatKRW(value)}
+                      {value == null ? '시세 없음' : formatKRW(value)}
                     </div>
-                    <div style={{ color: pnl >= 0 ? T.grn : T.red,
+                    <div style={{ color: pnl == null ? T.muted : pnl >= 0 ? T.grn : T.red,
                       fontSize: 10, fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums' }}>
-                      {pnl >= 0 ? '+' : ''}{formatKRW(pnl)} ({safePercent(pnlPct)})
+                      {pnl == null ? '손익 확인 불가'
+                        : <>{pnl >= 0 ? '+' : ''}{formatKRW(pnl)} ({pnlPct == null ? '—' : safePercent(pnlPct)})</>}
                     </div>
                   </div>
                   <button type="button" onClick={() => closeHolding(p)}

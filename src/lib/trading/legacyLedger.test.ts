@@ -6,7 +6,7 @@ import {
   LEGACY_LEDGERS, legacyLedgerInfo, isTradableLedger, legacyLedgerNotice,
   LEGACY_MIGRATION_POLICY,
 } from './legacyLedger';
-import { placeOrder, calcMetrics, type PaperAccount } from '../paper/engine';
+import { placeOrder, calcMetrics, valuePaperHolding, type PaperAccount } from '../paper/engine';
 
 export function runLegacyLedgerTests() {
   test('★ 옛 장부는 어느 것도 거래에 쓸 수 없다', () => {
@@ -96,5 +96,67 @@ export function runLegacyLedgerTests() {
     const realized = a.orders.reduce((t, o) => t + (o.realized ?? 0), 0);
     assert(Math.abs(realized - (a.cash - start)) < 1e-6,
       `실현손익 합계 ${realized} ≠ 현금 변화 ${a.cash - start}`);
+  });
+
+  // ── 시세를 모르는 보유를 평단으로 평가하지 않는다 ──
+  //
+  // 예전에는 현재가가 없으면 평단을 현재가로 썼다. 그러면 평가손익이
+  // 정확히 0이 되고, 화면에는 「총 자산 …원 · ▲ ₩0 (0.00%)」이 적힌다 —
+  // 모르는 손익을 「본전」으로 적은 것이다.
+  test('★ 옛 모의매매: 시세를 모르는 보유가 있으면 총자산·손익·평가를 적지 않는다', () => {
+    const b = placeOrder(fresh(), { symbol: 'X', side: 'buy', price: 10_000, qty: 10 });
+    assert(b.ok, b.error);
+    const m = calcMetrics(b.account!, () => null);
+    eq(m.totalEquity, null);
+    eq(m.positionValue, null);
+    eq(m.unrealized, null);
+    eq(m.pnl, null);
+    eq(m.pnlPct, null);
+    eq(m.unpriced, 1);
+  });
+
+  test('옛 모의매매: 한 종목만 시세를 몰라도 합계는 모른다 — 아는 것만 더하지 않는다', () => {
+    let a = fresh();
+    for (const s of ['X', 'Y']) {
+      const r = placeOrder(a, { symbol: s, side: 'buy', price: 1_000, qty: 10 });
+      assert(r.ok, r.error);
+      a = r.account!;
+    }
+    const m = calcMetrics(a, (s) => (s === 'X' ? 1_100 : null));
+    eq(m.totalEquity, null);
+    eq(m.pnl, null);
+    eq(m.unpriced, 1);
+  });
+
+  test('옛 모의매매: 시세를 다 알면 평가는 시세로 한다', () => {
+    const b = placeOrder(fresh(), { symbol: 'X', side: 'buy', price: 10_000, qty: 10 });
+    assert(b.ok, b.error);
+    const m = calcMetrics(b.account!, () => 11_000);
+    eq(m.positionValue, 110_000);
+    eq(m.unrealized, 10_000);
+    eq(m.unpriced, 0);
+    assert(m.totalEquity != null && Math.abs(m.totalEquity - (b.account!.cash + 110_000)) < 1e-6,
+      `총자산 ${m.totalEquity}`);
+  });
+
+  test('옛 모의매매: 보유 한 줄의 평가도 시세가 없으면 모른다', () => {
+    const p = { symbol: 'X', name: 'X', qty: 10, avgPrice: 10_000, openedAt: 0 };
+    const unknown = valuePaperHolding(p, () => null);
+    eq(unknown.price, null);
+    eq(unknown.value, null);
+    eq(unknown.pnl, null);
+    eq(unknown.pnlPct, null);
+    const known = valuePaperHolding(p, () => 9_000);
+    eq(known.value, 90_000);
+    eq(known.pnl, -10_000);
+    eq(known.pnlPct, -10);
+  });
+
+  test('옛 모의매매: 닫은 거래가 없으면 승률은 0%가 아니라 모른다', () => {
+    const m = calcMetrics(fresh(), () => null);
+    eq(m.winRate, null);
+    // 보유가 없으면 평가할 것도 없다 — 이건 모르는 게 아니라 0이다
+    eq(m.positionValue, 0);
+    eq(m.pnl, 0);
   });
 }
