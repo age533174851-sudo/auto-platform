@@ -1,3 +1,5 @@
+import { hasStopOrderId } from '../engine/stopLedger';
+
 // src/lib/risk/killClosePlan.ts
 //
 // **긴급 종료의 순서와 범위 — 하나의 순수 판정.**
@@ -351,7 +353,7 @@ export function planKillClose(i: KillClosePlanInput | null | undefined): KillClo
     const s = sym(o?.symbol);
     const id = String(o?.id ?? '').trim();
     if (!s || !closeSymbols.has(s)) continue;   // 다른 심볼 — 건드리지 않는다
-    if (!id) { unidentified += 1; continue; }   // 번호를 못 읽었다 — 남긴다
+    if (!hasStopOrderId(id)) { unidentified += 1; continue; }   // 번호를 못 읽었다 — 남긴다
     cancelIds.push(id);
   }
 
@@ -523,12 +525,23 @@ export function planKillCancelOnly(i: {
 
   // 열려 있는(또는 플랫이라고 말할 수 없는) 심볼
   const occupied = new Set<string>();
+  let unknownOccupied = 0;
   for (const r of (i.positions.rows ?? [])) {
     const s = sym(r?.symbol);
-    if (!s) continue;
     const amt = num(r?.amount);
     // **못 읽은 수량은 "비어 있다"가 아니다.** 점유로 센다.
-    if (amt == null || Math.abs(amt) > 0) occupied.add(s);
+    const open = amt == null || Math.abs(amt) > 0;
+    // ★ 심볼을 못 읽은 열린 줄은 **어느 심볼이든 될 수 있다.** 건너뛰면
+    //   그 포지션의 보호주문이 "포지션 없는 심볼의 대기 주문"으로 지워진다.
+    //   `planKillClose`가 같은 줄을 못 쓰는 대상으로 세는 것과 같은 판정이다.
+    if (!s) { if (open) unknownOccupied += 1; continue; }
+    if (open) occupied.add(s);
+  }
+  if (unknownOccupied > 0) {
+    return { code: 'BLOCKED_POSITIONS_UNREAD', cancelIds: [],
+      retainedProtective: 0, unidentifiedOrders: 0,
+      reason: `심볼을 읽지 못한 열린 포지션 ${unknownOccupied}줄이 있어 어느 심볼이`
+        + ' 비어 있는지 확인할 수 없습니다 — 보호주문을 지울 위험이 있어 취소하지 않습니다' };
   }
 
   const cancelIds: string[] = [];
@@ -539,7 +552,7 @@ export function planKillCancelOnly(i: {
     const id = String(o?.id ?? '').trim();
     if (!s) { unidentified += 1; continue; }
     if (occupied.has(s)) { retained += 1; continue; }   // 보호일 수 있다 — 남긴다
-    if (!id) { unidentified += 1; continue; }
+    if (!hasStopOrderId(id)) { unidentified += 1; continue; }
     cancelIds.push(id);
   }
 
