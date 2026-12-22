@@ -7,6 +7,7 @@ import {
   parseMode, capability, canChangeMode, gateOrder, toLegacyMode, fromLegacyMode,
   modeForDestination, notionalCapOf, modeNeedsConfirmation,
   LADDER, type OperatingMode, type ModeEvidence,
+  unresolvedOrdersOf, criticalMismatchesOf,
 } from './operatingMode';
 import { isProvenFill } from './holdingEvidence';
 
@@ -81,6 +82,51 @@ export function runOperatingModeTests() {
 
   test('상태 불일치를 남긴 채로 올라갈 수 없다', () => {
     eq(canChangeMode('TESTNET', 'SHADOW_LIVE', { ...CLEAN, criticalMismatches: 1 }).allowed, false);
+  });
+
+  // ── 못 센 것을 0건으로 읽지 않는다 ──
+  //
+  //   미확정 주문 수는 **승급을 막는 증거**다. 그 조회가 실패했을 때
+  //   0건으로 적으면, 막아야 할 상태에서 관문이 열린 것으로 보인다 —
+  //   "확인하지 못한 것은 통과가 아니다"가 깨지는 자리다.
+
+  test('★ 미확정 주문 수를 못 세었으면 올라갈 수 없다 — 0건이라는 뜻이 아니다', () => {
+    const r = canChangeMode('TESTNET', 'SHADOW_LIVE',
+      { ...CLEAN, unresolvedOrders: 0, unresolvedKnown: false });
+    eq(r.allowed, false, '★ 못 센 미확정 주문을 0건으로 읽어 관문이 열렸다');
+    assert(r.reasons.some(x => x.includes('확인하지 못')), r.reasons.join(', '));
+  });
+
+  test('★ 표본을 못 읽었으면 "표본 부족"이 아니라 "확인 못 함"이다', () => {
+    const r = canChangeMode('TESTNET', 'SHADOW_LIVE',
+      { ...CLEAN, completedTrades: 0, daysInMode: 0, samplesKnown: false });
+    eq(r.allowed, false);
+    assert(r.reasons.some(x => x.includes('확인하지 못')),
+      `못 읽은 것을 "부족"으로 적었다: ${r.reasons.join(', ')}`);
+  });
+
+  test('★ 실계좌 키 목록을 못 읽었으면 "등록 안 됨"이라고 적지 않는다', () => {
+    const r = canChangeMode('SHADOW_LIVE', 'LIVE_SMALL',
+      { ...CLEAN, hasLiveKey: false, liveKeyKnown: false });
+    eq(r.allowed, false, '막는 방향은 그대로다');
+    assert(r.reasons.some(x => x.includes('확인하지 못')),
+      `없다고 단정했다: ${r.reasons.join(', ')}`);
+    assert(!r.reasons.some(x => x === '실계좌 API 키가 등록돼 있지 않습니다'),
+      '못 읽은 것을 "등록돼 있지 않다"로 적었다');
+  });
+
+  test('플래그가 없거나 true면 기존 판정이 그대로다 (하위 호환)', () => {
+    eq(canChangeMode('TESTNET', 'SHADOW_LIVE', CLEAN).allowed, true);
+    eq(canChangeMode('TESTNET', 'SHADOW_LIVE', {
+      ...CLEAN, unresolvedKnown: true, samplesKnown: true, liveKeyKnown: true,
+    }).allowed, true);
+  });
+
+  test('★ 확인하지 못한 증거는 강등을 막지 않는다', () => {
+    const r = canChangeMode('LIVE_SMALL', 'TESTNET', {
+      ...CLEAN, unresolvedKnown: false, samplesKnown: false, liveKeyKnown: false,
+    });
+    eq(r.allowed, true, '★ 내려오는 길을 막으면 위험한 단계에 갇힌다');
   });
 
   test('실거래 잠금이 걸려 있으면 실전 단계로 못 간다', () => {
@@ -379,5 +425,65 @@ export function runOperatingModeTests() {
     const r = canChangeMode('TESTNET', 'SHADOW_LIVE', ev);
     eq(r.allowed, false);
     assert(r.reasons.some((x) => x.includes('미확정')), r.reasons.join(' / '));
+  });
+  // ── 못 읽은 증거를 0으로 세지 않는다 ──
+  //
+  // /api/autotrade/mode 는 미확정 주문 수 조회가 실패해도 `count ?? 0`
+  // 으로 0을 적었고, 거래소 대조가 닿지 않아도 심각 불일치를 0으로 둔 채
+  // 승급 판정(`next.allowed`)을 냈다. 확인하지 못한 것은 통과가 아니다.
+  console.log('[운영 모드 — 못 읽은 승급 증거]');
+
+  test('★ 미확정 주문 수를 못 읽었으면(null) 올라가지 못한다', () => {
+    const r = canChangeMode('TESTNET', 'SHADOW_LIVE', { ...CLEAN, unresolvedOrders: null });
+    eq(r.allowed, false, '미확정 주문 수를 모르는데 승급을 허용했다');
+    assert(r.reasons.some((x) => x.includes('미확정')), r.reasons.join(' / '));
+  });
+
+  test('★ 거래소 대조를 못 했으면(null) 실전 단계로 올라가지 못한다', () => {
+    const r = canChangeMode('SHADOW_LIVE', 'LIVE_SMALL', { ...CLEAN, criticalMismatches: null });
+    eq(r.allowed, false, '불일치를 확인하지 못했는데 실전 승급을 허용했다');
+    assert(r.reasons.some((x) => x.includes('대조')), r.reasons.join(' / '));
+  });
+
+  test('★ 못 읽은 증거가 있어도 하향은 막지 않는다', () => {
+    eq(canChangeMode('LIVE_SMALL', 'TESTNET',
+      { ...CLEAN, unresolvedOrders: null, criticalMismatches: null }).allowed, true);
+  });
+
+  test('★ 조회 오류가 있으면 count 가 0이어도 0이 아니다', () => {
+    eq(unresolvedOrdersOf({ count: 0, error: { message: 'timeout' } }), null);
+    eq(unresolvedOrdersOf({ count: null, error: null }), null, 'count 없는 응답을 0으로 읽었다');
+    eq(unresolvedOrdersOf(null), null);
+    eq(unresolvedOrdersOf({ count: -1, error: null }), null);
+    eq(unresolvedOrdersOf({ count: 1.5 as any, error: null }), null);
+    eq(unresolvedOrdersOf({ count: '3' as any, error: null }), null);
+  });
+
+  test('정상으로 읽은 미확정 수는 그대로다 (0 포함)', () => {
+    eq(unresolvedOrdersOf({ count: 0, error: null }), 0);
+    eq(unresolvedOrdersOf({ count: 4, error: null }), 4);
+  });
+
+  test('★ 대조가 닿지 않았거나 목록이 없으면 심각 불일치는 모름(null)이다', () => {
+    eq(criticalMismatchesOf({ reachable: false, verdict: null }), null);
+    eq(criticalMismatchesOf({ reachable: true, verdict: null }), null);
+    eq(criticalMismatchesOf({ reachable: true, verdict: { mismatches: 'x' as any } }), null);
+    eq(criticalMismatchesOf(null), null);
+  });
+
+  test('대조가 닿았으면 critical 만 센다 (0 포함)', () => {
+    eq(criticalMismatchesOf({ reachable: true, verdict: { mismatches: [] } }), 0);
+    eq(criticalMismatchesOf({ reachable: true, verdict: { mismatches: [
+      { severity: 'critical' }, { severity: 'warning' }, { severity: 'critical' },
+    ] } }), 2);
+  });
+
+  test('★ 깨끗하게 다 읽었으면 지금처럼 승급된다 (과잉 차단 없음)', () => {
+    const ev: ModeEvidence = {
+      ...CLEAN,
+      unresolvedOrders: unresolvedOrdersOf({ count: 0, error: null }),
+      criticalMismatches: criticalMismatchesOf({ reachable: true, verdict: { mismatches: [] } }),
+    };
+    eq(canChangeMode('TESTNET', 'SHADOW_LIVE', ev).allowed, true);
   });
 }
