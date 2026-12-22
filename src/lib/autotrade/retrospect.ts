@@ -17,7 +17,11 @@ export interface RetroWarning {
 export interface RetroResult {
   totalTrades: number;
   wins: number;
-  winRate: number;
+  /**
+   * 승률(%). **거래가 0건이면 null** — 0%는 "전부 졌다"는 뜻이다.
+   * avgPnl과 같은 규칙이다 (#698에서 평균 손익만 고쳐졌다).
+   */
+  winRate: number | null;
   avgWin: number;
   avgLoss: number;
   /**
@@ -47,7 +51,7 @@ export function analyzeTrades(closed: ClosedTrade[]): RetroResult {
   const trades = [...closed].filter(t => Number.isFinite(t.realized)).sort((a, b) => a.ts - b.ts);
   const wins = trades.filter(t => t.realized > 0);
   const losses = trades.filter(t => t.realized <= 0);
-  const winRate = trades.length ? (wins.length / trades.length) * 100 : 0;
+  const winRate = trades.length ? (wins.length / trades.length) * 100 : null;
   const avgWin = wins.length ? wins.reduce((s, t) => s + t.realized, 0) / wins.length : 0;
   const avgLoss = losses.length ? losses.reduce((s, t) => s + t.realized, 0) / losses.length : 0;
   const avgPnl = trades.length ? trades.reduce((s, t) => s + t.realized, 0) / trades.length : null;
@@ -110,7 +114,7 @@ export function analyzeTrades(closed: ClosedTrade[]): RetroResult {
   if (maxDay >= 8) warnings.push({ severity: 'low', title: '과매매 경향',
     detail: '하루에 너무 많이 매매하면 수수료·감정 매매가 늘어요. 매매 횟수를 정해두세요.', stat: `하루 최다 ${maxDay}회 매매` });
 
-  if (winRate >= 55) strengths.push(`전체 승률 ${winRate.toFixed(0)}% — 안정적입니다`);
+  if (winRate != null && winRate >= 55) strengths.push(`전체 승률 ${winRate.toFixed(0)}% — 안정적입니다`);
 
   return { totalTrades: trades.length, wins: wins.length, winRate, avgWin, avgLoss, avgPnl, warnings, strengths };
 }

@@ -54,7 +54,8 @@ export default function TradeRetrospect({ currency = 'KRW' }: { currency?: strin
         </div>
         <div style={{ flex: 1, background: T.alt, borderRadius: 10, padding: '10px 12px' }}>
           <div style={{ color: T.muted, fontSize: 10 }}>승률</div>
-          <div style={{ color: result.winRate >= 50 ? T.grn : T.red, fontSize: 16, fontWeight: 800 }}>{result.winRate.toFixed(0)}%</div>
+          {/* 거래 0건의 승률은 모름이다 — 0%(빨강)로 적으면 "전부 졌다"로 읽힌다 */}
+          <div style={{ color: result.winRate == null ? T.muted : result.winRate >= 50 ? T.grn : T.red, fontSize: 16, fontWeight: 800 }}>{result.winRate == null ? '—' : `${result.winRate.toFixed(0)}%`}</div>
         </div>
         <div style={{ flex: 1, background: T.alt, borderRadius: 10, padding: '10px 12px' }}>
           <div style={{ color: T.muted, fontSize: 10 }}>평균 손익</div>
