@@ -55,8 +55,8 @@ const callArgsOf = (src, fn) => {
 
 // ── 판정 정본을 **실제로 불러서** 확인한다 ──
 //
-// `killClosePlan`은 의존이 없다(순수 판정). 그래서 한 파일만 컴파일해서
-// 불러 볼 수 있다. 소스 패턴만 보는 검사는 "그렇게 적혀 있다"까지만 말한다.
+// `killClosePlan`과 주문 번호 판정 정본을 함께 격리 컴파일한다.
+// 두 모듈 모두 순수 판정이다. 소스 패턴만 보는 검사는 "그렇게 적혀 있다"까지만 말한다.
 let mod = null;
 {
   const src = read(PLAN);
@@ -67,6 +67,9 @@ let mod = null;
     const dest = join(dir, PLAN);
     mkdirSync(dirname(dest), { recursive: true });
     writeFileSync(dest, src);
+    const ledger = join(dir, 'src/lib/engine/stopLedger.ts');
+    mkdirSync(dirname(ledger), { recursive: true });
+    writeFileSync(ledger, readFileSync('src/lib/engine/stopLedger.ts', 'utf8'));
     const tsc = join(process.cwd(), 'node_modules', 'typescript', 'bin', 'tsc');
     if (!existsSync(tsc)) err(`TypeScript가 없습니다 (${tsc}) — 먼저 npm ci`);
     else {

@@ -57,7 +57,7 @@ const M = [
   ['KC-6  취소 범위를 계좌 전체로 (다른 심볼까지)', P.plan,
     s => s.replace('    if (!s || !closeSymbols.has(s)) continue;', '    if (!s) continue;')],
   ['KC-7  번호를 못 읽은 주문도 취소', P.plan,
-    s => s.replace('    if (!id) { unidentified += 1; continue; }', '    if (!id) { cancelIds.push(id); continue; }')],
+    s => s.replace('    if (!hasStopOrderId(id)) { unidentified += 1; continue; }', '    if (!hasStopOrderId(id)) { cancelIds.push(id); continue; }')],
   ['KC-8  side를 무시하고 부호만 본다 (SHORT가 LONG이 된다)', P.plan,
     s => s.replace("    const declared = r?.side === 'LONG' || r?.side === 'SHORT' ? r.side : null;",
       '    const declared = null as any;')],
