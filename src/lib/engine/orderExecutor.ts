@@ -530,6 +530,40 @@ export function canAdoptIntent(
   return { ok: true, reason: '커밋된 의도를 이어받습니다' };
 }
 
+/**
+ * 바이낸스 보호주문 접수 응답의 번호 — **번호 체계를 섞지 않는다** (#1089).
+ *
+ * 일반 경로는 `orderId`, Algo 경로는 `algoId`만 준다. 예전에는
+ * `String(r.orderId)`로 읽어 Algo 접수가 문자열 `"undefined"`가 됐다.
+ * 숫자·숫자 글자가 아니면 번호가 아니다.
+ */
+export function binanceProtectiveIds(r: any): { orderId: string | null; algoId: string | null } {
+  const id = (v: unknown): string | null => {
+    if (typeof v === 'number') return Number.isSafeInteger(v) && v > 0 ? String(v) : null;
+    if (typeof v === 'string') return /^[1-9]\d*$/.test(v.trim()) ? v.trim() : null;
+    return null;
+  };
+  return { orderId: id(r?.orderId), algoId: id(r?.algoId) };
+}
+
+/**
+ * `/fapi/v1/openAlgoOrders` 한 줄을 손절 되읽기(`verifyStopAttached`)가 읽는
+ * 모양으로 옮긴다. Algo 행은 종류를 `orderType`, 번호를 `algoId`로 준다.
+ * 값을 지어내지 않는다 — 없는 칸은 없는 채로 넘겨 판정이 건너뛰게 한다.
+ */
+export function algoRowAsOpenOrder(o: any): Record<string, unknown> {
+  return {
+    symbol: o?.symbol ?? null,
+    side: o?.side ?? null,
+    type: o?.orderType ?? o?.type ?? null,
+    triggerPrice: o?.triggerPrice ?? null,
+    stopPrice: o?.stopPrice ?? null,
+    orderId: o?.algoId ?? null,
+    reduceOnly: o?.reduceOnly ?? null,
+    closePosition: o?.closePosition ?? null,
+  };
+}
+
 export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteResult> {
   const { clientOrderId, plan, exchange, mode, apiKey, apiSecret } = args;
   const testnet = mode !== 'LIVE';
@@ -1130,6 +1164,11 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
 
       // ── 7) 손절·익절 부착 ──
       let slId: string | undefined, tpId: string | undefined;
+      // Algo 엔드포인트로 접수된 손절의 번호. **`slId`와 섞지 않는다** —
+      // `algoId`는 `/fapi/v1/algoOrder`로만 취소되는 다른 번호 체계다.
+      let slAlgoId: string | undefined;
+      // 거래소가 손절을 **접수했는가.** 번호 체계와 무관하다 (#1089).
+      let slAccepted = false;
       const closeSide: 'BUY' | 'SELL' = side === 'BUY' ? 'SELL' : 'BUY';
       let slError = '';
 
@@ -1172,8 +1211,15 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
           // 추정 수량으로 reduceOnly 주문을 보내지 않는다.
           fallbackQuantity: protQty(fill.filledQty) ?? null,
         }, testnet);
-        if ((sl as any)?.success) slId = String((sl as any).orderId);
-        else {
+        if ((sl as any)?.success) {
+          // **`String(undefined)`를 번호로 쓰지 않는다** (#1089). Algo 경로는
+          // `orderId` 없이 `algoId`만 준다 — 예전에는 문자열 "undefined"가
+          // 장부에 적혔다.
+          const ids = binanceProtectiveIds(sl);
+          slAccepted = true;
+          slId = ids.orderId ?? undefined;
+          slAlgoId = ids.algoId ?? undefined;
+        } else {
           slError = String((sl as any)?.message || '원인 불명');
           // 이 환경이 조건부 주문을 아예 안 받는 경우다. 사용자가
           // 고칠 것이 **여기에는 없다** — 무엇을 해야 하는지까지 적는다.
@@ -1235,7 +1281,7 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
       // 포지션을 시장가로 닫으면 수수료와 슬리피지를 확정 손실로 물면서
       // 아무것도 얻지 못한다. 그래서 결과가 셋이다 — 있음/없음/확인 불가.
       let stopCheckNote = '';
-      if (!args.reduceOnly && args.stopLoss && slId) {
+      if (!args.reduceOnly && args.stopLoss && slAccepted) {
         const { verifyStopAttached, shouldUnwind } = await import('./stopVerify');
         let openOrders: any[] | null = null;
         try {
@@ -1245,12 +1291,29 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
           openOrders = oo?.success && Array.isArray(oo.orders) ? oo.orders : null;
         } catch { openOrders = null; }
 
+        // ── 일반 번호가 없으면 **Algo 주문장도 읽는다** (#1089) ──
+        //
+        //   Algo로 접수된 조건부 주문은 `/fapi/v1/openOrders`에 **없다.**
+        //   그 목록만 보고 "손절 없음"으로 판정하면 걸려 있는 손절을
+        //   두고 진입을 청산한다. 못 읽으면 전체를 '확인 불가'로 둔다 —
+        //   일반 목록만 읽힌 것을 '다 읽었다'로 치지 않는다.
+        if (openOrders && !slId) {
+          let algoRows: any[] | null = null;
+          try {
+            const ao: any = await bf.getFuturesOpenAlgoOrders(apiKey, apiSecret, testnet, plan.symbol);
+            algoRows = ao?.success && Array.isArray(ao.orders) ? ao.orders : null;
+          } catch { algoRows = null; }
+          openOrders = algoRows ? [...openOrders, ...algoRows.map(algoRowAsOpenOrder)] : null;
+        }
+
         const check = verifyStopAttached(openOrders, {
           symbol: plan.symbol, side: closeSide, stopPrice: args.stopLoss,
         });
         if (shouldUnwind(check)) {
           // 아래 8)의 되돌리기 경로를 그대로 탄다. 판정을 두 곳에 적지 않는다.
           slId = undefined;
+          slAlgoId = undefined;
+          slAccepted = false;
           slError = check.reason;
           // 방금 적은 sl_order_id를 지운다. 남겨 두면 나중에 대조할 때
           // 있지도 않은 주문을 "손절 걸림"으로 읽는다.
@@ -1277,7 +1340,7 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
       // 수동(OPTIONAL)은 **유지한다.** 사람이 화면 앞에 있고, 손절 없이
       // 들고 가겠다는 것도 그 사람의 선택이다. 다만 요청한 손절이 안
       // 걸렸다는 사실은 크게 알린다 — 모르고 넘어가면 안 된다.
-      if (args.stopLoss && !slId && policy !== 'REQUIRED') {
+      if (args.stopLoss && !slAccepted && policy !== 'REQUIRED') {
         const warn = `⚠ 진입은 체결됐지만 요청한 손절이 등록되지 않았습니다`
           + (slError ? ` (${slError})` : '')
           + '. **지금 보호되지 않은 포지션입니다** — 거래소에서 직접 손절을 걸거나 포지션을 닫으세요.';
@@ -1290,7 +1353,7 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
         };
       }
 
-      if (args.stopLoss && !slId) {
+      if (args.stopLoss && !slAccepted) {
         let closed = false, closeErr = '';
         // reduceOnly 수량은 origQty(res.qty)가 아니라 체결 사실을 우선한다.
         // 필터를 알고 있으면 LOT_SIZE+MARKET_LOT_SIZE 격자에 내리고,
@@ -1466,7 +1529,11 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
         remainingQty: closeCheck.remaining,
         // 손절이 걸렸는지 **확인하지 못했으면** 그 사실을 메시지에 남긴다.
         // 조용히 지나가면 "접수됨"만 보이고, 사용자는 손절이 확인된 줄 안다.
-        message: `주문 접수 (${plan.leverage}배 · ${plan.quantity})${exitNote}${stopCheckNote}${closeCheck.note}`,
+        message: `주문 접수 (${plan.leverage}배 · ${plan.quantity})${exitNote}`
+          // 장부 `sl_order_id`는 일반 주문 번호 칸이라 비워 둔다. 대신 어디에
+          // 걸렸는지는 여기 남긴다 — 비어 있는 칸만 보고 "손절 없음"으로 읽지 않게.
+          + (slAlgoId && !slId ? ` · 손절은 Algo 주문 ${slAlgoId}로 걸림 (일반 주문 번호 없음)` : '')
+          + `${stopCheckNote}${closeCheck.note}`,
       };
     }
 

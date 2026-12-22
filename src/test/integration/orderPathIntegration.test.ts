@@ -14,7 +14,7 @@
 // 가짜로 바꾼 것은 두 경계뿐이다: `fetch` 한 겹과 Supabase 한 겹.
 // 그래서 "검사기만 RED"였던 자리가 이제 시험으로 덮인다.
 import { test, eq, assert } from '../harness';
-import { FakeVenue, FakeDb, withCryptoEnv } from './venueHarness';
+import { FakeVenue, FakeDb, withCryptoEnv, type VenueReply } from './venueHarness';
 // ── **정적 상대 경로로 가져온다** ──
 //
 //   동적 `await import('@/…')`만 쓰면 tsc가 그 파일을 **컴파일 대상에
@@ -2397,6 +2397,80 @@ export async function runPrecisionIntegrationTests() {
         && c.params.reduceOnly === 'true');
       eq(close.length, 1, '손절 실패 후 reduceOnly 청산이 전송되지 않았다');
       eq(close[0].params.quantity, '0.003');
+    });
+  }
+
+  // ══════════ ②-c4 Algo 엔드포인트로 접수된 손절을 되읽기가 본다 (#1089) ══════════
+  //
+  //   두 모양 다 -4120이면 `placeFuturesTPSL`이 `/fapi/v1/algoOrder`로
+  //   세 번째 시도를 하고, 응답은 `orderId` 없이 `algoId`만 준다. 예전에는
+  //     · `String(undefined)` → 장부에 문자열 "undefined"가 적혔고
+  //     · 7-b 되읽기는 `/fapi/v1/openOrders`만 읽어 그 손절을 못 봤다
+  //   그래서 **걸려 있는 손절을 "없음"으로 판정해** REQUIRED는 진입을
+  //   시장가로 즉시 청산했고(algo 손절은 고아로 남음), OPTIONAL은 보호된
+  //   포지션에 "보호되지 않은 포지션"을 띄웠다.
+  {
+    const algoVenue = (SYM: string, algoRead: VenueReply) => venueFor(SYM, [
+      { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001' },
+      { filterType: 'MARKET_LOT_SIZE', stepSize: '0', minQty: '0' },
+      { filterType: 'PRICE_FILTER', tickSize: '0.10' },
+    ])
+      .onParams(BN_ORDER, 'POST', { type: 'STOP_MARKET' },
+        { status: 400, json: { code: -4120, msg: 'Order type not supported for this endpoint. Please use the Algo Order API endpoints instead.' } })
+      .onParams(BN_ORDER, 'POST', { type: 'MARKET', reduceOnly: 'true' },
+        { json: bnOrder({ symbol: SYM, status: 'FILLED', executedQty: '0.003', avgPrice: '60000' }) })
+      .on(BN_ORDER, { json: bnOrder({ symbol: SYM, status: 'FILLED',
+        executedQty: '0.003', origQty: '0.003', avgPrice: '60000' }) }, 'POST')
+      .on('/fapi/v1/algoOrder', { json: { algoId: 880001, clientAlgoId: 'x', algoType: 'CONDITIONAL',
+        orderType: 'STOP_MARKET', symbol: SYM, side: 'SELL', triggerPrice: '59000', algoStatus: 'NEW' } }, 'POST')
+      .on('/fapi/v1/openAlgoOrders', algoRead, 'GET')
+      .on('/fapi/v1/openOrders', { json: [] }, 'GET');
+    const algoRow = (SYM: string) => ({ algoId: 880001, algoType: 'CONDITIONAL', orderType: 'STOP_MARKET',
+      symbol: SYM, side: 'SELL', triggerPrice: '59000', closePosition: true, algoStatus: 'NEW' });
+    const slWrites = (db: FakeDb) => db.writes
+      .filter(w => w.patch && Object.prototype.hasOwnProperty.call(w.patch, 'sl_order_id'))
+      .map(w => w.patch.sl_order_id);
+    const run = (SYM: string, policy: string, algoRead: VenueReply) => {
+      const db = new FakeDb();
+      const venue = algoVenue(SYM, algoRead);
+      return scenario(venue, () => exec(db, {
+        plan: plan({ symbol: SYM, quantity: 0.003, liquidationPrice: 58000, liquidationDistancePct: 3 }),
+        stopLoss: 59000, stopPolicy: 'FIXED_STOP', protectionPolicy: policy,
+      })).then(r => ({ r, db, venue }));
+    };
+
+    const req = await run('ALGOAUSDT', 'REQUIRED', { json: [algoRow('ALGOAUSDT')] });
+    const opt = await run('ALGOBUSDT', 'OPTIONAL', { json: [algoRow('ALGOBUSDT')] });
+    const unread = await run('ALGOCUSDT', 'REQUIRED', { status: 500, json: { code: -1001, msg: 'down' } });
+    const gone = await run('ALGODUSDT', 'REQUIRED', { json: [] });
+
+    test('★ #1089 REQUIRED: Algo로 걸린 손절이 보이면 진입을 청산하지 않는다', () => {
+      assert(!(req.r instanceof Error), String((req.r as any)?.message));
+      const close = req.venue.orderSends().filter(c => c.params.type === 'MARKET' && c.params.reduceOnly === 'true');
+      eq(close.length, 0, `걸려 있는 Algo 손절을 못 보고 진입을 청산했다: ${(req.r as any).message}`);
+      eq((req.r as any).ok, true, String((req.r as any).message));
+      assert(req.venue.countOf('/fapi/v1/openAlgoOrders', 'GET') >= 1, 'Algo 주문장을 읽지 않았다');
+    });
+    test('★ #1089 OPTIONAL: Algo 손절이 걸린 포지션에 "보호되지 않음"을 띄우지 않는다', () => {
+      assert(!(opt.r instanceof Error), String((opt.r as any)?.message));
+      assert((opt.r as any).unprotected !== true, `거짓 미보호 경고: ${(opt.r as any).message}`);
+    });
+    test('★ #1089 장부에 문자열 "undefined"를 손절 번호로 적지 않는다', () => {
+      for (const s of [req, opt, unread, gone]) {
+        for (const v of slWrites(s.db)) assert(v !== 'undefined', `sl_order_id="undefined"가 적혔다 (${slWrites(s.db).join(',')})`);
+      }
+    });
+    test('★ #1089 Algo 주문장을 못 읽으면 "없음"이 아니다 — 청산하지 않는다', () => {
+      assert(!(unread.r instanceof Error), String((unread.r as any)?.message));
+      const close = unread.venue.orderSends().filter(c => c.params.type === 'MARKET' && c.params.reduceOnly === 'true');
+      eq(close.length, 0, '조회 실패를 손절 없음으로 읽고 청산했다');
+      assert(/확인하지 못/.test(String((unread.r as any).message)), `확인 불가 사실이 메시지에 없다: ${(unread.r as any).message}`);
+    });
+    test('★ #1089 Algo 주문장을 읽었는데 손절이 없으면 REQUIRED는 그대로 되돌린다', () => {
+      assert(!(gone.r instanceof Error), String((gone.r as any)?.message));
+      const close = gone.venue.orderSends().filter(c => c.params.type === 'MARKET' && c.params.reduceOnly === 'true');
+      eq(close.length, 1, '확인된 손절 없음인데 되돌리지 않았다');
+      eq((gone.r as any).ok, false);
     });
   }
 
