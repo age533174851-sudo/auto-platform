@@ -5,6 +5,7 @@ import { T } from '@/lib/constants';
 import { Store, Zap, Rocket, TrendingUp, Gem, Ban, Check } from 'lucide-react';
 import { assignPortfolio, TIMEFRAMES, type Timeframe } from '@/lib/autotrade/strategyMarket';
 import { notifyInfo } from '@/lib/notify/center';
+import { fetchFearGreedValue } from '@/lib/ui/fearGreed';
 
 const TF_ICON: Record<string, any> = { Zap, Rocket, TrendingUp, Gem, Ban };
 
@@ -21,12 +22,12 @@ function demoPrices(symbol: string): number[] {
 }
 
 export default function StrategyMarketPanel({ symbols = ['BTC', 'ETH', 'SOL', 'DOGE'] }: { symbols?: string[] }) {
-  const [fg, setFg] = useState<number>(50);
+  const [fg, setFg] = useState<number | null>(null);
   const [enabled, setEnabled] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     let alive = true;
-    (async () => { try { const r = await fetch('/api/feargreed', { cache: 'no-store' }); const d = await r.json(); if (alive) setFg(d?.crypto?.value ?? d?.value ?? 50); } catch {} })();
+    (async () => { const v = await fetchFearGreedValue(); if (alive) setFg(v); })();
     return () => { alive = false; };
   }, []);
 

@@ -17,11 +17,13 @@ export interface MemberOpinion {
   score: number;        // 0~100 확신도
   weight: number;       // 위원회 내 가중치
   rationale: string;    // 판단 근거 (설명 가능성)
+  /** 입력을 읽지 못해 투표하지 않았다 — 가중치 0. 「보유」가 아니다 */
+  abstained?: boolean;
 }
 
 export interface CommitteeInput {
   prices: number[];         // 최근 종가
-  fearGreed?: number;       // 0~100
+  fearGreed?: number | null; // 0~100. 모르면 비운다 — 50 으로 채우지 않는다
   strategyScore?: number;   // 대표 전략 점수 0~100
   macroBias?: number;       // -100~100 (거시 우호도, 옵션)
 }
@@ -58,7 +60,14 @@ function quantAI(input: CommitteeInput): MemberOpinion {
 
 // ── 시장심리 AI: Fear & Greed (역발상) ──
 function sentimentAI(input: CommitteeInput): MemberOpinion {
-  const fg = input.fearGreed ?? 50;
+  const fg = input.fearGreed;
+  // 지수를 모르면 **기권**한다. 예전에는 `?? 50`으로 채워 「중립(F&G 50) —
+  // 관망」을 관측한 근거처럼 적고 보유 한 표(20%)로 셌다. 0 과 100 은 실제 값이다.
+  if (typeof fg !== 'number' || !Number.isFinite(fg) || fg < 0 || fg > 100) {
+    return { id: 'sentiment', name: '시장심리 AI', role: '뉴스·심리·F&G', icon: 'Users', color: '#EC4899',
+      vote: 'hold', score: 0, weight: 0, abstained: true,
+      rationale: '공포·탐욕 지수를 읽지 못했습니다 — 이번 결정에 투표하지 않았습니다 (중립이라는 뜻이 아닙니다)' };
+  }
   // 역발상: 극단적 공포=매수 기회, 극단적 탐욕=경계
   let bias = 0, rationale = '';
   if (fg <= 25) { bias = 55; rationale = `극단적 공포(F&G ${fg}) — 역발상 매수 기회`; }
@@ -127,7 +136,8 @@ export function convene(input: CommitteeInput): CommitteeResult {
   // 합의 강도: 최다 의견 비중 (높을수록 의견 일치)
   const consensusStrength = Math.max(buyPct, holdPct, sellPct);
   const decLabel = decision === 'buy' ? '매수' : decision === 'sell' ? '매도' : '보유';
-  const summary = `위원회 ${decLabel} 우세 (매수 ${buyPct}% · 보유 ${holdPct}% · 매도 ${sellPct}%), 합의 강도 ${consensusStrength}%`;
+  const abstainedNote = members.some(m => m.abstained) ? ' · 시장심리 미확인(기권)' : '';
+  const summary = `위원회 ${decLabel} 우세 (매수 ${buyPct}% · 보유 ${holdPct}% · 매도 ${sellPct}%), 합의 강도 ${consensusStrength}%${abstainedNote}`;
 
   return { members, buyPct, holdPct, sellPct, decision, consensusStrength, finalBias, summary };
 }

@@ -8,6 +8,7 @@ import { PieChart, TrendingUp, TrendingDown, ArrowRight, AlertTriangle } from 'l
 import { computeAllocation, planRebalance } from '@/lib/autotrade/allocation';
 import { convene } from '@/lib/autotrade/committee';
 import { useSymbolCloses } from './hooks/useSymbolCloses';
+import { fetchFearGreedValue } from '@/lib/ui/fearGreed';
 
 // 이 카드는 **실제 봉으로만** 판단한다
 // ───────────────────────────────────
@@ -22,7 +23,7 @@ import { useSymbolCloses } from './hooks/useSymbolCloses';
 
 export default function AllocationPanel({ currency = 'KRW', strategyScore }: { currency?: string; strategyScore?: number }) {
   const [totalAsset, setTotalAsset] = useState(100000000);
-  const [fg, setFg] = useState<number>(50);
+  const [fg, setFg] = useState<number | null>(null);
   const [crashRisk, setCrashRisk] = useState(false);
   // 현재 배분 (사용자 실제 상태 가정 — 기본 기준값)
   const current = { long: 60, short: 30, cash: 10 };
@@ -30,8 +31,7 @@ export default function AllocationPanel({ currency = 'KRW', strategyScore }: { c
   useEffect(() => {
     let alive = true;
     (async () => {
-      try { const r = await fetch('/api/feargreed', { cache: 'no-store' }); const d = await r.json(); if (alive) setFg(d?.crypto?.value ?? d?.value ?? 50); }
-      catch { }
+      const v = await fetchFearGreedValue(); if (alive) setFg(v);
     })();
     return () => { alive = false; };
   }, []);

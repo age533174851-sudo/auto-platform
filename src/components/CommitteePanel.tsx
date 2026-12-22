@@ -5,6 +5,7 @@ import { T } from '@/lib/constants';
 import { Gavel, LineChart, Users, Globe, Building2, ShieldAlert, ChevronDown, ChevronUp } from 'lucide-react';
 import { convene, type CommitteeResult, type MemberOpinion } from '@/lib/autotrade/committee';
 import { useSymbolCloses } from './hooks/useSymbolCloses';
+import { fetchFearGreedValue } from '@/lib/ui/fearGreed';
 
 // 이 카드는 **실제 봉으로만** 토론한다
 // ───────────────────────────────────
@@ -28,8 +29,7 @@ export default function CommitteePanel({ symbols = ['BTC', 'ETH', 'SOL'], strate
   useEffect(() => {
     let alive = true;
     (async () => {
-      try { const r = await fetch('/api/feargreed', { cache: 'no-store' }); const d = await r.json(); if (alive) setFg(d?.crypto?.value ?? d?.value ?? 50); }
-      catch { if (alive) setFg(50); }
+      const v = await fetchFearGreedValue(); if (alive) setFg(v);
     })();
     return () => { alive = false; };
   }, []);
@@ -39,7 +39,7 @@ export default function CommitteePanel({ symbols = ['BTC', 'ETH', 'SOL'], strate
   // 「중립」 이라는 멀쩡한 의견을 내놓는다.
   const { closes: prices, reason: priceReason } = useSymbolCloses(sel);
   const result: CommitteeResult | null = useMemo(
-    () => (prices ? convene({ prices, fearGreed: fg ?? 50, strategyScore }) : null),
+    () => (prices ? convene({ prices, fearGreed: fg, strategyScore }) : null),
     [prices, fg, strategyScore]);
   const dm = result ? voteMeta[result.decision] : null;
 
@@ -113,7 +113,8 @@ export default function CommitteePanel({ symbols = ['BTC', 'ETH', 'SOL'], strate
         <div style={{ color: T.muted, fontSize: 11, fontWeight: 700, marginBottom: 8 }}>위원별 의견</div>
         {result.members.map(m => {
           const Icon = ICONS[m.icon] || LineChart;
-          const vm = voteMeta[m.vote];
+          // 기권(입력 미확인)은 「보유」가 아니다 — 같은 색·같은 글자로 그리지 않는다
+          const vm = m.abstained ? { label: '미확인', color: T.muted } : voteMeta[m.vote];
           const open = expanded === m.id;
           return (
             <div key={m.id} style={{ background: T.card, borderRadius: 11, marginBottom: 6, overflow: 'hidden' }}>
@@ -126,7 +127,7 @@ export default function CommitteePanel({ symbols = ['BTC', 'ETH', 'SOL'], strate
                   <div style={{ color: T.txt, fontSize: 12.5, fontWeight: 700 }}>{m.name}</div>
                   <div style={{ color: T.muted, fontSize: 10 }}>{m.role}</div>
                 </div>
-                <span style={{ background: vm.color + '20', color: vm.color, fontSize: 11, fontWeight: 800, padding: '3px 9px', borderRadius: 6, flexShrink: 0 }}>{vm.label} {m.score}</span>
+                <span style={{ background: vm.color + '20', color: vm.color, fontSize: 11, fontWeight: 800, padding: '3px 9px', borderRadius: 6, flexShrink: 0 }}>{m.abstained ? vm.label : `${vm.label} ${m.score}`}</span>
                 {open ? <ChevronUp size={14} color={T.muted} /> : <ChevronDown size={14} color={T.muted} />}
               </button>
               {open && (
