@@ -50,8 +50,10 @@ export interface CredsResult {
  */
 export async function loadBinanceCreds(
   sb: any, userId: string, connectionId: string,
+  options?: { testnetOnly?: boolean },
 ): Promise<CredsResult> {
-  const r = await loadFuturesCreds(sb, userId, connectionId);
+  const r = await loadFuturesCreds(sb, userId, connectionId,
+    options?.testnetOnly === true ? { requireBinanceTestnet: true } : undefined);
   if (r.ok && r.exchange !== 'binance') {
     return { ok: false, status: 400, error: 'not_binance',
       message: `이 연결은 ${r.exchange}입니다 — 이 기능은 아직 바이낸스 연결만 지원합니다` };
@@ -81,16 +83,25 @@ export async function loadBinanceCreds(
  */
 export async function loadFuturesCreds(
   sb: any, userId: string, connectionId: string,
+  scope?: { requireBinanceTestnet?: boolean },
 ): Promise<CredsResult> {
   if (!connectionId) {
     return { ok: false, status: 400, error: 'missing_connectionId' };
   }
 
-  const { data: conn } = await (sb.from('exchange_connections') as any)
+  let query = (sb.from('exchange_connections') as any)
     .select('id, exchange_id, is_testnet, has_withdrawal, api_key, api_secret_enc, encrypted_secret')
-    .eq('id', connectionId).eq('user_id', userId).maybeSingle();
+    .eq('id', connectionId).eq('user_id', userId);
+  // An explicit read-only TESTNET inspection must exclude LIVE/other venues
+  // in the same database read, before any credential can be decrypted.
+  if (scope?.requireBinanceTestnet === true) query = query.eq('is_testnet', true).eq('exchange_id', 'binance');
+  const { data: conn } = await query.maybeSingle();
 
   if (!conn) return { ok: false, status: 404, error: 'connection_not_found' };
+  if (scope?.requireBinanceTestnet === true &&
+      (conn.id !== connectionId || conn.exchange_id !== 'binance' || conn.is_testnet !== true)) {
+    return { ok: false, status: 409, error: 'unconfirmed_testnet_scope' };
+  }
 
   // 이름 정규화는 futuresAdapter 한 곳에 있다 — `gate`와 `gateio`가 저장소
   // 안에 같이 돌아다니고, 정확히 'gate'만 보면 `gateio` 연결이 조용히 빠진다.

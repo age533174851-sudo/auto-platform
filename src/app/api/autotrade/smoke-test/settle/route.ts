@@ -96,9 +96,11 @@ export async function POST(req: NextRequest) {
     // 워커와 예비 실행기가 동시에 깨어날 수 있다. 둘이 같은 줄에
     // reduceOnly 청산을 각각 보내면 하나는 반대 방향 신규 진입이 된다.
     // **읽었을 때와 값이 같을 때만** 바꾼다(compare-and-set).
-    const claimCutoff = new Date(nowMs - CLAIM_TTL_MS).toISOString();
+    const claimNowMs = Date.now();
+    const claimedAt = new Date(claimNowMs).toISOString();
+    const claimCutoff = new Date(claimNowMs - CLAIM_TTL_MS).toISOString();
     let claim = (sb as any).from('smoke_tests')
-      .update({ settle_claimed_at: new Date(nowMs).toISOString(), state: 'CLOSING' })
+      .update({ settle_claimed_at: claimedAt, state: 'CLOSING' })
       .eq('id', row.id).eq('state', 'HOLDING');
     claim = row.settle_claimed_at == null
       ? claim.is('settle_claimed_at', null)
@@ -116,7 +118,7 @@ export async function POST(req: NextRequest) {
       continue;
     }
 
-    const r = await settleAttempt(sb, row);
+    const r = await settleAttempt(sb, row, { claimedAt });
     settled.push({ id: r.id, symbol: r.symbol, verdict: r.verdict, reason: r.reason });
   }
 

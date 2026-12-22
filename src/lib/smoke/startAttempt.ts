@@ -27,6 +27,7 @@ import {
 import { GATE_RECOVERY_KEY, gateRecoveryTimes, isGateRecoveryCandidate } from './gateRecovery';
 import { residualVerdict } from '../engine/orderOwnership';
 import { ownedOrderIds } from '../engine/protectionLedger';
+import type { SmokeAlgoRecord } from '../exchanges/binanceBtcSmokeAlgo';
 import { resolveExitPolicy, liquidationGuard, DEFAULT_EXIT_POLICY_ID } from '../strategies/exitPolicy';
 
 // 누가 이 회차를 깨웠는가.
@@ -302,7 +303,7 @@ export async function startAttempt(sb: any, i: StartAttemptInput): Promise<Start
   try {
     const { executeOrder } = await import('../engine/orderExecutor');
     const { ownedClientOrderId } = await import('../engine/orderOwnership');
-    const { enteredVerdict } = await import('../engine/entryEvidence');
+    const { enteredVerdict, safeReason } = await import('../engine/entryEvidence');
 
     // **같은 회차는 같은 id.** 재시도가 중복 주문이 되지 않는다.
     // 회차 줄의 id가 열쇠라 회차마다 다르고 재시도에는 같다.
@@ -324,6 +325,20 @@ export async function startAttempt(sb: any, i: StartAttemptInput): Promise<Start
     }
     const quantity = (i.marginUsd * i.leverage) / ref;
 
+    const btcSmoke = exchange === 'binance' && i.symbol === 'BTCUSDT';
+    const persistAlgoIntent = async (record: SmokeAlgoRecord) => {
+      // Never create a conditional order without a persisted, owned cleanup key.
+      // Use readback from this exact ENTERING row, not success of awaiting HTTP.
+      try {
+        const next = { ...steps, _binanceBtcAlgo: record };
+        const w = await sb.from('smoke_tests').update({ steps: next, client_order_id: clientOrderId,
+          updated_at: new Date().toISOString() }).eq('id', row.id).eq('state', 'ENTERING')
+          .select('id').maybeSingle();
+        if (w?.error || w?.data?.id !== row.id) return false;
+        steps._binanceBtcAlgo = record;
+        return true;
+      } catch { return false; }
+    };
     const orderT0 = Date.now();
     const exec = await executeOrder(sb, {
       userId: i.userId, connectionId: i.connectionId,
@@ -332,6 +347,8 @@ export async function startAttempt(sb: any, i: StartAttemptInput): Promise<Start
       clientOrderId,
       exchange, mode: 'TESTNET', source: 'MANUAL',
       protectionPolicy: 'REQUIRED',
+      ...(btcSmoke ? { btcSmokeAlgo: { isTestnetRaw: (creds as any).isTestnetRaw,
+        persist: persistAlgoIntent } } : {}),
       stopLoss: i.side === 'LONG' ? ref * (1 - ep.spec.stopPct / 100) : ref * (1 + ep.spec.stopPct / 100),
       takeProfit: i.side === 'LONG' ? ref * (1 + (ep.spec.takeProfitPct ?? 0) / 100)
         : ref * (1 - (ep.spec.takeProfitPct ?? 0) / 100),
@@ -359,12 +376,19 @@ export async function startAttempt(sb: any, i: StartAttemptInput): Promise<Start
         ],
       } as any,
     } as any);
+    if (btcSmoke && exec?.btcSmokeAlgo && steps._binanceBtcAlgo) {
+      steps._binanceBtcAlgo = exec.btcSmokeAlgo;
+    }
     const entryLatencyMs = Date.now() - orderT0;
     apiMax = Math.max(apiMax, entryLatencyMs);
 
-    steps.ENTRY = (exec?.status === 'REJECTED' || exec?.status === 'FAILED')
-      ? step('FAIL', `진입 실패: ${exec?.message || exec?.status}`)
-      : step('PASS', `주문 접수 · ${exec?.status ?? ''} ${exec?.exchangeOrderId ?? ''}`.trim());
+    const recordedBtcFill = exchange === 'binance' && i.symbol === 'BTCUSDT'
+      && exec?.settled === true && Number(exec?.filledQty) > 0;
+    steps.ENTRY = recordedBtcFill && exec?.ok === false
+      ? step('PASS', `진입 체결 후 실행 실패: ${exec?.message || exec?.status}`)
+      : (exec?.status === 'REJECTED' || exec?.status === 'FAILED')
+        ? step('FAIL', `진입 실패: ${exec?.message || exec?.status}`)
+        : step('PASS', `주문 접수 · ${exec?.status ?? ''} ${exec?.exchangeOrderId ?? ''}`.trim());
 
     const posT0 = Date.now();
     const posAfter = await ops.readOpenPosition(venue, i.symbol);
@@ -375,7 +399,7 @@ export async function startAttempt(sb: any, i: StartAttemptInput): Promise<Start
       settled: exec?.settled ?? null,
       filledQty: exec?.filledQty ?? null,
       avgPrice: exec?.avgPrice ?? null,
-      rejected: exec?.ok === false,
+      rejected: btcSmoke ? exec?.status === 'REJECTED' && !recordedBtcFill : exec?.ok === false,
       // **거래소가 왜 거절했는지 함께 넘긴다.** 여기는 실제 TESTNET
       // 주문이 나가는 경로다 — 스모크가 FAIL로 끝났을 때 사유가 없으면
       // 사람이 거래소 화면을 따로 열어 봐야 한다.
@@ -470,9 +494,10 @@ export async function startAttempt(sb: any, i: StartAttemptInput): Promise<Start
           ? 'UNKNOWN' : 'FAIL', rv.reason);
 
       const verdict = ev.code === 'ENTERED_UNPROTECTED' ? 'FAIL' : 'UNKNOWN';
-      const why = `${ev.reason} · ${ex.reason}`;
+      const why = `${ev.reason} · ${ex.reason}`
+        + (recordedBtcFill && exec?.ok === false ? ` · 체결 후 보호 처리 실패(${safeReason(exec.message)})` : '');
 
-      if (ex.handoff === 'SETTLE') {
+      if (ex.handoff === 'SETTLE' || (btcSmoke && steps._binanceBtcAlgo && !rv.ok)) {
         // **줄을 닫지 않는다.** 마감 시각을 지금으로 적어 다음 정산
         // 회차가 집어 가게 한다.
         //
@@ -516,7 +541,12 @@ export async function startAttempt(sb: any, i: StartAttemptInput): Promise<Start
       reason: `진입 확인 · ${i.holdMin}분 뒤 자동 청산`,
     });
 
-    const { data: fresh } = await sb.from('smoke_tests').select('*').eq('id', row.id).maybeSingle();
+    const { data: fresh, error: readbackError } = await sb.from('smoke_tests').select('*').eq('id', row.id).maybeSingle();
+    if (btcSmoke && (readbackError || fresh?.state !== 'HOLDING'
+      || fresh?.client_order_id !== clientOrderId || !fresh?.steps?._binanceBtcAlgo
+      || fresh?.hold_until == null || Date.parse(fresh.hold_until) !== until)) {
+      return fail('UNKNOWN', '체결 뒤 정산 예약을 장부에서 확인하지 못했습니다. 재진입 없이 노출을 확인해야 합니다.', 200, row);
+    }
     return {
       ok: true, code: 'STARTED', row: fresh ?? row, status: 200,
       message: `진입 확인 — ${i.holdMin}분 뒤 서버가 전량 청산합니다`,
