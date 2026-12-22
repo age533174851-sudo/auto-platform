@@ -144,6 +144,10 @@ export interface ModeEvidence {
   daysInMode: number;
   /** 아직 결과가 확정되지 않은 주문 수. **못 읽었으면 null** — 0이 아니다 */
   unresolvedOrders: number | null;
+  /** false는 조회 불가다. 생략은 기존 호출부의 확인된 증거를 보존한다 (#377). */
+  unresolvedKnown?: boolean;
+  samplesKnown?: boolean;
+  liveKeyKnown?: boolean;
   /** 미해결 심각 상태 불일치 수. **대조를 못 했으면 null** — 0이 아니다 */
   criticalMismatches: number | null;
   /** 실계좌 키가 등록돼 있는가 */
@@ -219,11 +223,15 @@ export function canChangeMode(
 
   const min = PROMOTION_MIN[to];
   if (min) {
-    if (ev.completedTrades < min.trades) {
-      reasons.push(`표본 부족: ${ev.completedTrades}/${min.trades}건`);
-    }
-    if (ev.daysInMode < min.days) {
-      reasons.push(`기간 부족: ${ev.daysInMode}/${min.days}일`);
+    if (ev.samplesKnown === false) {
+      reasons.push('완주 표본과 기간을 확인하지 못했습니다 — 부족하다는 뜻이 아닙니다');
+    } else {
+      if (ev.completedTrades < min.trades) {
+        reasons.push(`표본 부족: ${ev.completedTrades}/${min.trades}건`);
+      }
+      if (ev.daysInMode < min.days) {
+        reasons.push(`기간 부족: ${ev.daysInMode}/${min.days}일`);
+      }
     }
   }
 
@@ -232,7 +240,7 @@ export function canChangeMode(
   // **못 읽은 것은 0이 아니다.** 예전에는 조회가 실패해도 라우트가 0을
   // 적었고, `null > 0`이 거짓이라 여기서도 그대로 통과했다 — 확인하지
   // 못한 증거로 더 위험한 단계의 승급이 "허용"으로 나갔다.
-  if (ev.unresolvedOrders == null || !Number.isFinite(ev.unresolvedOrders)) {
+  if (ev.unresolvedKnown === false || ev.unresolvedOrders == null || !Number.isFinite(ev.unresolvedOrders)) {
     reasons.push('결과 미확정 주문 수를 확인하지 못했습니다 — 0건으로 보지 않습니다');
   } else if (ev.unresolvedOrders > 0) {
     reasons.push(`결과 미확정 주문 ${ev.unresolvedOrders}건을 먼저 확정하세요`);
@@ -244,8 +252,12 @@ export function canChangeMode(
   }
 
   const cap = CAP[to];
-  if (cap.needsLiveKey && !ev.hasLiveKey) {
-    reasons.push('실계좌 API 키가 등록돼 있지 않습니다');
+  if (cap.needsLiveKey) {
+    if (ev.liveKeyKnown === false) {
+      reasons.push('실계좌 API 키 등록 여부를 확인하지 못했습니다 — 없다는 뜻이 아닙니다');
+    } else if (!ev.hasLiveKey) {
+      reasons.push('실계좌 API 키가 등록돼 있지 않습니다');
+    }
   }
   if (cap.realMoney && !ev.liveUnlocked) {
     reasons.push('실거래가 잠겨 있습니다 (ALLOW_LIVE_TRADING)');

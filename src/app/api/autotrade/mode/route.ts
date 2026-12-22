@@ -34,7 +34,7 @@ export async function GET(req: NextRequest) {
   // 승급 판단의 근거는 전부 실제 기록에서 온다. 사람이 "됐다고 치자"고
   // 넘길 수 있으면 사다리를 만든 의미가 없다.
   const ev: ModeEvidence = {
-    completedTrades: 0, daysInMode: 0,
+    completedTrades: 0, daysInMode: 0, samplesKnown: false, liveKeyKnown: false,
     // **읽기 전에는 모른다.** 0으로 시작하면 아래 조회가 던질 때 0이 남는다.
     unresolvedOrders: null, criticalMismatches: null,
     hasLiveKey: false, liveUnlocked: (require('@/lib/engine/liveTradingGate') as any).liveTradingGate().allowed,
@@ -52,15 +52,15 @@ export async function GET(req: NextRequest) {
     // **최종 체결 결과를 모르는 상태**다 — 그걸 완주로 세면 체결된 적
     // 없는 주문이 실전 승급의 근거가 된다. 상태와 수량을 둘 다 보는
     // `isProvenFill` 하나로 판단한다.
-    const { data: done } = await sb.from('live_orders')
+    const { data: done, error: doneError } = await sb.from('live_orders')
       .select('created_at, status, filled_qty')
       .eq('user_id', userId).eq('mode', current)
       .in('status', [...PROVEN_FILL_STATUSES])
       .order('created_at', { ascending: true }).limit(500);
-    const rows = (Array.isArray(done) ? done : []).filter(isProvenFill);
-    ev.completedTrades = rows.length;
-    if (rows.length > 0) {
-      // 서로 다른 날짜 수. 하루에 여러 건 넣어 기간을 채울 수 없게 한다.
+    if (!doneError && Array.isArray(done)) {
+      const rows = done.filter(isProvenFill);
+      ev.samplesKnown = true;
+      ev.completedTrades = rows.length;
       ev.daysInMode = new Set(rows.map((r: any) => String(r.created_at).slice(0, 10))).size;
     }
 
@@ -71,9 +71,12 @@ export async function GET(req: NextRequest) {
       .eq('user_id', userId).eq('status', 'UNKNOWN');
     ev.unresolvedOrders = unresolvedOrdersOf(unresolvedRead);
 
-    const { data: conn } = await sb.from('exchange_connections')
+    const { data: conn, error: connError } = await sb.from('exchange_connections')
       .select('is_testnet').eq('user_id', userId).eq('is_active', true).limit(20);
-    ev.hasLiveKey = (Array.isArray(conn) ? conn : []).some((c: any) => c.is_testnet === false);
+    if (!connError && Array.isArray(conn)) {
+      ev.liveKeyKnown = true;
+      ev.hasLiveKey = conn.some((c: any) => c.is_testnet === false);
+    }
   } catch { /* 조회 실패는 증거 부족으로 남는다 — 승급이 막히는 쪽이라 안전하다 */ }
 
   // 상태 불일치는 거래소를 실제로 조회해야 알 수 있다. **닿지 않았으면
