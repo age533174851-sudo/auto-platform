@@ -1887,6 +1887,12 @@ export interface FuturesOpenOrder {
   workingType: string | null;
   time: number | null;
   status: string | null;
+  /**
+   * 우리가 붙인 주문 이름. **못 읽었으면 null** — 상태 대조가 앱 미체결과
+   * 짝을 맞추는 열쇠다. 이 칸이 빠져 있어서 대조는 거래소에 있는 우리
+   * 주문을 언제나 「거래소에 없다」로 적었다.
+   */
+  clientOrderId: string | null;
 }
 export async function getFuturesOpenOrders(key: string, secret: string, testnet = true, symbol?: string) {
   try {
@@ -1927,6 +1933,7 @@ export async function getFuturesOpenOrders(key: string, secret: string, testnet 
       workingType: o.workingType ? String(o.workingType) : null,
       time: Number.isFinite(Number(o.time)) ? Number(o.time) : null,
       status: o.status ? String(o.status) : null,
+      clientOrderId: o.clientOrderId ? String(o.clientOrderId) : null,
     }));
     return { success: true, orders, unaddressable };
   } catch (e: any) { return { success: false, message: e.message || '미체결 조회 실패', orders: [] as FuturesOpenOrder[], unaddressable: 0 }; }
