@@ -572,6 +572,7 @@ export async function runKillCloseIntegrationTests() {
   });
 
   await runCancelProtectionCountTests();
+  await runEquityReadTests();
 }
 
 // ══════════ 전량 청산 뒤 보호주문 정리 — 거절된 취소를 "취소됨"으로 세지 않는다 ══════════
@@ -642,6 +643,87 @@ async function runCancelProtectionCountTests() {
     test('★ ⑯ 받아들여진 취소는 1건으로 센다', () => {
       eq(r.cancelled, 1);
       eq(r.note, ' · 남은 보호 주문 1건 취소');
+    });
+  }
+}
+
+// ── 킬스위치가 읽는 총자산 — 못 읽은 잔고 칸을 0으로 적지 않는다 ──
+//
+// `/api/risk/kill-switch/status` 는 `futuresEquityUsd` 가 `equity: null` 을
+// 돌려줄 때만 평가를 멈춘다. 그런데 바이낸스 잔고 칸이 숫자가 아니면
+// (`getFuturesBalance` 의 `parseFloat` → NaN) `Number(NaN || 0)` 이 **0** 이
+// 되어 유한한 값으로 나갔다. Gate 의 `total: null`·`''` 도 `Number()` 가 0 으로
+// 바꿨다. 그 0 은 낙폭 -100% 로 평가되어 멀쩡한 계좌에서 킬스위치를
+// 발동시키고, 행동 조합에 D 가 있으면 포지션을 전부 닫는다.
+async function runEquityReadTests() {
+  const { futuresEquityUsd } = await import('../../lib/exchanges/futuresAdapter');
+  const BAL = '/fapi/v2/balance';
+  const GACCT = '/api/v4/futures/usdt/accounts';
+  // 결과를 먼저 받고 나서 판정한다 — `test` 안에서 기다리면 fetch 가
+  // 이미 원래대로 돌아간 뒤에 돈다.
+  const run = async (v: FakeVenue, ex: 'binance' | 'gate') => {
+    const restore = v.install();
+    try { return await futuresEquityUsd(ex, KEY, SECRET, true); }
+    finally { restore(); }
+  };
+  const bin = (rows: any[]) => run(new FakeVenue().on(BAL, { json: rows }), 'binance');
+  const gate = (acct: any) => run(new FakeVenue().on(GACCT, { json: acct }), 'gate');
+  const usdt = (over: any) => ({
+    asset: 'USDT', balance: '1000', availableBalance: '900', crossUnPnl: '-25', ...over,
+  });
+
+  {
+    const r = await bin([usdt({})]);
+    test('총자산 ① 정상 바이낸스 잔고는 잔고 + 미실현이다', () => {
+      eq(r.equity, 975);
+      eq(r.error, null);
+    });
+  }
+
+  for (const [label, over] of [
+    ['balance 칸 없음', { balance: undefined }],
+    ['balance 가 글자', { balance: 'abc' }],
+    ['balance 가 null', { balance: null }],
+    ['미실현이 글자', { crossUnPnl: 'n/a' }],
+  ] as const) {
+    const r = await bin([usdt(over)]);
+    test(`★ 총자산 ② 바이낸스 ${label} → 0 이 아니라 모름(null)`, () => {
+      eq(r.equity, null, `못 읽은 잔고를 ${r.equity} 로 적었다 — 킬스위치가 -100% 로 평가한다`);
+      assert(!!r.error, '이유가 비어 있다');
+    });
+  }
+
+  {
+    const r = await bin([
+      { asset: 'BNB', balance: '2', availableBalance: '2', crossUnPnl: '0' },
+      { asset: 'BUSD', balance: 'x', availableBalance: '5', crossUnPnl: '0' },
+    ]);
+    test('★ 총자산 ③ USDT 줄이 없고 다른 줄 하나가 못 읽히면 합계도 모름', () => {
+      eq(r.equity, null, `합계를 ${r.equity} 로 적었다`);
+    });
+  }
+
+  {
+    const r = await bin([usdt({ balance: '0', availableBalance: '1', crossUnPnl: '0' })]);
+    test('총자산 ④ 정상 0 잔고는 확인된 0 이다 (0 을 모름으로 바꾸지 않는다)', () => {
+      eq(r.equity, 0);
+      eq(r.error, null);
+    });
+  }
+
+  {
+    const r = await gate({ total: '512.5', currency: 'USDT' });
+    test('총자산 ⑤ 정상 Gate total 은 그대로다', () => {
+      eq(r.equity, 512.5);
+      eq(r.error, null);
+    });
+  }
+
+  for (const [label, total] of [['null', null], ['빈 글자', ''], ['공백', ' '], ['참', true]] as const) {
+    const r = await gate({ total, currency: 'USDT' });
+    test(`★ 총자산 ⑥ Gate total 이 ${label} → 0 이 아니라 모름(null)`, () => {
+      eq(r.equity, null, `못 읽은 total 을 ${r.equity} 로 적었다`);
+      assert(!!r.error, '이유가 비어 있다');
     });
   }
 }
