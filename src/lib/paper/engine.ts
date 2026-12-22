@@ -167,39 +167,88 @@ export function placeOrder(
 }
 
 /* ── Metrics ── */
+
+/** 보유 한 줄의 평가. 시세를 모르면 **전부 null**이다 */
+export interface PaperHoldingValue {
+  price:  number | null;
+  value:  number | null;
+  pnl:    number | null;
+  pnlPct: number | null;
+}
+
+/**
+ * 보유 한 줄을 현재가로 평가한다.
+ *
+ * **시세를 모르면 평단으로 대신하지 않는다.** 예전에는 `?? p.avgPrice`로
+ * 채웠고, 그러면 평가손익이 정확히 0이 되어 화면에 「+₩0 (0.00%)」이
+ * 적혔다 — 모르는 손익을 「본전」으로 적은 것이다. 화면의 줄 평가와
+ * 상단 합계(`calcMetrics`)가 **이 함수 하나**를 쓴다.
+ */
+export function valuePaperHolding(
+  p: Pick<PaperPosition, 'symbol' | 'qty' | 'avgPrice'>,
+  priceLookup: (symbol: string) => number | null,
+): PaperHoldingValue {
+  const cur = priceLookup(p.symbol);
+  const qty = Number(p.qty);
+  const avg = Number(p.avgPrice);
+  if (cur == null || !Number.isFinite(cur) || cur <= 0 || !Number.isFinite(qty) || !Number.isFinite(avg)) {
+    return { price: null, value: null, pnl: null, pnlPct: null };
+  }
+  return {
+    price:  cur,
+    value:  cur * qty,
+    pnl:    (cur - avg) * qty,
+    pnlPct: avg > 0 ? ((cur - avg) / avg) * 100 : null,
+  };
+}
+
+/**
+ * 장부 요약.
+ *
+ * 평가가 들어가는 칸(`totalEquity`·`positionValue`·`unrealized`·`pnl`·
+ * `pnlPct`)은 **보유 하나라도 시세를 모르면 null**이다. 아는 것만 더하면
+ * 모르는 종목을 0원으로 친 것이 된다. 몇 줄을 몰랐는지는 `unpriced`가 말한다.
+ * 닫은 거래가 없으면 `winRate`도 null이다 — 0%는 「다 졌다」는 뜻이다.
+ */
 export function calcMetrics(
   account: PaperAccount,
   priceLookup: (symbol: string) => number | null
 ): {
-  totalEquity: number;
-  positionValue: number;
-  pnl: number;
-  pnlPct: number;
+  totalEquity: number | null;
+  positionValue: number | null;
+  pnl: number | null;
+  pnlPct: number | null;
   realized: number;
-  unrealized: number;
-  winRate: number;
+  unrealized: number | null;
+  winRate: number | null;
+  unpriced: number;
 } {
   const safe = Array.isArray(account?.positions) ? account.positions : [];
   let positionValue = 0;
   let unrealized = 0;
+  let unpriced = 0;
   safe.forEach(p => {
-    const cur = priceLookup(p.symbol);
-    if (cur && Number.isFinite(cur)) {
-      positionValue += cur * p.qty;
-      unrealized += (cur - p.avgPrice) * p.qty;
-    } else {
-      positionValue += p.avgPrice * p.qty; // fallback
-    }
+    const v = valuePaperHolding(p, priceLookup);
+    if (v.value == null || v.pnl == null) { unpriced++; return; }
+    positionValue += v.value;
+    unrealized += v.pnl;
   });
-  const totalEquity = account.cash + positionValue;
   const initialCash = account.initialCash || INITIAL_CASH;
-  const pnl = totalEquity - initialCash;
-  const pnlPct = initialCash > 0 ? (pnl / initialCash) * 100 : 0;
+  const known = unpriced === 0;
+  const totalEquity = known ? account.cash + positionValue : null;
+  const pnl = totalEquity != null ? totalEquity - initialCash : null;
+  const pnlPct = pnl != null && initialCash > 0 ? (pnl / initialCash) * 100 : null;
 
   const sells = (Array.isArray(account.orders) ? account.orders : []).filter(o => o.side === 'sell' && o.realized !== undefined);
   const wins = sells.filter(o => (o.realized ?? 0) > 0);
   const realized = sells.reduce((s, o) => s + (o.realized ?? 0), 0);
-  const winRate = sells.length > 0 ? (wins.length / sells.length) * 100 : 0;
+  const winRate = sells.length > 0 ? (wins.length / sells.length) * 100 : null;
 
-  return { totalEquity, positionValue, pnl, pnlPct, realized, unrealized, winRate };
+  return {
+    totalEquity,
+    positionValue: known ? positionValue : null,
+    pnl, pnlPct, realized,
+    unrealized: known ? unrealized : null,
+    winRate, unpriced,
+  };
 }
