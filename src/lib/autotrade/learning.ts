@@ -5,7 +5,12 @@
 import type { Regime } from './regime';
 import type { StrategyFamily } from './tactical';
 
-const KEY = 'tg_regime_learning_v1';
+// **v2로 올린 이유:** v1 시절 패널은 실제 매매가 모자라면 코드에 박힌
+// 데모 매매로 표를 만들었고, 「Tactical에 반영」이 그 표를 이 자리에
+// 저장했다. 저장된 값이 데모에서 왔는지 실제에서 왔는지는 값만 보고
+// 가려낼 수 없다 — 그래서 v1을 읽지 않는다. 지우지도 않는다
+// (사용자 기록을 우리가 정리할 근거가 없다).
+const KEY = 'tg_regime_learning_v2';
 
 // 국면 라벨(한글 marketState) → Regime 매핑
 const STATE_TO_REGIME: Record<string, Regime> = {
@@ -57,6 +62,36 @@ export function buildLearningMatrix(trades: LearnedTrade[]): LearningMatrix {
     }
   }
   return matrix;
+}
+
+// ── 학습 근거 판정 ──
+//
+// **근거가 없으면 학습하지 않는다.** 표본이 모자랄 때 그럴듯한 데모로
+// 채우면 화면은 사용자의 성적처럼 읽히고, 반영 버튼이 그 표를 Tactical
+// 비중에 넣는다. 장부가 통계 근거인지는 이 함수가 정하지 않는다 —
+// 부르는 쪽이 정본(`trading/legacyLedger.ts`의 `usableForStats`)을 넘긴다.
+export const MIN_LEARNING_SAMPLES = 5;
+
+export type LearningEvidence =
+  | { code: 'LEDGER'; trades: LearnedTrade[]; reason: '' }
+  | { code: 'NO_EVIDENCE'; trades: []; reason: string };
+
+export function learningEvidence(
+  learned: unknown,
+  opts: { usableForStats: boolean },
+): LearningEvidence {
+  if (!opts.usableForStats) {
+    return { code: 'NO_EVIDENCE', trades: [],
+      reason: '이 매매 기록은 성과·통계의 근거로 쓰지 않는 장부입니다 — 학습하지 않습니다' };
+  }
+  if (!Array.isArray(learned)) {
+    return { code: 'NO_EVIDENCE', trades: [], reason: '매매 기록을 읽지 못했습니다' };
+  }
+  if (learned.length < MIN_LEARNING_SAMPLES) {
+    return { code: 'NO_EVIDENCE', trades: [],
+      reason: `국면을 알 수 있는 매매가 ${learned.length}건입니다 — ${MIN_LEARNING_SAMPLES}건 이상 쌓이면 학습합니다` };
+  }
+  return { code: 'LEDGER', trades: learned as LearnedTrade[], reason: '' };
 }
 
 // 학습된 조정계수를 저장/로드 (Tactical이 참조)
