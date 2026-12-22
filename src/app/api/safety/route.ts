@@ -109,6 +109,37 @@ export async function GET(req: NextRequest) {
 // ─────────────────────────────────────────────────────────────
 // POST — write actions
 // ─────────────────────────────────────────────────────────────
+/**
+ * 감사 기록을 **DB까지 남기고 응답 전에 기다린다.**
+ *
+ * `logAudit`만 부르면 기록은 `src/lib/safety/index.ts`의 **모듈 수준 배열**에만
+ * 남는다 — 서버리스에서는 인스턴스마다 따로고 콜드 스타트마다 사라지므로,
+ * `audit_events`를 읽는 관리자 감사 화면은 그 일을 한 번도 보여 주지 못한다.
+ *
+ * 왜 `recordAudit`(불 지르고 잊기)이 아니라 기다리는 판인가 — `auditStore.ts`가
+ * 그 자리에 적어 둔 그대로다: "불 지르고 잊은 insert는 완료 전에 잘릴 수 있고,
+ * 그러면 기록은 있다고 믿는데 표는 비어 있다." 관리자·보고 버튼은 체결 지연을
+ * 걱정할 자리가 아니라 **기다려도 되는 자리**다.
+ *
+ * `recordAuditAsync`가 메모리 장부에도 같이 남기므로 `logAudit`을 따로 부르지
+ * 않는다 — 같이 부르면 한 번 누른 일이 장부에 두 줄로 적힌다.
+ *
+ * **던지지 않는다.** 기록이 안 됐다고 쿨다운·거래 결과 자체가 실패하면 안 된다.
+ */
+async function persistAudit(ev: {
+  userId: string; action: string; resource: string; detail: Record<string, unknown>;
+}) {
+  try {
+    const { recordAuditAsync } = await import('@/lib/safety/auditStore');
+    // 서비스 키가 없어도 **메모리 장부에는 남긴다.** `recordAuditAsync` 는
+    // 거울 기록을 먼저 남기고 `sb` 가 없으면 거기서 돌아간다. 여기서
+    // 던져 버리면 DB 도 메모리도 비어 — 고치기 전보다 나빠진다.
+    let sb: any = null;
+    try { sb = (await import('@/lib/supabase/admin')).getSupabaseAdmin(); } catch { /* 키 없음 */ }
+    await recordAuditAsync(sb, { ...ev, result: 'success' as const });
+  } catch { /* 기록 실패가 응답을 바꾸지 않는다 */ }
+}
+
 export async function POST(req: NextRequest) {
   let body: any = {};
   try { body = await req.json(); } catch {}
@@ -225,7 +256,7 @@ export async function POST(req: NextRequest) {
 
     recordTradeResult(uid, isWin);
     if (loss != null && loss > 0) recordLoss(uid, loss);
-    logAudit({ userId: uid, action: 'TRADE_RESULT', resource: body.symbol || '?', detail: { isWin, lossAmount }, result: 'success' });
+    await persistAudit({ userId: uid, action: 'TRADE_RESULT', resource: body.symbol || '?', detail: { isWin, lossAmount } });
     return NextResponse.json({ ok: true });
   }
 
@@ -295,7 +326,7 @@ export async function POST(req: NextRequest) {
     }
     const target  = isAdmin(req) ? (body.userId || uid) : uid;
     setCooldown(target, minutes);
-    logAudit({ userId: uid, action: 'MANUAL_COOLDOWN', resource: target, detail: { minutes }, result: 'success' });
+    await persistAudit({ userId: uid, action: 'MANUAL_COOLDOWN', resource: target, detail: { minutes } });
     return NextResponse.json({ ok: true, minutes });
   }
 
