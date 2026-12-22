@@ -10,6 +10,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   LADDER, parseMode, capability, canChangeMode, stepOf,
+  unresolvedOrdersOf, criticalMismatchesOf,
   type OperatingMode, type ModeEvidence,
 } from '@/lib/engine/operatingMode';
 import { PROVEN_FILL_STATUSES, isProvenFill } from '@/lib/engine/holdingEvidence';
@@ -34,7 +35,8 @@ export async function GET(req: NextRequest) {
   // 넘길 수 있으면 사다리를 만든 의미가 없다.
   const ev: ModeEvidence = {
     completedTrades: 0, daysInMode: 0,
-    unresolvedOrders: 0, criticalMismatches: 0,
+    // **읽기 전에는 모른다.** 0으로 시작하면 아래 조회가 던질 때 0이 남는다.
+    unresolvedOrders: null, criticalMismatches: null,
     hasLiveKey: false, liveUnlocked: (require('@/lib/engine/liveTradingGate') as any).liveTradingGate().allowed,
   };
 
@@ -62,26 +64,29 @@ export async function GET(req: NextRequest) {
       ev.daysInMode = new Set(rows.map((r: any) => String(r.created_at).slice(0, 10))).size;
     }
 
-    const { count: unresolved } = await sb.from('live_orders')
+    // **조회 실패를 "미확정 0건"으로 적지 않는다.** 실패해도 count는
+    // null로 오고, 예전의 `?? 0`이 그것을 승급 허용으로 바꿨다.
+    const unresolvedRead = await sb.from('live_orders')
       .select('id', { count: 'exact', head: true })
       .eq('user_id', userId).eq('status', 'UNKNOWN');
-    ev.unresolvedOrders = unresolved ?? 0;
+    ev.unresolvedOrders = unresolvedOrdersOf(unresolvedRead);
 
     const { data: conn } = await sb.from('exchange_connections')
       .select('is_testnet').eq('user_id', userId).eq('is_active', true).limit(20);
     ev.hasLiveKey = (Array.isArray(conn) ? conn : []).some((c: any) => c.is_testnet === false);
   } catch { /* 조회 실패는 증거 부족으로 남는다 — 승급이 막히는 쪽이라 안전하다 */ }
 
-  // 상태 불일치는 거래소를 실제로 조회해야 알 수 있다. 실패하면 0이 아니라
-  // 조회 불가로 두어야 하지만, 그러면 승급이 영원히 막힌다. 대신 실패
-  // 사실을 함께 돌려주고 화면이 그것을 보여주게 한다.
+  // 상태 불일치는 거래소를 실제로 조회해야 알 수 있다. **닿지 않았으면
+  // null(모름)이고, 승급 판정은 그것을 통과로 보지 않는다.** 예전에는
+  // 0으로 남겨 "승급이 영원히 막히는 것"을 피했지만, 그건 확인하지 못한
+  // 불일치를 안고 더 위험한 단계로 올라가도 된다고 답하는 것이었다.
+  // 실패 사유는 그대로 함께 돌려준다 — 무엇이 막는지 보인다.
   let reconcileError: string | null = null;
   try {
     const { gatherAndReconcile } = await import('@/lib/engine/reconcileCheck');
     const r = await gatherAndReconcile(sb, userId, !capability(current).needsLiveKey);
     if (!r.reachable) reconcileError = r.error || '거래소 조회 실패';
-    else ev.criticalMismatches = (r.verdict?.mismatches ?? [])
-      .filter((m: any) => m.severity === 'critical').length;
+    ev.criticalMismatches = criticalMismatchesOf(r);
   } catch (e: any) {
     reconcileError = e?.message || '대조 실패';
   }

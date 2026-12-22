@@ -142,14 +142,44 @@ export interface ModeEvidence {
   completedTrades: number;
   /** 이 모드로 운영한 날 수 */
   daysInMode: number;
-  /** 아직 결과가 확정되지 않은 주문 수 */
-  unresolvedOrders: number;
-  /** 미해결 심각 상태 불일치 수 */
-  criticalMismatches: number;
+  /** 아직 결과가 확정되지 않은 주문 수. **못 읽었으면 null** — 0이 아니다 */
+  unresolvedOrders: number | null;
+  /** 미해결 심각 상태 불일치 수. **대조를 못 했으면 null** — 0이 아니다 */
+  criticalMismatches: number | null;
   /** 실계좌 키가 등록돼 있는가 */
   hasLiveKey: boolean;
   /** 실거래 잠금이 풀려 있는가 (ALLOW_LIVE_TRADING) */
   liveUnlocked: boolean;
+}
+
+/**
+ * 미확정 주문 수 조회 결과 → 승급 증거 칸.
+ *
+ * **오류가 있거나 수가 없으면 null이다.** Supabase는 실패해도
+ * `count: null`을 주고, 그것을 `?? 0`으로 받으면 "미확정 0건"이 된다.
+ */
+export function unresolvedOrdersOf(
+  read: { count?: number | null; error?: unknown } | null | undefined,
+): number | null {
+  if (!read || read.error) return null;
+  const n = read.count;
+  return typeof n === 'number' && Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+/**
+ * 거래소 대조 결과 → 심각 불일치 수.
+ *
+ * **대조가 닿지 않았으면 null이다.** 닿지 않은 대조의 "불일치 0건"은
+ * 본 적이 없는 것이지 없는 것이 아니다.
+ */
+export function criticalMismatchesOf(
+  r: { reachable?: boolean; verdict?: { mismatches?: Array<{ severity?: string }> } | null }
+    | null | undefined,
+): number | null {
+  if (!r || r.reachable !== true) return null;
+  const list = r.verdict?.mismatches;
+  if (!Array.isArray(list)) return null;
+  return list.filter(m => m?.severity === 'critical').length;
 }
 
 /** 각 단계로 올라가기 위한 최소 조건 */
@@ -198,10 +228,18 @@ export function canChangeMode(
   }
 
   // 미확정·불일치를 남긴 채로 올라가면, 그 문제가 더 위험한 단계에서 터진다.
-  if (ev.unresolvedOrders > 0) {
+  //
+  // **못 읽은 것은 0이 아니다.** 예전에는 조회가 실패해도 라우트가 0을
+  // 적었고, `null > 0`이 거짓이라 여기서도 그대로 통과했다 — 확인하지
+  // 못한 증거로 더 위험한 단계의 승급이 "허용"으로 나갔다.
+  if (ev.unresolvedOrders == null || !Number.isFinite(ev.unresolvedOrders)) {
+    reasons.push('결과 미확정 주문 수를 확인하지 못했습니다 — 0건으로 보지 않습니다');
+  } else if (ev.unresolvedOrders > 0) {
     reasons.push(`결과 미확정 주문 ${ev.unresolvedOrders}건을 먼저 확정하세요`);
   }
-  if (ev.criticalMismatches > 0) {
+  if (ev.criticalMismatches == null || !Number.isFinite(ev.criticalMismatches)) {
+    reasons.push('거래소와 상태 대조를 하지 못했습니다 — 불일치 0건으로 보지 않습니다');
+  } else if (ev.criticalMismatches > 0) {
     reasons.push(`거래소와 심각한 상태 불일치 ${ev.criticalMismatches}건이 남아 있습니다`);
   }
 
