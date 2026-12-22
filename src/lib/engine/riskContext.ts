@@ -311,20 +311,44 @@ export async function buildRiskContext(
   }
 
   // ── 4) 현재 열린 위험 (승인된 계획 중 아직 청산 안 된 것) ──
+  //
+  // **못 읽은 것을 0으로 넘기지 않는다.** 예전에는 조회 오류(`{ data:
+  // null, error }`)·예외·못 읽은 줄이 전부 0이 되어, 전체 동시 위험 상한이
+  // 신규 한 건만 보고 통과했다. 경고도 없었다. 확인하지 못했으면
+  // `openRiskKnown=false`로 넘기고 planPosition이 진입을 막는다.
+  //
+  // 물어볼 곳이 없으면(sb·userId 없음 — 백테스트·시뮬레이터) undefined로
+  // 둔다. 확인할 대상이 없는 것과 확인에 실패한 것은 다르다.
   let currentOpenRisk = 0;
+  let openRiskKnown: boolean | undefined;
   if (sb && opts.userId) {
+    openRiskKnown = false;
+    let why = '';
     try {
       const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
-      const { data } = await sb
+      const { data, error } = await sb
         .from('position_plans')
         .select('risk_amount')
         .eq('user_id', opts.userId)
         .eq('approved', true)
         .gte('created_at', since);
-      if (Array.isArray(data)) {
-        currentOpenRisk = data.reduce((a: number, r: any) => a + (Number(r.risk_amount) || 0), 0);
+      if (error) why = String(error?.message || error);
+      else if (!Array.isArray(data)) why = '응답이 배열이 아닙니다';
+      else {
+        let sum = 0;
+        for (const r of data) {
+          const v = Number((r as any)?.risk_amount);
+          if (!Number.isFinite(v)) { why = '위험액이 비어 있는 줄이 있습니다'; break; }
+          sum += v;
+        }
+        if (!why) { currentOpenRisk = sum; openRiskKnown = true; }
       }
-    } catch { /* 없으면 0 */ }
+    } catch (e: any) {
+      why = String(e?.message || e);
+    }
+    if (!openRiskKnown) {
+      warnings.push(`현재 열린 위험을 확인하지 못했습니다 — 전체 위험 한도를 평가할 수 없습니다 (${why})`);
+    }
   }
 
   // ── 연속 손실 (Veto 입력) ──
@@ -431,6 +455,7 @@ export async function buildRiskContext(
       normalMaxLeverage,
       dailyPnl,
       dailyPnlKnown,
+      openRiskKnown,
       maxLeverage: limits.maxLeverage,
       riskPerTradePct: limits.riskPerTradePct,
       maxAccountRiskPct: limits.maxAccountRiskPct,
