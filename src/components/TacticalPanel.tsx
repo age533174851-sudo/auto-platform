@@ -6,6 +6,7 @@ import { Zap, TrendingUp, TrendingDown, ShieldAlert } from 'lucide-react';
 import { computeTactical } from '@/lib/autotrade/tactical';
 import { convene } from '@/lib/autotrade/committee';
 import { useSymbolCloses } from './hooks/useSymbolCloses';
+import { fetchFearGreedValue } from '@/lib/ui/fearGreed';
 
 // 봉은 공용 훅 한 곳에서 읽는다(`useSymbolCloses`). 여기에 있던
 // `demoPrices` 는 종목 이름의 **글자 코드 합**으로 사인파를 만들어 그것을
@@ -18,13 +19,12 @@ import { useSymbolCloses } from './hooks/useSymbolCloses';
 
 export default function TacticalPanel({ symbols = ['BTC', 'ETH', 'SOL'], strategyScore }: { symbols?: string[]; strategyScore?: number }) {
   const [sel, setSel] = useState(symbols[0] || 'BTC');
-  const [fg, setFg] = useState<number>(50);
+  const [fg, setFg] = useState<number | null>(null);
 
   useEffect(() => {
     let alive = true;
     (async () => {
-      try { const r = await fetch('/api/feargreed', { cache: 'no-store' }); const d = await r.json(); if (alive) setFg(d?.crypto?.value ?? d?.value ?? 50); }
-      catch { }
+      const v = await fetchFearGreedValue(); if (alive) setFg(v);
     })();
     return () => { alive = false; };
   }, []);

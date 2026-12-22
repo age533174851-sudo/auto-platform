@@ -23,18 +23,19 @@ import { Gauge, ShieldAlert, AlertTriangle, Check } from 'lucide-react';
 import { computeAdaptiveLeverage, leverageScenarios } from '@/lib/autotrade/adaptiveLeverage';
 import { convene } from '@/lib/autotrade/committee';
 import { useSymbolCloses } from './hooks/useSymbolCloses';
+import { fetchFearGreedValue } from '@/lib/ui/fearGreed';
 
 export default function AdaptiveLeveragePanel({ symbols = ['BTC', 'ETH', 'SOL'], strategyScore }: { symbols?: string[]; strategyScore?: number }) {
   const [sel, setSel] = useState(symbols[0] || 'BTC');
   const [maxLev, setMaxLev] = useState(5);
-  const [fg, setFg] = useState<number>(50);
+  const [fg, setFg] = useState<number | null>(null);
   // 봉은 **한 곳에서** 읽는다 — 패널마다 따로 받으면 "못 받았을 때 무엇을
   // 적나" 가 패널 수만큼 갈린다.
   const { closes: prices, reason: priceReason } = useSymbolCloses(sel);
 
   useEffect(() => {
     let alive = true;
-    (async () => { try { const r = await fetch('/api/feargreed', { cache: 'no-store' }); const d = await r.json(); if (alive) setFg(d?.crypto?.value ?? d?.value ?? 50); } catch {} })();
+    (async () => { const v = await fetchFearGreedValue(); if (alive) setFg(v); })();
     return () => { alive = false; };
   }, []);
 

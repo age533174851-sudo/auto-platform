@@ -43,7 +43,7 @@ export interface SymbolAssignment {
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
 // 종목 하나에 시간프레임 배정
-export function assignTimeframe(symbol: string, prices: number[], fearGreed = 50, maxLev = 5,
+export function assignTimeframe(symbol: string, prices: number[], fearGreed: number | null = null, maxLev = 5,
   evidence: EvidenceSource = 'DEMO'): SymbolAssignment {
   const r = detectRegime(prices);
   const atrPct = computeATRPct(prices);
@@ -114,7 +114,7 @@ export interface PortfolioAssignment {
 // 배정이 조용히 실측이 된다(`strategyFactory`와 같은 이유). 'MEASURED'라고
 // 명시하지 않은 것은 전부 DEMO로 취급한다.
 export function assignPortfolio(symbolPrices: { symbol: string; prices: number[] }[],
-  evidence: EvidenceSource, fearGreed = 50, maxLev = 5): PortfolioAssignment {
+  evidence: EvidenceSource, fearGreed: number | null = null, maxLev = 5): PortfolioAssignment {
   const source: EvidenceSource = evidence === 'MEASURED' ? 'MEASURED' : 'DEMO';
   const assignments = symbolPrices.map(({ symbol, prices }) =>
     assignTimeframe(symbol, prices, fearGreed, maxLev, source));
