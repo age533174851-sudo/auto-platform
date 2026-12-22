@@ -60,7 +60,12 @@ async function rawSend(channel: Channel, text: string): Promise<{ ok: boolean; e
       body: JSON.stringify({ chat_id: chat, text, parse_mode: 'HTML', disable_web_page_preview: true }),
       signal: AbortSignal.timeout(5000),
     });
-    if (!r.ok) { const e = await r.json().catch(() => ({})); return { ok: false, error: e?.description || `HTTP ${r.status}` }; }
+    const body = await r.json().catch(() => null);
+    // HTTP 수신만으로 Telegram 접수를 확정하지 않는다. 본문을 못 읽거나
+    // 명시적인 ok:true가 없으면 sent/감사로그에도 성공으로 적지 않는다.
+    if (!r.ok || body?.ok !== true) {
+      return { ok: false, error: body?.description || (r.ok ? 'telegram_unconfirmed' : `HTTP ${r.status}`) };
+    }
     return { ok: true };
   } catch (e: any) { return { ok: false, error: e?.message || 'telegram_error' }; }
 }
@@ -100,7 +105,19 @@ export async function dispatchAlert(a: AlertInput, sb?: any): Promise<AlertResul
 
     const bufKey = `${dedup}:buf`;
     const startKey = `${dedup}:bufstart`;
-    await redis.rpush(bufKey, JSON.stringify({ t: Date.now(), title: a.title, fields: a.fields || {} }));
+    const pushed = await redis.rpush(bufKey, JSON.stringify({ t: Date.now(), title: a.title, fields: a.fields || {} }));
+    // **버퍼에 실제로 들어갔을 때만 버퍼링이라고 말한다.**
+    //
+    // Redis가 없거나 명령이 실패하면 rpush는 null이다. 예전에는 그래도
+    // `buffered: true`를 돌려줬는데, 넣은 것이 없으니 5분 뒤 flush할 것도 없고
+    // 격상 카운트도 오르지 않는다 — 그 경고는 **영영 사라진다.** 같은 상황을
+    // critical 쪽은 이미 fail-open으로 적어 뒀다(아래 `set === null`). 여기도
+    // 같게 한다: 묶지 못하면 묶지 말고 지금 보낸다.
+    if (pushed == null) {
+      const res = await rawSend(channel, fmt(a));
+      await logAlert(sb, { ...base, sent: res.ok, throttled: false, aggregated_count: 1, error: res.ok ? null : res.error });
+      return { ok: res.ok, sent: res.ok, error: res.error, redis: redisAvailable() };
+    }
     await redis.expire(bufKey, WARN_BUFFER + 60);
     const started = await redis.get(startKey);
     if (!started) {
