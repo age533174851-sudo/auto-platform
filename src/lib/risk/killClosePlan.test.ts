@@ -440,6 +440,40 @@ export function runKillClosePlanTests() {
     eq(p.retainedProtective, 1);
   });
 
+  test('★ 심볼을 못 읽은 열린 포지션이 있으면 어느 심볼도 비어 있다고 치지 않는다', () => {
+    // 그 포지션이 ETHUSDT 일 수 있다. 222 는 그 포지션의 손절일 수 있다.
+    // `planKillClose`는 같은 줄을 "못 쓰는 대상"으로 세는데, 이쪽만
+    // 건너뛰면 닫지도 않은 포지션의 보호주문을 지운다.
+    for (const amount of [0.5, -0.5, null, '' as any, 'x' as any]) {
+      for (const symbol of [null, '', '  '] as any[]) {
+        const p = planKillCancelOnly({
+          positions: { ok: true, rows: [
+            { symbol: 'BTCUSDT', amount: 0.01 },
+            { symbol, amount },
+          ] },
+          openOrders: { ok: true, rows: [
+            { id: '111', symbol: 'BTCUSDT' },
+            { id: '222', symbol: 'ETHUSDT' },
+          ] },
+        });
+        eq(p.cancelIds.length, 0,
+          `★ 심볼 ${JSON.stringify(symbol)} · 수량 ${JSON.stringify(amount)} 포지션의 보호주문을 지웠다`);
+        eq(p.code, 'BLOCKED_POSITIONS_UNREAD');
+      }
+    }
+  });
+
+  test('심볼을 못 읽은 줄이라도 수량 0(플랫)이면 대기 주문 취소를 막지 않는다', () => {
+    const p = planKillCancelOnly({
+      positions: { ok: true, rows: [
+        { symbol: 'BTCUSDT', amount: 0.01 }, { symbol: null, amount: 0 },
+      ] },
+      openOrders: CANCEL_IN.openOrders,
+    });
+    eq(p.code, 'CANCEL_PENDING_ONLY');
+    eq(p.cancelIds.join(','), '222');
+  });
+
   test('★ 포지션을 못 읽으면 아무것도 취소하지 않는다', () => {
     const p = planKillCancelOnly({
       positions: { ok: false }, openOrders: CANCEL_IN.openOrders });
