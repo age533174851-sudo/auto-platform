@@ -474,6 +474,26 @@ export function runKillClosePlanTests() {
     eq(p.cancelIds.join(','), '222');
   });
 
+  test('★ C단계는 정본에서 없는 번호인 null/undefined/0 문자열을 취소하지 않는다', () => {
+    for (const id of ['null', 'undefined', '0', ' null ', ' undefined ', ' 0 ']) {
+      const p = planKillCancelOnly({ positions: { ok: true, rows: [] },
+        openOrders: { ok: true, rows: [{ id, symbol: 'ETHUSDT' }, { id: '222', symbol: 'ETHUSDT' }] } });
+      eq(p.cancelIds.join(','), '222');
+      eq(p.unidentifiedOrders, 1);
+    }
+  });
+
+  test('★ 종료 계획도 없는 번호를 남기고 유효한 기존 번호만 고른다', () => {
+    for (const id of ['null', 'undefined', '0', ' null ', ' undefined ', ' 0 ']) {
+      const p = planKillClose(IN({ openOrders: { ok: true, rows: [
+        { id, symbol: 'BTCUSDT' }, { id: '111', symbol: 'BTCUSDT' },
+      ] } }));
+      eq(p.cancelIds.join(','), '111');
+      eq(p.unidentifiedOrders, 1);
+      eq(p.mayClose, true);
+    }
+  });
+
   test('★ 포지션을 못 읽으면 아무것도 취소하지 않는다', () => {
     const p = planKillCancelOnly({
       positions: { ok: false }, openOrders: CANCEL_IN.openOrders });

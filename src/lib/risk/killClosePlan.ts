@@ -1,3 +1,5 @@
+import { hasStopOrderId } from '../engine/stopLedger';
+
 // src/lib/risk/killClosePlan.ts
 //
 // **긴급 종료의 순서와 범위 — 하나의 순수 판정.**
@@ -351,7 +353,7 @@ export function planKillClose(i: KillClosePlanInput | null | undefined): KillClo
     const s = sym(o?.symbol);
     const id = String(o?.id ?? '').trim();
     if (!s || !closeSymbols.has(s)) continue;   // 다른 심볼 — 건드리지 않는다
-    if (!id) { unidentified += 1; continue; }   // 번호를 못 읽었다 — 남긴다
+    if (!hasStopOrderId(id)) { unidentified += 1; continue; }   // 번호를 못 읽었다 — 남긴다
     cancelIds.push(id);
   }
 
@@ -550,7 +552,7 @@ export function planKillCancelOnly(i: {
     const id = String(o?.id ?? '').trim();
     if (!s) { unidentified += 1; continue; }
     if (occupied.has(s)) { retained += 1; continue; }   // 보호일 수 있다 — 남긴다
-    if (!id) { unidentified += 1; continue; }
+    if (!hasStopOrderId(id)) { unidentified += 1; continue; }
     cancelIds.push(id);
   }
 
