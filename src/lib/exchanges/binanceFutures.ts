@@ -12,6 +12,7 @@ import {
 export type { PositionRiskProvenance, SymbolPositionRisk };
 import { parseLossless, venueIdOf } from './losslessJson';
 import { quantizeOrder, qtyGridFor, type SymbolFilters } from './quantize';
+import { positionAmountOrNull } from '../engine/closeEvidence';
 
 const FUTURES_BASE         = 'https://fapi.binance.com';
 const TESTNET_FUTURES_BASE = 'https://demo-fapi.binance.com';
@@ -76,13 +77,21 @@ export async function getFuturesBalance(key: string, secret: string, testnet = t
     if (!Array.isArray(data)) {
       return { success: false, message: '잔고 응답이 배열이 아닙니다 — 읽지 못했습니다' };
     }
+    // 총자산은 원응답의 빈 칸·부분 숫자를 0으로 읽어서는 안 된다.
+    // 같은 응답에서 엄격한 뷰를 만든다. 기존 balances의 필터/반환 계약은
+    // 가용 증거금 등 다른 호출부가 사용하므로 그대로 보존한다.
+    const equityBalances = data.map((b: any) => ({
+      asset: b.asset,
+      balance: positionAmountOrNull(b.balance),
+      unrealizedPnl: positionAmountOrNull(b.crossUnPnl),
+    }));
     const balances: FuturesBalance[] = data
       .filter((b: any) => parseFloat(b.balance) !== 0 || parseFloat(b.availableBalance) !== 0)
       .map((b: any) => ({
         asset: b.asset, balance: parseFloat(b.balance),
         availableBalance: parseFloat(b.availableBalance), unrealizedPnl: parseFloat(b.crossUnPnl || '0'),
       }));
-    return { success: true, message: `${balances.length}개 자산`, balances };
+    return { success: true, message: `${balances.length}개 자산`, balances, equityBalances };
   } catch (e: any) { return { success: false, message: e.message || '잔고 조회 실패' }; }
 }
 

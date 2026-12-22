@@ -704,10 +704,59 @@ async function runEquityReadTests() {
   }
 
   {
-    const r = await bin([usdt({ balance: '0', availableBalance: '1', crossUnPnl: '0' })]);
+    const r = await bin([usdt({ balance: '0', availableBalance: '0', crossUnPnl: '0' })]);
     test('총자산 ④ 정상 0 잔고는 확인된 0 이다 (0 을 모름으로 바꾸지 않는다)', () => {
       eq(r.equity, 0);
       eq(r.error, null);
+    });
+  }
+
+  for (const [label, over] of [
+    ['잔고 숫자 뒤 글자', { balance: '1000junk' }],
+    ['잔고 16진 표기', { balance: '0x10' }],
+    ['잔고 배열', { balance: [1000] }],
+    ['미실현 없음', { crossUnPnl: undefined }],
+    ['미실현 null', { crossUnPnl: null }],
+    ['미실현 빈 글자', { crossUnPnl: '' }],
+    ['미실현 false', { crossUnPnl: false }],
+    ['미실현 16진 표기', { crossUnPnl: '0x10' }],
+    ['미실현 숫자 뒤 글자', { crossUnPnl: '-25junk' }],
+  ] as const) {
+    const r = await bin([usdt(over)]);
+    test(`총자산 원응답 ${label} → 모름`, () => {
+      eq(r.equity, null);
+      assert(!!r.error);
+    });
+  }
+
+  {
+    const v = new FakeVenue().on(BAL, { json: [usdt({
+      balance: '0', availableBalance: '0', crossUnPnl: '0',
+    })] });
+    const restore = v.install();
+    let r: any;
+    try {
+      const { getFuturesBalance } = await import('../../lib/exchanges/binanceFutures');
+      r = await getFuturesBalance(KEY, SECRET, true);
+    } finally { restore(); }
+    test('총자산 엄격한 뷰는 기존 balances의 0행 제외 계약을 보존한다', () => {
+      eq(r.success, true);
+      eq(r.balances.length, 0);
+      eq(r.equityBalances.length, 1);
+      eq(r.equityBalances[0].balance, 0);
+      eq(r.equityBalances[0].unrealizedPnl, 0);
+    });
+  }
+
+  for (const rows of [
+    [usdt({ balance: '0', availableBalance: '0', crossUnPnl: '0' }), usdt({})],
+    [usdt({}), usdt({ balance: '0', availableBalance: '0', crossUnPnl: '0' })],
+    [usdt({}), usdt({ balance: 'n/a' })],
+  ]) {
+    const r = await bin(rows);
+    test('총자산 중복 USDT 행은 첫 값으로 평가하지 않는다', () => {
+      eq(r.equity, null);
+      assert(!!r.error);
     });
   }
 

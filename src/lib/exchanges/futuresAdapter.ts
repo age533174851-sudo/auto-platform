@@ -290,16 +290,18 @@ export async function futuresEquityUsd(
     if (!bal?.success) {
       return { equity: null, error: String(bal?.message || '잔고 조회 실패') };
     }
-    const rows: any[] = Array.isArray(bal.balances) ? bal.balances : [];
-    const u = rows.find(b => b?.asset === 'USDT');
+    const rows: any[] = Array.isArray(bal.equityBalances) ? bal.equityBalances : [];
+    const usdtRows = rows.filter(b => b?.asset === 'USDT');
+    if (usdtRows.length > 1) {
+      return { equity: null, error: 'USDT 잔고 행이 중복되어 총자산을 확인하지 못했습니다' };
+    }
+    const u = usdtRows[0];
     // ── 못 읽은 칸을 0으로 채우지 않는다 ──
     //
-    // `getFuturesBalance`는 칸을 `parseFloat`로 읽어 못 읽으면 NaN을 준다.
-    // 예전에는 여기서 `Number(NaN || 0)`이 그 NaN을 **0**으로 바꿔
-    // 유한한 총자산으로 내보냈다 — `Number.isFinite` 관문은 이미 0이 된
-    // 값을 보므로 아무것도 막지 못했다. 그 값으로 status가 평가하면
-    // 낙폭 -100%로 킬스위치가 발동한다(D가 있으면 전량 청산).
-    // 미실현을 0으로 채우면 손실을 숨긴다 — 그것도 같은 거짓이다.
+    // 같은 원응답에서 정본으로 읽은 뷰에는 확인된 0행도 남아 있다.
+    // 기존 balances는 부분 숫자를 parseFloat로 읽고 빈 미실현을 0으로
+    // 채우며 0행을 빼므로, 그 뒤에서는 원래의 모름/0을 복구할 수 없다.
+    // 엄격한 뷰가 없으면 목록을 읽지 못한 것이다.
     const equityOf = (b: any): number | null => {
       const bal = positionAmountOrNull(b?.balance);
       const upnl = positionAmountOrNull(b?.unrealizedPnl);
