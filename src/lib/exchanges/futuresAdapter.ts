@@ -28,6 +28,7 @@
 import type { SymbolFilters } from './quantize';
 
 import { normalizeExchange } from './connection';
+import { positionAmountOrNull } from '../engine/closeEvidence';
 
 export type FuturesExchange = 'binance' | 'gate';
 
@@ -276,8 +277,10 @@ export async function futuresEquityUsd(
       const acct = await gf.getAccountGateFutures(key, secret, testnet);
       // Gate의 `total`은 미실현을 이미 포함한다. 그래도 칸이 없으면
       // 0으로 채우지 않는다 — 없는 것과 0은 다르다.
-      const total = Number(acct?.total);
-      if (!Number.isFinite(total)) {
+      // `Number()`는 `null`·`''`·공백을 0으로, `true`를 1로 바꾼다 —
+      // 그 0이 킬스위치에서 낙폭 -100%가 된다. 십진 정본으로 읽는다.
+      const total = positionAmountOrNull((acct as any)?.total);
+      if (total == null) {
         return { equity: null, error: 'Gate 계좌 응답에 total이 없습니다' };
       }
       return { equity: total, error: null };
@@ -287,20 +290,45 @@ export async function futuresEquityUsd(
     if (!bal?.success) {
       return { equity: null, error: String(bal?.message || '잔고 조회 실패') };
     }
-    const rows: any[] = Array.isArray(bal.balances) ? bal.balances : [];
-    const u = rows.find(b => b?.asset === 'USDT');
+    const rows: any[] = Array.isArray(bal.equityBalances) ? bal.equityBalances : [];
+    const usdtRows = rows.filter(b => b?.asset === 'USDT');
+    if (usdtRows.length > 1) {
+      return { equity: null, error: 'USDT 잔고 행이 중복되어 총자산을 확인하지 못했습니다' };
+    }
+    const u = usdtRows[0];
+    // ── 못 읽은 칸을 0으로 채우지 않는다 ──
+    //
+    // 같은 원응답에서 정본으로 읽은 뷰에는 확인된 0행도 남아 있다.
+    // 기존 balances는 부분 숫자를 parseFloat로 읽고 빈 미실현을 0으로
+    // 채우며 0행을 빼므로, 그 뒤에서는 원래의 모름/0을 복구할 수 없다.
+    // 엄격한 뷰가 없으면 목록을 읽지 못한 것이다.
+    const equityOf = (b: any): number | null => {
+      const bal = positionAmountOrNull(b?.balance);
+      const upnl = positionAmountOrNull(b?.unrealizedPnl);
+      if (bal == null || upnl == null) return null;
+      const v = bal + upnl;
+      return Number.isFinite(v) ? v : null;
+    };
     if (u) {
-      const v = Number(u.balance || 0) + Number(u.unrealizedPnl || 0);
-      return Number.isFinite(v)
+      const v = equityOf(u);
+      return v != null
         ? { equity: v, error: null }
-        : { equity: null, error: 'USDT 잔고를 숫자로 읽지 못했습니다' };
+        : { equity: null, error: 'USDT 잔고를 숫자로 읽지 못했습니다 — 0이라는 뜻이 아닙니다' };
     }
     if (rows.length === 0) {
       // **빈 목록을 0으로 읽지 않는다.** 권한이 없거나 응답 모양이
       // 바뀌었을 때도 빈 배열이 온다.
       return { equity: null, error: '잔고 목록이 비어 있습니다 — 0이라는 뜻이 아닙니다' };
     }
-    const sum = rows.reduce((a, b) => a + Number(b?.balance || 0) + Number(b?.unrealizedPnl || 0), 0);
+    // 한 줄이라도 못 읽으면 합계는 모름이다 — 그 줄을 0으로 치면 덜 센다.
+    let sum = 0;
+    for (const b of rows) {
+      const v = equityOf(b);
+      if (v == null) {
+        return { equity: null, error: `${String(b?.asset ?? '?')} 잔고를 숫자로 읽지 못해 합산하지 않았습니다` };
+      }
+      sum += v;
+    }
     return Number.isFinite(sum) ? { equity: sum, error: null } : { equity: null, error: '잔고 합산 실패' };
   } catch (e: any) {
     return { equity: null, error: String(e?.message || e) };
