@@ -6,6 +6,7 @@ import { confirmDialog } from '@/lib/confirm/dialog';
 import { EXCHANGE_META, exchangePermissionLabel } from '@/lib/exchanges/types';
 import type { ExchangeId, ConnectedExchange } from '@/lib/exchanges/types';
 import { showBinanceTestnetDiagnosis } from '@/lib/ui/binanceDiagnosisGate';
+import { readConnectionList } from '@/lib/ui/connectionList';
 
 // ── Theme ─────────────────────────────────────────────────────
 // 팔레트는 공용 하나만 쓴다. 복사본을 두면 테마를 바꿨을 때
@@ -42,6 +43,9 @@ export default function ExchangeConnectPage() {
   const [view, setView] = useState<'list'|'connect'|'detail'>('list');
   const [connections, setConnections] = useState<ConnectedExchange[]>([]);
   const [loading, setLoading] = useState(true);
+  // 연결 목록을 **못 읽은** 이유. null 이면 읽었다는 뜻이고, 그때만
+  // `connections.length === 0`이 「연결 없음」이다.
+  const [listErr, setListErr] = useState<string | null>(null);
   const [selExchange, setSelExchange] = useState<ExchangeId>('binance');
   const [selConn, setSelConn] = useState<ConnectedExchange|null>(null);
 
@@ -91,10 +95,18 @@ export default function ExchangeConnectPage() {
         if (sbc) { const { data } = await sbc.auth.getSession(); if (data?.session?.access_token) auth = `Bearer ${data.session.access_token}`; }
       } catch {}
       const r = await fetch('/api/exchange?action=list', { headers: auth ? { Authorization: auth } : {} });
-      const d = await r.json();
-      setConnections(Array.isArray(d.connections) ? d.connections : []);
+      const d = await r.json().catch(() => null);
+      // **`r.ok`를 본다.** 라우트는 DB 조회가 실패하면 500과 함께
+      // `connections: []`를 준다 — 그 빈 배열을 집으면 연결이 그대로 있는데
+      // 「연결된 거래소가 없습니다」가 되고, 사용자는 같은 키를 또 등록한다.
+      // 판정은 `readConnectionList` 한 곳에 있다.
+      const read = readConnectionList<ConnectedExchange>(r, d);
+      setConnections(read.connections ?? []);
+      setListErr(read.reason);
     } catch {
+      const read = readConnectionList(null, null);
       setConnections([]);
+      setListErr(read.reason);
     } finally {
       setLoading(false);
     }
@@ -375,9 +387,10 @@ export default function ExchangeConnectPage() {
                 </div>
               </div>
               <div style={{ display:'flex', alignItems:'center', gap:6 }}>
-                <div style={{ width:7, height:7, borderRadius:'50%', background: isConn ? T.grn : T.muted, flexShrink:0 }}/>
-                <div style={{ color: isConn ? T.grn : T.muted, fontSize:10, fontWeight:700 }}>
-                  {isConn ? `연결됨 (${myConns.length})` : '미연결'}
+                <div style={{ width:7, height:7, borderRadius:'50%', background: isConn ? T.grn : listErr ? T.ylw : T.muted, flexShrink:0 }}/>
+                <div style={{ color: isConn ? T.grn : listErr ? T.ylw : T.muted, fontSize:10, fontWeight:700 }}>
+                  {/* 목록을 못 읽었으면 「미연결」이라고 말할 근거가 없다 */}
+                  {isConn ? `연결됨 (${myConns.length})` : listErr ? '확인 불가' : '미연결'}
                 </div>
               </div>
               {ex.hasPassphrase && <div style={{ position:'absolute', top:8, right:8, background:'#7C3AED20', border:'1px solid #7C3AED40', borderRadius:6, padding:'1px 5px', fontSize:8, color:'#A78BFA' }}>PW</div>}
@@ -391,6 +404,20 @@ export default function ExchangeConnectPage() {
         <div style={{ display:'flex', flexDirection:'column', gap:8 }}>
           {[0,1].map(i => <Card key={i}><Skeleton h={60}/></Card>)}
         </div>
+      ) : listErr ? (
+        <Card style={{ textAlign:'center', padding:'24px 16px', borderColor: A(T.ylw,'50') }}>
+          <div style={{ fontSize:28, marginBottom:8 }}>⚠️</div>
+          <div style={{ color:T.ylw, fontSize:13, fontWeight:700 }}>연결 목록을 확인하지 못했습니다</div>
+          <div style={{ color:T.muted, fontSize:11, marginTop:4, lineHeight:1.6 }}>
+            {listErr}<br/>
+            저장된 연결이 지워진 것이 아니니 키를 다시 등록하지 마세요.
+          </div>
+          <button onClick={() => { void loadConnections(); }}
+            style={{ marginTop:10, padding:'6px 14px', background:'transparent', color:T.sub,
+              border:`1px solid ${T.border}`, borderRadius:8, fontSize:11, fontWeight:700, cursor:'pointer' }}>
+            다시 확인
+          </button>
+        </Card>
       ) : connections.length === 0 ? (
         <Card style={{ textAlign:'center', padding:'32px 16px' }}>
           <div style={{ fontSize:32, marginBottom:8 }}>🔌</div>
