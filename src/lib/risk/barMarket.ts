@@ -147,7 +147,7 @@ export function barsFromOhlcv(rows: unknown): Bar[] | null {
 }
 
 /**
- * 봉 사이 **가장 짧은 양의 간격.** 못 구하면 null.
+ * 시간순인 봉 사이 **가장 짧은 양의 간격.** 중복·역순이면 null.
  *
  * 주식은 주말·장 마감으로 구멍이 난다. 그래서 "모든 간격이 같다"로는
  * 볼 수 없고, **한 장 안에서 이어진 간격**인 최소값으로 본다.
@@ -156,7 +156,7 @@ export function minPositiveStepMs(bars: readonly Bar[]): number | null {
   let min: number | null = null;
   for (let i = 1; i < bars.length; i += 1) {
     const d = bars[i].openTime - bars[i - 1].openTime;
-    if (!(d > 0)) continue;
+    if (!(d > 0)) return null;
     if (min === null || d < min) min = d;
   }
   return min;
