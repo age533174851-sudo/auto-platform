@@ -67,6 +67,9 @@ export function StatusBadge({ status }: { status: 'live' | 'mock' | 'error' | 'm
     mock:    { text:'MOCK',    color:'#F59E0B' },
     error:   { text:'ERR',     color:'#EF4444' },
     loading: { text:'…',       color:'#64748B' },
+    unverified:{text:'미확인',color:'#F59E0B'},
+    delayed: {text:'지연',color:'#F59E0B'},
+    unavailable:{text:'시세 없음',color:'#64748B'},
   };
   const m = map[status] || map.loading;
   return (

@@ -1,5 +1,6 @@
 // src/app/api/market/route.ts — aggregates crypto + stocks + fx, supports tab/gainers/losers/trending
 import { NextRequest, NextResponse } from 'next/server';
+import {marketFeedStatus} from '@/lib/markets/stockQuote';
 export const dynamic = 'force-dynamic';
 
 const BASE = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
@@ -14,18 +15,21 @@ async function fetchInternal(path: string): Promise<any> {
 
 // Convert internal format → unified market row
 function toRow(item: any, category: string): any {
+  const stock=category==='stock';
   return {
     id:        item.id,
     nameKr:    item.nameKr,
     nameEn:    item.nameEn || item.id,
     sym:       item.sym  || item.id,
-    price:     item.price ?? 0,
-    priceUsd:  item.priceUsd ?? 0,
-    change24h: item.change24h ?? 0,
-    volume24h: item.volume24h ?? 0,
+    price:     item.price ?? (stock?null:0),
+    priceUsd:  item.priceUsd ?? (stock?null:0),
+    change24h: item.change24h ?? (stock?null:0),
+    volume24h: item.volume24h ?? (stock?null:0),
     category:  item.category || category,
     logo:      item.logo || item.logoId || item.id.toLowerCase(),
-    status:    item.status || 'mock',
+    status:    item.status || (stock?'unavailable':'mock'),
+    ...(stock?{source:item.source??'none',quote:item.quote??null,asOf:item.asOf??null,
+      currency:item.currency??null,eligibleForPaper:false,paperStatus:'DATA_REQUIRED'}:{}),
   };
 }
 
@@ -53,12 +57,18 @@ export async function GET(req: NextRequest) {
 
   // Tab / sort
   let sorted = [...all];
+  // Missing changes cannot become zero-percent winners/losers through JS coercion.
+  const byChange = (a:any,b:any,direction:number,absolute=false) => {
+    const av=a.change24h,bv=b.change24h;
+    if(av===null||bv===null)return av===bv?0:av===null?1:-1;
+    return direction*((absolute?Math.abs(av):av)-(absolute?Math.abs(bv):bv));
+  };
   if (tab === 'gainers') {
-    sorted = all.sort((a, b) => b.change24h - a.change24h);
+    sorted.sort((a, b) => byChange(a,b,-1));
   } else if (tab === 'losers') {
-    sorted = all.sort((a, b) => a.change24h - b.change24h);
+    sorted.sort((a, b) => byChange(a,b,1));
   } else if (tab === 'trending') {
-    sorted = all.sort((a, b) => Math.abs(b.change24h) - Math.abs(a.change24h));
+    sorted.sort((a, b) => byChange(a,b,-1,true));
   } else {
     // list: crypto first, then stocks, sorted by marketcap proxy (volume)
     sorted = all.sort((a, b) => {
@@ -70,21 +80,19 @@ export async function GET(req: NextRequest) {
   const data = sorted.slice(0, limit);
 
   // Determine overall status
-  const statuses = new Set([cryptoRes?.status, stocksRes?.status].filter(Boolean));
-  const overallStatus = statuses.has('live') && statuses.size > 1 ? 'mixed'
-    : statuses.has('live') ? 'live' : 'mock';
+  const overallStatus = marketFeedStatus(data.map(r=>r.status));
 
   const sources: string[] = [];
-  if (cryptoRes?.source) sources.push(cryptoRes.source);
-  if (stocksRes?.source)  sources.push(stocksRes.source);
+  if (data.some(r=>r.category==='crypto') && cryptoRes?.source) sources.push(cryptoRes.source);
+  if (data.some(r=>r.category==='stock') && stocksRes?.source) sources.push(stocksRes.source);
 
   return NextResponse.json({
     ok: true,
     status: overallStatus,
-    source: sources.length ? sources : ['mock'],
+    source: sources.length ? sources : ['none'],
     updatedAt: new Date().toISOString(),
     tab, category,
     total: all.length,
     data,
-  }, { headers: { 'Cache-Control': 'public, s-maxage=10, stale-while-revalidate=20' } });
+  }, { headers: { 'Cache-Control': data.some(r=>r.category==='stock') ? 'no-store' : 'public, s-maxage=10, stale-while-revalidate=20' } });
 }
