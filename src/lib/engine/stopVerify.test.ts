@@ -234,4 +234,60 @@ export function runStopVerifyTests() {
     const orders = [{ symbol: 'BTCUSDT', side: 'SELL', type: 'STOP_MARKET', stopPrice: 70000 }];
     eq(findAnyStop(orders, { symbol: 'BTCUSDT', positionSide: 'LONG' }).warning, null);
   });
+
+  console.log('[손절 조회 — 포지션을 줄이지 않는 STOP은 손절이 아니다 (#494)]');
+
+  // `STOP_MARKET SELL`이라도 `reduceOnly:false, closePosition:false`면
+  // 포지션을 닫는 주문이 아니라 **숏을 새로 여는 진입 예약**이다. 그것을
+  // 롱의 손절로 세면, 내가 건 손절이 사라진 포지션이 「손절 걸림」으로
+  // 통과한다 — 발동하면 롱은 그대로 두고 반대 포지션까지 연다.
+  const entryStop = (o: Partial<OpenOrderLike> = {}) =>
+    stop({ reduceOnly: false, closePosition: false, orderId: 66, ...o });
+
+  test('verify: 줄이지 않는 STOP만 있으면 걸렸다고 하지 않는다', () => {
+    const r = verifyStopAttached([entryStop()], WANT);
+    assert(r.status !== 'attached', `진입 예약을 손절로 셌다: ${r.status}`);
+    eq(r.orderId, null, '진입 예약 번호를 손절 번호로 연결하지 않는다');
+  });
+
+  test('verify: 줄이지 않는 STOP은 「없음」이 아니라 「확인 불가」 — 청산으로 몰지 않는다', () => {
+    // 주문이 실재하므로 증거가 부족한 것이지 확인된 부재가 아니다.
+    const r = verifyStopAttached([entryStop()], WANT);
+    eq(r.status, 'unknown');
+    eq(shouldUnwind(r), false);
+    assert(r.reason.includes('reduceOnly'), r.reason);
+  });
+
+  test('verify: 같은 자리에 진짜 손절이 함께 있으면 그것을 찾는다', () => {
+    const r = verifyStopAttached([entryStop(), stop({ closePosition: true, orderId: 7 })], WANT);
+    eq(r.status, 'attached');
+    eq(r.orderId, '7');
+    eq(verifyStopAttached([stop({ reduceOnly: true, closePosition: false })], WANT).status, 'attached');
+    eq(verifyStopAttached([stop({ reduceOnly: false, closePosition: true })], WANT).status, 'attached');
+  });
+
+  test('verify: 줄이는지 적혀 있지 않은 행은 예전처럼 본다', () => {
+    // 칸이 없는 것과 false라고 적힌 것은 다르다 — 없는 칸을 false로 읽어
+    // 멀쩡한 손절을 버리지 않는다.
+    eq(verifyStopAttached([stop({ reduceOnly: null, closePosition: null })], WANT).status, 'attached');
+    eq(verifyStopAttached([stop({ reduceOnly: false })], WANT).status, 'attached');
+  });
+
+  test('verify: 다른 자리의 진입 예약은 판정에 끼지 않는다', () => {
+    eq(verifyStopAttached([entryStop({ stopPrice: 120 })], WANT).status, 'missing');
+    eq(verifyStopAttached([entryStop({ symbol: 'ETHUSDT' })], WANT).status, 'missing');
+  });
+
+  test('findAnyStop: 줄이지 않는 STOP만 있으면 「손절 있음」이 아니다', () => {
+    const r = findAnyStop([entryStop()], LONG);
+    eq(r.status, 'unknown');
+    eq(r.orderId, null);
+    assert(r.reason.includes('reduceOnly'), r.reason);
+  });
+
+  test('findAnyStop: 진짜 손절이 함께 있으면 그것을 찾는다', () => {
+    const r = findAnyStop([entryStop(), stop({ closePosition: true, orderId: 8 })], LONG);
+    eq(r.status, 'attached');
+    eq(r.orderId, '8');
+  });
 }
