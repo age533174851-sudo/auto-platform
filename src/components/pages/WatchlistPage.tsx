@@ -11,10 +11,10 @@ import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
          LiquidationCalc, PositionSizer, RiskDashboard,
          InlineTVChart } from './SharedUI';
 import { useLogoMap } from '@/lib/hooks/useLogoMap';
+import { readWatchlist, subscribeWatchlist, isWatched, watchKey, addWatch, removeWatch } from '@/lib/ui/watchlistStore';
 
 
 function WatchlistPage({prices,currency,onNav,onOpenAsset,liveIds}:{prices:Asset[];currency:string;onNav:(tab:string)=>void;onOpenAsset?:(a:Asset,dest?:string)=>void;liveIds?:Set<string>}) {
-  const STORE = 'tg_watchlist_v2';
 
   /* ─── Full search DB (Korean names, clean) ─── */
   const WL_DB = [
@@ -114,27 +114,31 @@ function WatchlistPage({prices,currency,onNav,onOpenAsset,liveIds}:{prices:Asset
   };
 
   /* ─── State ─── */
-  const [wl,    setWl]     = useState<any[]>(()=>{ if(typeof window==='undefined') return []; try{return JSON.parse(localStorage.getItem(STORE)||'[]');}catch{return [];} });
+  // ★ **목록은 정본이 알려 주는 대로 그린다.** 처음 한 번 읽은 사본을 들고
+  //   있다가 통째로 다시 저장하면, 이 화면에서 연 상세 창(★)이 넣거나 뺀
+  //   종목이 다음 추가·제거에 되돌아간다(watchlistStore 머리말).
+  const [wl,    setWl]     = useState<any[]>(()=>readWatchlist());
+  useEffect(()=>{ setWl(readWatchlist()); return subscribeWatchlist(setWl); },[]);
   const [cat,   setCat]    = useState('코인');
   const [open,  setOpen]   = useState(false);
   const [q,     setQ]      = useState('');
   const [res,   setRes]    = useState<any[]>([]);
   const [toast, setToast]  = useState('');
 
-  const save  = (arr: any[]) => { setWl(arr); try{localStorage.setItem(STORE,JSON.stringify(arr));}catch{} };
   const flash = (m: string) => { setToast(m); setTimeout(()=>setToast(''),2500); };
 
   const openModal = () => { setOpen(true); setQ(''); setRes(WL_DB.slice(0,20)); };
   const search    = (v: string) => { setQ(v); setRes(searchWL(v)); };
-  const inWL      = (id: string) => wl.some(w=>w.id===id);
+  const inWL      = (id: string) => isWatched(wl, id);
 
   const add = (a: any) => {
     if (inWL(a.id)) { flash('이미 추가된 종목입니다.'); return; }
     const item={id:a.id,nameKr:a.nameKr,sym:a.sym,clr:a.clr,cat:a.cat,exchange:a.exchange,tv:a.tv,addedAt:new Date().toISOString()};
-    save([item,...wl]);
+    // 저장소의 **지금 값** 앞에 붙인다 — 화면 상태가 아니다.
+    setWl(addWatch(item));
     flash(`${a.nameKr} 추가됨 ✅`);
   };
-  const remove = (id: string) => { save(wl.filter(w=>w.id!==id)); flash('제거됨'); };
+  const remove = (id: string) => { setWl(removeWatch(id)); flash('제거됨'); };
 
   const CATS = [
     {id:'코인',   icon:'₿',  color:'#F7931A'},
@@ -150,11 +154,11 @@ function WatchlistPage({prices,currency,onNav,onOpenAsset,liveIds}:{prices:Asset
     '국내주식':['005930','000660','035420','035720','005380','000270'],
     'ETF':    ['SPY','QQQ','SOXL','TQQQ','SQQQ','ARKK','GLD'],
     '원자재':  ['XAUUSD','USOIL','DXY','SPX','NDX','VIX'],
-    '관심종목':wl.map(w=>w.id),
+    '관심종목':wl.map(w=>watchKey(w)).filter((k):k is string=>k!=null),
   };
   const displayIds = CAT_IDS[cat] || [];
   const displayRows = displayIds.map(id=>{
-    const db   = WL_DB.find(a=>a.id===id) || wl.find(w=>w.id===id);
+    const db   = WL_DB.find(a=>a.id===id) || wl.find(w=>watchKey(w)===id);
     const live = (prices||[]).find(p=>p.id===id);
     if (!db) return null;
     // **실제 시세를 받은 종목만 숫자를 그린다.**
