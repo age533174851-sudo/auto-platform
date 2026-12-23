@@ -288,6 +288,7 @@ import { runFeedbackTicketTests } from './src/lib/feedback/ticket.test';
 import { runCachedReadTests } from './src/lib/supabase/cachedRead.test';
 import { runFeedbackContextTests } from './src/lib/feedback/context.test';import { runPaperBotPerfTests, runPaperBotPerfViewTests } from './src/lib/engine/paperBotPerf.test';
 import { runNextRunTextTests } from './src/lib/ui/nextRunText.test';
+import { runPaperPositionsViewTests } from './src/lib/ui/paperPositionsView.test';
 import { runProtectiveOrderSupportTests } from './src/lib/ui/protectiveOrderSupport.test';
 import { runExecutionProfileTests } from './src/lib/execution/profile.test';
 import { runDedicated100xTests } from './src/lib/execution/dedicated100x.test';
@@ -553,7 +554,7 @@ runExecutionCostTests(); runMarketFreshnessTests(); runExitAuthorityTests(); run
 runExitLifecycleTests(); runStopMoveTests(); runScheduleCancelTests(); runDeploymentCheckTests(); runMigrationWaitTests(); runVercelRedeployTests(); runRunOutcomeTests(); runFirstEvalRaceTests();
 runTradeVenueTests(); runHighWaterTests(); runOrphanSweepTests(); runPaperAccountTests(); runPaperWiringTests(); runPaperOrderTelemetryTests(); runPaperUnifyTests(); runIngestPipelineTests();
 runScheduledExitRunnerTests(); runScalpSignalDiagnosisTests(); runRunStrategyDiagnosisTests(); runEntryWindowDueTests(); runForcedEntryWindowWakeTests(); runDailyForcedEntryTests(); runPaperBotPerfTests(); runPaperBotPerfViewTests();
-runNextRunTextTests(); runSyntheticSweepTests(); runCollectLimitsTests(); runVenuePositionOpsTests(); runCancelReceiptTests(); runKillSwitchSelfHealTests(); runProtectiveReadbackTests(); runStrategyFactoryTests();
+runNextRunTextTests(); runPaperPositionsViewTests(); runSyntheticSweepTests(); runCollectLimitsTests(); runVenuePositionOpsTests(); runCancelReceiptTests(); runKillSwitchSelfHealTests(); runProtectiveReadbackTests(); runStrategyFactoryTests();
 runRiskStoreTests();
 runPositionCloseTests();
 runGateSpotBalanceTests();
