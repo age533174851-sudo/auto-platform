@@ -25,6 +25,8 @@
 // '수량 0'이 뜨고, 사용자는 자기가 잘못 적었다고 읽는다. 실제로는 가격이나
 // 잔고를 못 읽은 것이다.
 
+import { positionAmountOrNull } from '../engine/closeEvidence';
+
 export type QuantityInputMode =
   /** 코인 개수 (0.2079 BTC) */
   | 'BASE_ASSET'
@@ -94,11 +96,20 @@ export interface QuantityConvertResult {
   reason: string;
 }
 
-const num = (v: any): number | null => {
-  if (v == null || v === '' || typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-};
+/**
+ * 적은 값을 수로 읽는다 — **정본 하나를 쓴다.**
+ *
+ * 왜 `Number()` 가 아닌가
+ * ──────────────────────
+ * `Number('0x10')` 은 16이다. 화면이 그 16을 본문에 실어 보내면 서버의
+ * 거부 규칙은 **이미 수가 된 16** 만 보므로 통과시킨다. 실제로 주문판에서
+ * 지정가 칸에 `0x10` 을 적고 USDT 총액 1000 을 적으면, 환산 기준가가
+ * 50,000 대신 16이 되어 **62.5개**가 나갔다(의도는 0.02개).
+ *
+ * 그래서 진법 글자(`0x` · `0b` · `0o`)는 읽지 못한 것으로 둔다. 사람이
+ * 적는 십진수(`0.5` · `1e2` · `+3` · ` 2 `)는 그대로 읽는다.
+ */
+const num = (v: any): number | null => positionAmountOrNull(v);
 const pos = (v: any): number | null => {
   const n = num(v);
   return n != null && n > 0 ? n : null;

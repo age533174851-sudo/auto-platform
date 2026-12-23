@@ -19,15 +19,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import { targetQuery, type PaperTarget } from './paperTarget';
 
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
+
 export interface PaperLedgerPosition {
   id: string;
   symbol: string;
   side: string;
-  fillPrice: number;
-  quantity: number;
-  notional: number;
-  leverage: number;
-  margin: number;
+  // **못 읽은 칸은 null 이다.** 라우트가 `Number()`로 내보내던 시절에도
+  // NaN 은 JSON 에서 null 이 됐으므로 이 타입은 이미 사실과 달랐다.
+  fillPrice: number | null;
+  quantity: number | null;
+  notional: number | null;
+  leverage: number | null;
+  margin: number | null;
   stopLoss: number | null;
   takeProfit: number | null;
   liquidationPrice: number | null;
@@ -40,6 +44,8 @@ export interface PaperLedger {
   available: number | null;
   /** 가용을 못 읽은 사유. 화면이 그대로 적는다 */
   availableUnknownReason: string | null;
+  /** 잔고 칸 자체를 수로 읽지 못한 사유. **0으로 적지 않기 위해 있다** */
+  balanceUnknownReason: string | null;
   balance: number | null;
   openPositions: PaperLedgerPosition[];
   /** 읽기 실패 사유. 성공이면 null */
@@ -84,6 +90,7 @@ export function usePaperLedger(target: PaperTarget, enabled = true): PaperLedger
   const [unknownReason, setUnknownReason] = useState<string | null>(null);
   const [balance, setBalance] = useState<number | null>(null);
   const [positions, setPositions] = useState<PaperLedgerPosition[]>([]);
+  const [balanceUnknownReason, setBalanceUnknownReason] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
 
@@ -105,7 +112,7 @@ export function usePaperLedger(target: PaperTarget, enabled = true): PaperLedger
     let cancelled = false;
     setState('LOADING');
     setAvailable(null); setBalance(null); setPositions([]); setError(null);
-    setUnknownReason(null);
+    setUnknownReason(null); setBalanceUnknownReason(null);
     (async () => {
       try {
         const r = await fetch(`/api/paper/positions${query}`, {
@@ -122,9 +129,12 @@ export function usePaperLedger(target: PaperTarget, enabled = true): PaperLedger
           return;
         }
         const acct = d.account || {};
-        setBalance(acct.balance == null ? null : Number(acct.balance));
-        setAvailable(acct.available == null ? null : Number(acct.available));
+        // `== null` 가드는 **깨진 글자를 막지 못한다** — `'0x10'`도 `true`도
+        // null 이 아니다. 판정은 라우트와 같은 정본을 쓴다.
+        setBalance(positionAmountOrNull(acct.balance));
+        setAvailable(positionAmountOrNull(acct.available));
         setUnknownReason(acct.availableUnknownReason ?? null);
+        setBalanceUnknownReason(acct.balanceUnknownReason ?? null);
         setPositions(Array.isArray(d.openPositions) ? d.openPositions : []);
         setState('READY');
       } catch (e: any) {
@@ -137,7 +147,7 @@ export function usePaperLedger(target: PaperTarget, enabled = true): PaperLedger
   }, [query, enabled, tick]);
 
   return {
-    state, available, availableUnknownReason: unknownReason, balance,
+    state, available, availableUnknownReason: unknownReason, balance, balanceUnknownReason,
     openPositions: positions, error, reload,
   };
 }

@@ -90,10 +90,40 @@ export interface ClosePositionView {
 
 const unknown = (reason: string): CloseValue => ({ kind: 'UNKNOWN', reason });
 
+/**
+ * **수로 읽을 수 있는 칸인가.** 판정이 한 곳에 있어야 줄마다 갈리지 않는다.
+ *
+ * `Number()` 에 그냥 넘기면 수가 아닌 것이 수가 된다 — 실측(2026-12-08):
+ *
+ *     Number(true) === 1      Number([]) === 0      Number('') === 0
+ *
+ * 그래서 **`number` 이거나, 수로 읽히는 비어 있지 않은 문자열**만 받는다.
+ * `boolean`·배열·객체·빈 문자열은 수가 아니다. 장부가 그 칸을 주지 않은
+ * 것을 「0」으로 적지 않기 위한 것이다.
+ */
+const finiteOr = (v: unknown): number | null => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  if (t === '') return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
+};
+
 const numberOr = (v: unknown, kind: 'PRICE' | 'QTY' | 'MONEY', reason: string): CloseValue => {
+  // ★ 아래 한 줄은 판정을 바꾸지 않는다 — `finiteOr` 가 이미 같은 세 모양을
+  //   거부한다. 그래도 **지우지 않는다.**
+  //
+  //   `scripts/cta-verdict-mutations.mjs` 의 MUT-W12(★ 없는 손절가를 0으로
+  //   적는다)가 **이 문구를 겨냥한다.** 이 줄을 없애면 그 변이를 적용할 수
+  //   없어 「판정불가」가 되고, 그건 "이 방어가 시험으로 덮여 있다"는 증거가
+  //   사라진 것이다. 실제로 그렇게 됐고 CI 가 막았다(#997 verify
+  //   job 147135873230: `검출 40 / 누락 0 / 판정불가 1`).
+  //
+  //   관문이 옳다 — 검사기를 고쳐 통과시키지 않고 앵커를 되살린다.
   if (v == null || v === '' || typeof v === 'boolean') return unknown(reason);
-  const n = Number(v);
-  return Number.isFinite(n) ? { kind, amount: n } : unknown(reason);
+  const n = finiteOr(v);
+  return n == null ? unknown(reason) : { kind, amount: n };
 };
 
 /**
@@ -116,9 +146,21 @@ export function closeRows(p: ClosePositionView): CloseRow[] {
     },
     {
       key: 'LEVERAGE', label: '레버리지',
-      value: p.leverage == null || !Number.isFinite(Number(p.leverage))
-        ? unknown('배율을 읽지 못했습니다')
-        : { kind: 'TEXT', text: `${Number(p.leverage)}배` },
+      // ★ 이 줄만 `numberOr` 를 쓰지 않고 따로 읽고 있었다 — 같은 파일
+      //   안에서 경로가 둘이면 언젠가 갈린다(`CLAUDE.md` 고장 ②).
+      //   실측(2026-12-08)으로 갈려 있었다: 옆줄 「수량」은 `true` 를
+      //   「읽지 못했습니다」로 막는데 이 줄은 **「1배」로 적었고**,
+      //   `''`·`[]`·`false` 는 **「0배」**, `-3` 은 **「-3배」**였다.
+      //   되돌릴 수 없는 청산을 누르기 직전 화면이다.
+      //
+      //   배율은 **0 이하일 수 없다.** 0배는 포지션이 아니고 음수 배율은
+      //   방향을 뜻하지 않는다(방향은 `side` 칸이다). 둘 다 「모름」이다.
+      value: (() => {
+        const lev = finiteOr(p.leverage);
+        if (lev == null) return unknown('배율을 읽지 못했습니다');
+        if (lev <= 0) return unknown('배율이 0 이하입니다 — 배율로 쓰지 않습니다');
+        return { kind: 'TEXT' as const, text: `${lev}배` };
+      })(),
     },
     {
       key: 'MARGIN', label: '증거금',

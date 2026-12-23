@@ -72,6 +72,9 @@ export interface CheckLike {
   conclusion: CheckConclusion;
   /** 이 검사가 어느 커밋에서 돌았는가 */
   headSha?: string | null;
+  /** Actions execution evidence; it may exist without a check-run/job. */
+  source?: 'workflow_run';
+  runId?: number;
 }
 
 /** commit status API(Vercel 등이 쓴다) */
@@ -95,8 +98,10 @@ export interface PrFacts {
   mergeable: boolean | null;
   /** 'clean' | 'dirty' | 'blocked' | 'behind' | 'unstable' | 'unknown' … */
   mergeableState: string;
-  checks: CheckLike[];
-  statuses: StatusLike[];
+  /** 이 head 의 검사 목록. **못 읽었으면 null** (빈 배열은 "읽었고 없다") */
+  checks: CheckLike[] | null;
+  /** 이 head 의 커밋 상태 목록. **못 읽었으면 null** */
+  statuses: StatusLike[] | null;
   /** 해결되지 않은 리뷰 스레드 수. **못 읽었으면 null** */
   unresolvedThreads: number | null;
   /** 변경을 요청한 리뷰 수. **못 읽었으면 null** */
@@ -115,6 +120,7 @@ export type GateCode =
   | 'CHECKS_FAILED'
   | 'CHECKS_PENDING'
   | 'CHECKS_MISSING'
+  | 'CHECKS_UNREADABLE'
   | 'REQUIRED_CHECK_MISSING'
   | 'CHECKS_STALE'
   | 'REVIEW_UNRESOLVED'
@@ -133,9 +139,9 @@ export interface GateVerdict {
 
 /** 실패로 취급하는 결론. **성공이 아닌 것은 성공이 아니다** */
 const BAD_CONCLUSIONS = new Set([
-  'failure', 'cancelled', 'timed_out', 'action_required', 'stale',
+  'failure', 'cancelled', 'timed_out', 'action_required', 'stale', 'startup_failure',
 ]);
-/** 통과로 볼 수 있는 결론. neutral·skipped는 '안 돌았지만 막지 않는다'는 뜻이다 */
+/** 선택 검사에서 막지 않는 결론. 필수 검사는 success만 인정한다. */
 const OK_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 
 /**
@@ -240,6 +246,23 @@ export function autoMergeTechnicalGate(pr: PrFacts): GateVerdict {
   //
   //    그리고 자기 자신은 세지 않는다. 자기가 도는 중에 자기를 기다리면
   //    끝나지 않는다 — 위 SELF_CHECK_NAME 설명 참고.
+  // ★ **못 읽은 것은 통과가 아니다.** 예전에는 조회가 실패하면 사실을
+  //   만드는 쪽(`scripts/lib/pr-facts.mjs`)이 빈 배열을 적었다. 검사
+  //   쪽은 아래 `REQUIRED_CHECKS` 가 우연히 막아 줬지만 **상태 쪽은
+  //   막는 것이 없었다** — `/commits/{sha}/status` 에 502 하나가 나면
+  //   `vercel/deploy(failure)` 가 사라지고 판정이 `CHECKS_FAILED` 에서
+  //   `OK` 로 바뀌었다(돌려서 확인했다). 빈 배열("읽었고 없다")은
+  //   아래 `CHECKS_MISSING` 이 그대로 보고, null 은 여기서 막는다.
+  if (pr.checks == null || pr.statuses == null) {
+    const which = [pr.checks == null ? '검사' : null,
+                   pr.statuses == null ? '커밋 상태' : null].filter(Boolean);
+    return {
+      merge: false, code: 'CHECKS_UNREADABLE', details: d,
+      reason: `${which.join(' · ')} 목록을 읽지 못했습니다 — 읽지 못한 것을 `
+            + '"없다"로 읽지 않습니다. 다음 신호에서 다시 봅니다',
+    };
+  }
+
   const others = pr.checks.filter(c => c.name !== SELF_CHECK_NAME);
   const self = pr.checks.length - others.length;
   if (self > 0) d.push(`자동 머지 판정 자신의 검사 ${self}건은 세지 않았습니다`);
@@ -264,13 +287,26 @@ export function autoMergeTechnicalGate(pr: PrFacts): GateVerdict {
   // (PR #119에서 실제로 났다), 그때는 '있는 것이 다 초록'이 되어 통과한다.
   //
   // 이름으로 확인한다. 없으면 못 돈 것이고, **확인하지 못한 것은 통과가 아니다.**
-  const absent = REQUIRED_CHECKS.filter(
+  // 샤드 완료 이벤트와 합산 check-run 생성 사이에도 병합하지 않는다.
+  // 100X 경로 필터 밖 변경에는 존재하지 않는 검사를 요구하지 않는다.
+  const required = mine.some(c => c.name.startsWith('100X 전수 변이 shard '))
+    ? [...REQUIRED_CHECKS, '100X 전수 합산 · 누락 0 증명'] : REQUIRED_CHECKS;
+  const absent = required.filter(
     name => !mine.some(c => c.name === name));
   if (absent.length > 0) {
     return {
       merge: false, code: 'REQUIRED_CHECK_MISSING', details: d,
       reason: `이 커밋(${pr.headSha.slice(0, 7)})에서 필수 검사가 돌지 않았습니다: ${absent.join(' · ')} — `
             + '다른 검사가 초록이어도 합치지 않습니다. 워크플로를 다시 돌린 뒤에 판단합니다',
+    };
+  }
+
+  const requiredNotSuccessful = mine.filter(c => required.includes(c.name)
+    && c.status === 'completed' && c.conclusion !== 'success');
+  if (requiredNotSuccessful.length > 0) {
+    return {
+      merge: false, code: 'CHECKS_FAILED', details: d,
+      reason: `필수 검사가 성공으로 끝나지 않았습니다: ${requiredNotSuccessful.map(c => `${c.name}(${c.conclusion})`).join(' · ')}`,
     };
   }
 
@@ -299,7 +335,8 @@ export function autoMergeTechnicalGate(pr: PrFacts): GateVerdict {
 
   // 끝났는데 결론이 성공 계열이 아닌 것 — 모르는 값도 여기서 걸린다.
   const unknown = mine.filter(c =>
-    c.status === 'completed' && !OK_CONCLUSIONS.has(String(c.conclusion)));
+    c.status === 'completed' && (c.source === 'workflow_run'
+      ? c.conclusion !== 'success' : !OK_CONCLUSIONS.has(String(c.conclusion))));
   if (unknown.length > 0) {
     return {
       merge: false, code: 'CHECKS_FAILED', details: d,

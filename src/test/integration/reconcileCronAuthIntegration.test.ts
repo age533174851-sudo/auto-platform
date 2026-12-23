@@ -15,6 +15,10 @@ type AuthCase = {
   querySecret?: string | null;
   expectedStatus: number;
   expectedDb: boolean;
+  /** 장부가 돌려줄 미확정 줄 (기본: 없음) */
+  rows?: any[];
+  /** graceSec 쿼리 원문. undefined면 붙이지 않는다 */
+  graceSec?: string;
 };
 
 export async function runReconcileCronAuthIntegrationTests(): Promise<void> {
@@ -39,7 +43,7 @@ export async function runReconcileCronAuthIntegrationTests(): Promise<void> {
           select(_columns: string) { return this; },
           in(_column: string, _statuses: string[]) { return this; },
           order(_column: string, _opts: any) { return this; },
-          limit(_count: number) { return Promise.resolve({ data: [], error: null }); },
+          limit(_count: number) { return Promise.resolve({ data: c.rows ?? [], error: null }); },
         };
       },
     };
@@ -56,6 +60,7 @@ export async function runReconcileCronAuthIntegrationTests(): Promise<void> {
     const url = new URL('https://example.test/api/cron/reconcile');
     url.searchParams.set('dry', '1');
     if (c.querySecret != null) url.searchParams.set('secret', c.querySecret);
+    if (c.graceSec !== undefined) url.searchParams.set('graceSec', c.graceSec);
     const request: any = {
       nextUrl: url,
       url: url.toString(),
@@ -127,6 +132,43 @@ export async function runReconcileCronAuthIntegrationTests(): Promise<void> {
         eq(got.body.ok, true, 'valid header must still reach empty-result success');
         eq(got.body.targets, 0);
       }
+    });
+  }
+
+  // ── #456: graceSec를 안 주면 90초가 아니라 0초였다 ──
+  //
+  //   `Number(searchParams.get('graceSec'))`는 파라미터가 없을 때
+  //   `Number(null) === 0`이다. 그래서 **기본 호출**이 유예 0초로 돌았고,
+  //   5초 전에 나간 UNKNOWN 주문까지 방문 대상이 됐다 — 진행 중인 요청을
+  //   앞질러 "거래소에 없음"으로 확정할 수 있는 자리다.
+  //   dry=1이라 실제 대조·거래소 호출은 없다. 계획(targets)만 본다.
+  console.log('[통합 — reconcile 크론 기본 유예 90초 (#456)]');
+  const AUTH = 'Bearer ' + SECRET;
+  const rowAged = (ageMs: number) => [{
+    id: 'o1', user_id: 'u1', connection_id: 'c1', status: 'UNKNOWN',
+    created_at: new Date(Date.now() - ageMs).toISOString(), symbol: 'BTCUSDT',
+  }];
+  type GraceCase = { label: string; ageMs: number; graceSec?: string; targets: number };
+  const graceCases: GraceCase[] = [
+    { label: 'graceSec 없음 + 5초 전 UNKNOWN → 대상 아님 (기본 90초)', ageMs: 5_000, targets: 0 },
+    { label: 'graceSec 없음 + 60초 전 UNKNOWN → 대상 아님', ageMs: 60_000, targets: 0 },
+    { label: 'graceSec 없음 + 120초 전 UNKNOWN → 대상', ageMs: 120_000, targets: 1 },
+    { label: 'graceSec= (빈 값) → 기본 90초', ageMs: 5_000, graceSec: '', targets: 0 },
+    { label: 'graceSec=abc → 기본 90초', ageMs: 5_000, graceSec: 'abc', targets: 0 },
+    { label: 'graceSec=-1 → 기본 90초', ageMs: 5_000, graceSec: '-1', targets: 0 },
+    { label: '명시적 graceSec=0 → 즉시 대상', ageMs: 5_000, graceSec: '0', targets: 1 },
+    { label: 'graceSec=3 → 5초 전 주문은 대상', ageMs: 5_000, graceSec: '3', targets: 1 },
+  ];
+  for (const g of graceCases) {
+    const got = await hit({
+      label: g.label, configured: true, authorization: AUTH,
+      expectedStatus: 200, expectedDb: true, rows: rowAged(g.ageMs), graceSec: g.graceSec,
+    });
+    test('#456 ' + g.label, () => {
+      eq(got.status, 200, 'dry-run must succeed');
+      eq(got.body.ok, true);
+      eq(got.body.targets, g.targets, 'reconcile grace window misread');
+      eq(got.venueCalls, 0, 'dry-run must not contact an exchange');
     });
   }
 }

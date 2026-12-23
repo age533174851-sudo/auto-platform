@@ -1,3 +1,4 @@
+import { confirmedFlatPosition } from './protectionLedger';
 import { venueIdOf } from '../exchanges/losslessJson';
 // src/lib/engine/orderOwnership.ts
 //
@@ -278,12 +279,13 @@ export function orphanCleanupPlan(i: {
 }): CleanupPlan {
   const empty = { cancel: [] as string[], keep: [] as CleanupPlan['keep'] };
 
-  if (!i.position || i.position.ok !== true) {
+  if (!i.position || i.position.ok !== true ||
+      (i.position.found !== true && !confirmedFlatPosition(i.position))) {
     return { ...empty, ok: false, code: 'POSITION_UNKNOWN',
-      reason: '포지션을 조회하지 못해 고아 여부를 판단할 수 없습니다 — '
+      reason: '포지션 0을 확인하지 못해 고아 여부를 판단할 수 없습니다 — '
         + '살아 있는 포지션의 손절을 지울 수 있으므로 아무것도 취소하지 않습니다' };
   }
-  if (i.position.found) {
+  if (i.position.found === true) {
     return { ...empty, ok: false, code: 'POSITION_OPEN',
       reason: `포지션이 남아 있습니다${i.position.qty != null ? ` (${i.position.qty})` : ''} — `
         + '이 조건부 주문들은 고아가 아니라 그 포지션의 방어선입니다' };
@@ -379,11 +381,11 @@ export function residualVerdict(i: {
   const known = (i.ownedIds ?? []).filter(Boolean).map(String);
   const none = { mine: [] as string[], unknown: [] as string[], foreign: [] as string[], knownStillPresent: [] as string[] };
 
-  if (!i.position || i.position.ok !== true || i.position.found) {
+  if (!confirmedFlatPosition(i.position)) {
     return { ...none, ok: false, code: 'POSITION_NOT_ZERO',
-      reason: i.position?.ok !== true
-        ? '포지션을 재조회하지 못했습니다 — 0이라고 적지 않습니다'
-        : `포지션이 남아 있습니다${i.position.qty != null ? ` (${i.position.qty})` : ''}` };
+      reason: i.position?.ok === true && i.position.found === true
+        ? `포지션이 남아 있습니다${i.position.qty != null ? ` (${i.position.qty})` : ''}`
+        : '포지션 0을 재조회로 확인하지 못했습니다 — 0이라고 적지 않습니다' };
   }
   if (i.orders == null) {
     return { ...none, ok: false, code: 'ORDERS_UNKNOWN',

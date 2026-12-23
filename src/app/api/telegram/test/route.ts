@@ -6,6 +6,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { dispatchAlert } from '@/lib/notify/alerts';
 import { redisAvailable } from '@/lib/redis';
+// 서버의 기본 시간대는 UTC 다 — 시각은 KST 정본으로 적는다
+import { fmtKst } from '@/lib/autotrade/nextRun';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -48,7 +50,7 @@ export async function POST(req: NextRequest) {
     eventType: 'test', exchange: 'binance', mode: 'TESTNET',
     title: `${channel.toUpperCase()} Bot 테스트 (${severity})`,
     message: '✅ TRAIGO 알림 연결 확인',
-    fields: { Time: new Date().toLocaleString('ko-KR'), Redis: redis ? '연결됨' : '미연결(fail-open)' },
+    fields: { Time: fmtKst(Date.now()), Redis: redis ? '연결됨' : '미연결(fail-open)' },
   }, sb);
 
   return NextResponse.json({ ok: res.ok, redis, sent: res.sent, throttled: res.throttled, buffered: res.buffered, error: res.error, message: res.error ? `발송 실패: ${res.error}` : (res.buffered ? '버퍼링됨(5분 후 묶음 발송)' : res.sent === false ? 'info는 로그만 저장' : '발송 완료') });

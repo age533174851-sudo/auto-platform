@@ -134,4 +134,208 @@ export function runCloseEvidenceTests() {
       }
     }
   });
+
+  console.log('[청산 증거 — 종목을 못 읽은 줄은 「그 종목이 없다」가 아니다]');
+
+  // 2026-12-05 실측 RED. 이 파일 맨 위가 적어 둔 고장이 **한 겹 위에**
+  // 남아 있었다. 목록 모양은 막았는데, **목록 안의 한 줄**을 못 읽는
+  // 경우는 `continue`로 건너뛰어져 "그 종목 없음"이 됐다.
+  //
+  // 실제로 돌려 받은 답 (전부 `retry: false` — 다음 주기에 다시 보지도
+  // 않는다):
+  //   { ok: true, positions: [{ amount: 0.5 }] }            → CLOSED_CONFIRMED
+  //   { ok: true, positions: [{ symbol: '', amount: 0.5 }] } → CLOSED_CONFIRMED
+  //   { ok: true, positions: [{ symbol: 12345, … }] }       → CLOSED_CONFIRMED
+  //   { ok: true, positions: [null] }                       → CLOSED_CONFIRMED
+  //   { ok: true, positions: ['BTCUSDT 0.5'] }              → CLOSED_CONFIRMED
+  //
+  // 못 읽은 그 줄이 **바로 그 포지션일 수 있다.** 그러면 열려 있는
+  // 포지션에 장부가 CLOSED를 적고 아무도 다시 안 본다.
+
+  const shapes: Array<[string, any]> = [
+    ['symbol 칸이 없는 줄', { amount: 0.5 }],
+    ['symbol 이 빈 문자열', { symbol: '', amount: 0.5 }],
+    ['symbol 이 공백뿐', { symbol: '   ', amount: 0.5 }],
+    ['symbol 이 숫자 (API 필드형 변경이 이 모양이다)', { symbol: 12345, amount: 0.5 }],
+    ['symbol 이 객체', { symbol: { s: 'BTCUSDT' }, amount: 0.5 }],
+    ['줄 자체가 null', null],
+    ['줄이 객체가 아니다', 'BTCUSDT 0.5'],
+  ];
+
+  test('★ 종목을 못 읽은 줄을 「그 종목 없음」으로 읽지 않는다', () => {
+    for (const [label, row] of shapes) {
+      const r = readPositions({ ok: true, positions: [row] }, 'BTCUSDT');
+      eq(r.ok, false, label);
+      eq(r.unreadableRows, 1, label);
+      const v = closeVerdict({ before: r });
+      eq(v.closed, false, label);
+      eq(v.code, 'READ_FAILED', label);
+      eq(v.retry, true, label);          // 다음 주기에 다시 본다
+      eq(v.needsReconcile, true, label);
+      assert(!v.reason.includes('이미 닫혀'), `${label}: ${v.reason}`);
+    }
+  });
+
+  test('★ 다른 종목이 읽혀도 미상 줄이 있으면 「없다」를 증명하지 못한다', () => {
+    // 미상 줄이 BTCUSDT 일 수 있다. ETHUSDT 를 읽은 것이 BTCUSDT 의
+    // 부재를 증명하지 않는다.
+    const r = readPositions(
+      { ok: true, positions: [{ symbol: 'ETHUSDT', amount: 2 }, { amount: 0.5 }] }, 'BTCUSDT');
+    eq(r.ok, false);
+    eq(r.unreadableRows, 1);
+    eq(closeVerdict({ before: r }).closed, false);
+  });
+
+  test('★ 헤지 한쪽이 0 이어도 미상 줄이 있으면 닫힘이 아니다', () => {
+    // 0 인 줄은 그 방향이 비었다는 뜻일 뿐이다. 미상 줄이 반대 방향일
+    // 수 있다.
+    const r = readPositions(
+      { ok: true, positions: [{ symbol: 'BTCUSDT', amount: 0 }, { amount: 9 }] }, 'BTCUSDT');
+    eq(r.ok, false);
+    eq(closeVerdict({ before: r }).closed, false);
+  });
+
+  test('★ 미상 줄 수가 장부 한 줄에 남는다', () => {
+    const v = closeVerdict({
+      before: readPositions({ ok: true, positions: [null, { amount: 1 }] }, 'BTCUSDT') });
+    const line = exitReasonLine('시간 청산', v);
+    assert(line.includes('RECONCILE_REQUIRED'), line);
+    assert(line.includes('2개'), line);          // 못 읽은 줄 수가 적힌다
+    assert(line.includes('BTCUSDT'), line);      // 어느 종목을 물었는지
+    assert(line.length <= 300, '칸 길이를 넘지 않아야 한다');
+  });
+
+  test('★ 목록을 아예 못 받았으면 미상 줄 수는 0 이 아니라 「세어 본 적 없음」이다', () => {
+    const r = readPositions({ success: false, message: '-2015' }, 'BTCUSDT');
+    eq(r.ok, false);
+    eq(r.unreadableRows, undefined);   // 0 으로 적지 않는다
+  });
+
+  console.log('[청산 증거 — 어느 종목을 묻는지 모르면 닫혔다고 답하지 않는다]');
+
+  test('★ 빈 종목으로 물으면 정상 목록이어도 닫힘이 아니다', () => {
+    // 실측: '' · '   ' · null · undefined · 0 전부 CLOSED_CONFIRMED 였다.
+    // `norm(0)` 이 '0' 이라 빈 값만 보던 첫 판은 숫자 0 을 통과시켰다 —
+    // 줄에 건 규칙("비어 있지 않은 문자열만 종목")을 질문에도 걸어야
+    // 같은 결함이 한 겹 위에 남지 않는다.
+    for (const bad of ['', '   ', null, undefined, 0, 123, {}, []]) {
+      const r = readPositions({ ok: true, positions: [{ symbol: 'ETHUSDT', amount: 2 }] }, bad as any);
+      eq(r.ok, false, `종목 ${JSON.stringify(bad)}`);
+      const v = closeVerdict({ before: r });
+      eq(v.closed, false, `종목 ${JSON.stringify(bad)}`);
+      eq(v.retry, true, `종목 ${JSON.stringify(bad)}`);
+    }
+  });
+
+  console.log('[청산 증거 — 관문을 더한 것이 닫힘 판정을 없앤 것이 아니다]');
+
+  test('★ 대조군 — 깨끗한 목록에서 그 종목이 없으면 그것이 닫힘의 증거다', () => {
+    for (const positions of [[], [{ symbol: 'ETHUSDT', amount: 2 }],
+      [{ symbol: 'ETHUSDT', amount: 2 }, { symbol: 'SOLUSDT', amount: 1 }]]) {
+      const r = readPositions({ ok: true, positions }, 'BTCUSDT');
+      eq(r.ok, true, JSON.stringify(positions));
+      eq(r.unreadableRows, 0, JSON.stringify(positions));
+      eq(closeVerdict({ before: r }).closed, true, JSON.stringify(positions));
+    }
+  });
+
+  test('★ 대조군 — 수량이 0 인 줄만 있으면 여전히 닫힘이다', () => {
+    const r = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: 0 }] }, 'BTCUSDT');
+    eq(r.ok, true);
+    eq(r.found, false);
+    eq(closeVerdict({ before: r }).closed, true);
+  });
+
+  test('★ 대조군 — `contract` 칸으로 오는 종목이 여전히 읽힌다', () => {
+    // 어댑터마다 칸 이름이 다르다. 관문을 더하면서 이 길을 막지 않았다.
+    const r = readPositions({ ok: true, positions: [{ contract: 'BTC_USDT', size: 0.3 }] }, 'BTCUSDT');
+    eq(r.ok, true);
+    eq(r.found, true);
+    eq(r.amount, 0.3);
+    eq(r.unreadableRows, 0);
+  });
+
+  test('★ 대조군 — 찾았으면 미상 줄이 있어도 (이미) 닫지 않는다', () => {
+    // `found`가 참이면 관문을 거치지 않아도 STILL_OPEN 이다. 관문이
+    // 그 길을 READ_FAILED 로 바꿔 버리지 않았는지 고정한다.
+    const r = readPositions(
+      { ok: true, positions: [{ symbol: 'BTCUSDT', amount: 0.5 }, { amount: 9 }] }, 'BTCUSDT');
+    eq(r.ok, true);
+    eq(r.found, true);
+    eq(r.amount, 0.5);
+    const v = closeVerdict({ before: r });
+    eq(v.closed, false);
+    eq(v.code, 'STILL_OPEN');
+  });
+
+  test('빈 값과 비숫자 수량을 0으로 변환해 닫힘으로 적지 않는다', () => {
+    const bad = ['', '   ', false, true, [], [0], ['0'], {}, null,
+      undefined, NaN, Infinity, -Infinity, '0x0', '0b0', '0o0', '0junk'];
+    for (const field of ['amount', 'size']) {
+      for (const value of bad) {
+        const r = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', [field]: value }] }, 'BTCUSDT');
+        eq(r.ok, true);
+        eq(r.found, true, `${field}=${String(value)}`);
+        eq(r.amount, null, `${field}=${String(value)}`);
+        eq(closeVerdict({ before: r }).closed, false);
+      }
+    }
+  });
+
+  test('청산 ACK 뒤 수량이 깨져도 닫힘을 확정하거나 재시도를 멈추지 않는다', () => {
+    const before = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: 1 }] }, 'BTCUSDT');
+    for (const value of ['', false, [], '0x0']) {
+      const after = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: value }] }, 'BTCUSDT');
+      const v = closeVerdict({ before, order: { attempted: true, ok: true }, after });
+      eq(v.closed, false);
+      eq(v.code, 'STILL_OPEN');
+      eq(v.retry, true);
+    }
+  });
+
+  test('확인된 숫자 0과 십진 문자열 0은 계속 포지션 부재로 읽는다', () => {
+    // 노출 0 관측 대조군이며 매도 체결 영수증을 뜻하지 않는다.
+    for (const value of [0, -0, '0', '-0.00', ' 0.0 ', '0e-8']) {
+      const r = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: value }] }, 'BTCUSDT');
+      eq(r.ok, true);
+      eq(r.found, false);
+      eq(closeVerdict({ before: r }).closed, true);
+    }
+  });
+
+  test('부호 있는 정상 십진 수량은 절대값을 유지한다', () => {
+    for (const [value, expected] of [[-0.5, 0.5], [' -0.5 ', 0.5], ['1e-3', 0.001], ['.25', 0.25]] as const) {
+      const r = readPositions({ success: true, positions: [{ symbol: 'BTCUSDT', amount: value }] }, 'BTCUSDT');
+      eq(r.found, true);
+      eq(r.amount, expected);
+      eq(closeVerdict({ before: r }).closed, false);
+    }
+  });
+
+  test('contract/size 별칭도 깨진 수량을 닫힘으로 적지 않는다', () => {
+    const r = readPositions({ ok: true, positions: [{ contract: 'BTC_USDT', size: false }] }, 'BTCUSDT');
+    eq(r.found, true);
+    eq(r.amount, null);
+    eq(closeVerdict({ before: r }).closed, false);
+  });
+
+  test('0이 아닌 십진 문자열이 수치 변환에서 0으로 사라져도 닫힘이 아니다', () => {
+    for (const amount of ['1e-999', '-1e-999', '.1e-999']) {
+      const r = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount }] }, 'BTCUSDT');
+      eq(r.found, true);
+      eq(r.amount, null);
+      eq(closeVerdict({ before: r }).closed, false);
+    }
+    const tiny = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: Number.MIN_VALUE }] }, 'BTCUSDT');
+    eq(tiny.found, true);
+    eq(tiny.amount, Number.MIN_VALUE);
+  });
+
+  test('★ 대조군 — 수량만 못 읽은 줄은 전처럼 「있다·모른다」다', () => {
+    const r = readPositions({ ok: true, positions: [{ symbol: 'BTCUSDT', amount: NaN }] }, 'BTCUSDT');
+    eq(r.ok, true);
+    eq(r.found, true);
+    eq(r.amount, null);
+    eq(closeVerdict({ before: r }).code, 'STILL_OPEN');
+  });
 }

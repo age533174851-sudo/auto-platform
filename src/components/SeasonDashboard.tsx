@@ -2,7 +2,6 @@
 import { A } from '@/lib/theme/colors';
 import React, { useState, useEffect, useCallback } from 'react';
 import { getCurrentSeasonMode, getAdjustedParams, SEASON_CONFIGS, formatSeasonMode } from '@/lib/season';
-import { getMockMarketScore } from '@/lib/market';
 import type { MarketScore } from '@/lib/market';
 import type { SeasonMode } from '@/lib/season';
 
@@ -52,6 +51,10 @@ const VOL_LABELS: Record<string, { ko: string; color: string }> = {
 export default function SeasonDashboard() {
   const [mounted,  setMounted]  = useState(false);
   const [score,    setScore]    = useState<MarketScore | null>(null);
+  // **못 읽었으면 그 사실을 들고 있는다.** 예전에는 하드코딩된 데모
+  // 점수(overall 35 · WEAK_BULLISH)로 갈아 끼워 화면이 그것을 측정값처럼
+  // 그렸다 — 읽은 적 없는 시장을 "약한 상승세"라고 적는 짓이다.
+  const [unreadable, setUnreadable] = useState<string | null>(null);
   const [loading,  setLoading]  = useState(false);
   const [season,   setSeason]   = useState<SeasonMode>('INVEST');
   const [manualSeason, setManual] = useState<SeasonMode | null>(null);
@@ -68,11 +71,21 @@ export default function SeasonDashboard() {
       if (r.ok) {
         const d = await r.json();
         setScore(d);
+        setUnreadable(null);
       } else {
-        setScore(getMockMarketScore());
+        // 서버가 못 읽었다고 말한다(503). **이유를 그대로 보여 준다** —
+        // "읽지 못함"까지만 말하면 사용자가 다음에 뭘 할지 모른다.
+        let msg = '시장 점수를 읽지 못했습니다';
+        try {
+          const b = await r.json();
+          if (b?.message) msg = String(b.message);
+        } catch {}
+        setScore(null);
+        setUnreadable(msg);
       }
     } catch {
-      setScore(getMockMarketScore());
+      setScore(null);
+      setUnreadable('시장 점수를 읽지 못했습니다 — 서버에 닿지 못했습니다');
     } finally {
       setLoading(false);
     }
@@ -151,25 +164,50 @@ export default function SeasonDashboard() {
         <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:10 }}>
           <div style={{ color:T.txt, fontWeight:700, fontSize:12 }}>AI 시장 분석</div>
           <div style={{ display:'flex', alignItems:'center', gap:6 }}>
-            <span style={{ fontSize:16 }}>{condInfo.emoji}</span>
-            <span style={{ color:condInfo.color, fontWeight:800, fontSize:12 }}>{condInfo.ko}</span>
+            {unreadable ? (
+              <span style={{ color:T.muted, fontWeight:800, fontSize:12 }}>확인 못 함</span>
+            ) : (<>
+              <span style={{ fontSize:16 }}>{condInfo.emoji}</span>
+              <span style={{ color:condInfo.color, fontWeight:800, fontSize:12 }}>{condInfo.ko}</span>
+            </>)}
           </div>
         </div>
 
         {/* Overall score gauge */}
-        <div style={{ marginBottom:10 }}>
-          <div style={{ display:'flex', justifyContent:'space-between', marginBottom:4 }}>
-            <span style={{ color:T.muted, fontSize:10 }}>시장 점수</span>
-            <span style={{ color: (score?.overall||0) >= 0 ? T.grn : T.red, fontWeight:700, fontSize:12 }}>
-              {score?.overall ?? 0 >= 0 ? '+' : ''}{score?.overall ?? 0}
-            </span>
+        {unreadable ? (
+          <div style={{ marginBottom:10, padding:'10px 12px', background:T.alt, borderRadius:8 }}>
+            <div style={{ color:T.ylw, fontWeight:700, fontSize:11, marginBottom:3 }}>시장 점수를 읽지 못했습니다</div>
+            <div style={{ color:T.muted, fontSize:10, lineHeight:1.5 }}>{unreadable}</div>
+            <div style={{ color:T.muted, fontSize:9, marginTop:5, lineHeight:1.5 }}>
+              아래 전략 파라미터는 이 시장 상태를 반영한 값이 아니라
+              <b> 횡보·보통·추세없음 기본값</b>으로 계산한 것입니다.
+            </div>
           </div>
-          <ScoreBar value={score?.overall ?? 0} color={T.grn}/>
-          <div style={{ display:'flex', justifyContent:'space-between', marginTop:2 }}>
-            <span style={{ color:T.muted, fontSize:8 }}>-100 (강한 하락)</span>
-            <span style={{ color:T.muted, fontSize:8 }}>(강한 상승) +100</span>
+        ) : (
+          <div style={{ marginBottom:10 }}>
+            <div style={{ display:'flex', justifyContent:'space-between', marginBottom:4 }}>
+              <span style={{ color:T.muted, fontSize:10 }}>시장 점수</span>
+              {/* 예전에는 `score?.overall ?? 0 >= 0 ? '+' : ''` 였다. `??` 가
+                  `>=` 보다 느슨해서 `score?.overall ?? '+'` 로 묶였고, 점수가
+                  75면 부호 자리에도 75가 찍혀 **"7575"** 로 보였다. */}
+              <span style={{ color: (score?.overall ?? 0) >= 0 ? T.grn : T.red, fontWeight:700, fontSize:12 }}>
+                {(score?.overall ?? 0) >= 0 ? '+' : ''}{score?.overall ?? 0}
+              </span>
+            </div>
+            <ScoreBar value={score?.overall ?? 0} color={T.grn}/>
+            <div style={{ display:'flex', justifyContent:'space-between', marginTop:2 }}>
+              <span style={{ color:T.muted, fontSize:8 }}>-100 (강한 하락)</span>
+              <span style={{ color:T.muted, fontSize:8 }}>(강한 상승) +100</span>
+            </div>
+            {/* **기본값으로 계산한 칸은 그렇다고 적는다.** 안 적으면 화면은
+                기본 펀딩비(0.0001)로 낸 바이어스를 관측값으로 그린다. */}
+            {(score as any)?.fundingObserved === false && (
+              <div style={{ color:T.ylw, fontSize:8, marginTop:3, lineHeight:1.5 }}>
+                {String((score as any).fundingUnknownReason ?? '펀딩비는 관측값이 아닙니다')}
+              </div>
+            )}
           </div>
-        </div>
+        )}
 
         {/* Component scores */}
         {/* className이 두 번 있었다. 뒤엣것이 이기므로 **mobile-1col이
@@ -180,7 +218,8 @@ export default function SeasonDashboard() {
             { label:'EMA 추세', v: score.components.ema, color:T.acl },
             { label:'일목구름', v: score.components.ichimoku, color:T.prp },
             { label:'모멘텀', v: score.momentum, color:T.ylw },
-            { label:'펀딩 바이어스', v: score.fundingBias, color:'#FB923C' },
+            { label: (score as any).fundingObserved === false ? '펀딩 바이어스 (기본값)' : '펀딩 바이어스',
+              v: score.fundingBias, color:'#FB923C' },
             { label:'거래량 품질', v: score.volumeQuality - 50, color:T.grn },
           ].map(c => (
             <div key={c.label} style={{ padding:'6px 8px', background:T.alt, borderRadius:8 }}>
@@ -193,7 +232,9 @@ export default function SeasonDashboard() {
           ))}
           <div style={{ padding:'6px 8px', background:T.alt, borderRadius:8 }}>
             <div style={{ color:T.muted, fontSize:9, marginBottom:3 }}>변동성</div>
-            <div style={{ color:volInfo.color, fontWeight:800, fontSize:11 }}>{volInfo.ko}</div>
+            <div style={{ color: unreadable ? T.muted : volInfo.color, fontWeight:800, fontSize:11 }}>
+              {unreadable ? '확인 못 함' : volInfo.ko}
+            </div>
           </div>
         </div>
       </Card>

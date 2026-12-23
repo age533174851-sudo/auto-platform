@@ -1,31 +1,33 @@
 'use client';
 // DynamicSizingPanel — ATR 변동성에 따라 포지션 크기를 자동 조정.
-import React, { useState, useEffect, useMemo } from 'react';
+//
+// 이 카드는 **실제 봉으로만** 판단한다
+// ───────────────────────────────────
+// 예전에는 `demoPrices(symbol, volMult)` — 종목 이름의 글자 코드로 만든
+// 사인파 — 를 "시장" 으로 썼다. 원래 주석이 "실배포 시 라이브 종가
+// 배열로 대체" 라고 적어 두었는데 그 대체가 오지 않았고, **화면에는
+// 데모라는 표기가 없다.** 그래서 사용자는 「ATR 2.31% · 추천 진입 금액
+// 1,000,000원 · 시드의 10%」 를 자기 종목의 측정값으로 읽는다.
+//
+// `volMult`(변동성 시뮬 슬라이더)도 함께 없앴다. 지어낸 잡음의 진폭을
+// 키우는 손잡이라 실제 봉에서는 뜻이 없다 — 남겨 두면 사용자가 실제
+// 변동성을 조절하는 것으로 오해한다.
+import React, { useState, useMemo } from 'react';
 import { T } from '@/lib/constants';
 import { cvt } from '@/lib/utils';
-import { Gauge, TrendingDown, Check } from 'lucide-react';
+import { Gauge, TrendingDown, Check, AlertTriangle } from 'lucide-react';
 import { planPositionSize, DEFAULT_VOL_TIERS } from '@/lib/autotrade/dynamicSizing';
-
-// 종목별 데모 가격 시계열 (실배포 시 라이브 종가 배열로 대체)
-function demoPrices(symbol: string, volMult: number): number[] {
-  const seed = symbol.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
-  const out: number[] = []; let p = 100;
-  for (let i = 0; i < 30; i++) {
-    const noise = Math.sin(seed + i * 1.9) * volMult + Math.cos(seed * 0.4 + i * 1.3) * volMult;
-    p += noise;
-    out.push(Math.max(1, p));
-  }
-  return out;
-}
+import { useSymbolCloses } from './hooks/useSymbolCloses';
 
 export default function DynamicSizingPanel({ currency = 'KRW', symbols = ['BTC', 'ETH', 'SOL'] }: { currency?: string; symbols?: string[] }) {
   const [equity, setEquity] = useState(10000000);
   const [sel, setSel] = useState(symbols[0] || 'BTC');
-  // 변동성 시뮬 슬라이더 (데모: 실제로는 종목의 실 변동성)
-  const [volMult, setVolMult] = useState(1.5);
 
-  const prices = useMemo(() => demoPrices(sel, volMult), [sel, volMult]);
-  const plan = useMemo(() => planPositionSize(equity, prices), [equity, prices]);
+  // 봉은 한 곳에서 읽는다. 못 읽었으면 `null` 이고, 그러면 숫자를 적지 않는다.
+  const { closes: prices, reason: priceReason } = useSymbolCloses(sel);
+  const plan = useMemo(
+    () => (prices ? planPositionSize(equity, prices) : null),
+    [equity, prices]);
 
   return (
     <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 16, padding: '16px', marginBottom: 14 }}>
@@ -49,28 +51,35 @@ export default function DynamicSizingPanel({ currency = 'KRW', symbols = ['BTC',
         ))}
       </div>
 
+      {/* 봉을 못 읽었다 — 금액을 적지 않는다 */}
+      {plan == null ? (
+        <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', background: T.alt, borderRadius: 12, padding: '14px 13px', marginBottom: 14 }}>
+          <AlertTriangle size={15} color={T.muted} style={{ flexShrink: 0, marginTop: 1 }} />
+          <div>
+            <div style={{ color: T.txt, fontSize: 12.5, fontWeight: 700, marginBottom: 3 }}>추천 진입 금액을 계산하지 않았습니다</div>
+            <div style={{ color: T.sub, fontSize: 11, lineHeight: 1.5 }}>{priceReason}</div>
+            <div style={{ color: T.muted, fontSize: 10.5, lineHeight: 1.5, marginTop: 4 }}>
+              추정 변동성으로 금액을 적지 않습니다 — 변동성이 낮다는 뜻도 아닙니다.
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
       {/* 현재 변동성 + 추천 포지션 */}
-      <div style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
-        <div style={{ flex: 1, background: plan.tier.color + '14', border: `1px solid ${plan.tier.color}40`, borderRadius: 12, padding: '12px 14px' }}>
-          <div style={{ color: T.muted, fontSize: 10, marginBottom: 3 }}>변동성 (ATR%)</div>
-          <div style={{ color: plan.tier.color, fontSize: 20, fontWeight: 900 }}>{plan.atrPct.toFixed(2)}%</div>
-          <div style={{ color: plan.tier.color, fontSize: 11, fontWeight: 700 }}>{plan.tier.label}</div>
-        </div>
-        <div style={{ flex: 1, background: T.alt, borderRadius: 12, padding: '12px 14px' }}>
-          <div style={{ color: T.muted, fontSize: 10, marginBottom: 3 }}>추천 진입 금액</div>
-          <div style={{ color: T.txt, fontSize: 18, fontWeight: 900, fontFamily: 'Inter,monospace' }}>{cvt(plan.positionAmount, currency)}</div>
-          <div style={{ color: T.muted, fontSize: 10 }}>시드의 {plan.posPct}% · 고정 대비 {plan.vsBaseline.toFixed(1)}배</div>
-        </div>
-      </div>
+        <div style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
+          <div style={{ flex: 1, background: plan.tier.color + '14', border: `1px solid ${plan.tier.color}40`, borderRadius: 12, padding: '12px 14px' }}>
+            <div style={{ color: T.muted, fontSize: 10, marginBottom: 3 }}>변동성 (ATR%)</div>
+            <div style={{ color: plan.tier.color, fontSize: 20, fontWeight: 900 }}>{plan.atrPct.toFixed(2)}%</div>
+            <div style={{ color: plan.tier.color, fontSize: 11, fontWeight: 700 }}>{plan.tier.label}</div>
+          </div>
+          <div style={{ flex: 1, background: T.alt, borderRadius: 12, padding: '12px 14px' }}>
+            <div style={{ color: T.muted, fontSize: 10, marginBottom: 3 }}>추천 진입 금액</div>
+            <div style={{ color: T.txt, fontSize: 18, fontWeight: 900, fontFamily: 'Inter,monospace' }}>{cvt(plan.positionAmount, currency)}</div>
+            <div style={{ color: T.muted, fontSize: 10 }}>시드의 {plan.posPct}% · 고정 대비 {plan.vsBaseline.toFixed(1)}배</div>
+          </div>
+        </div>        </>
+      )}
 
-      {/* 변동성 시뮬 슬라이더 */}
-      <div style={{ background: T.alt, borderRadius: 10, padding: '10px 12px', marginBottom: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-          <span style={{ color: T.muted, fontSize: 11 }}>변동성 시뮬 (테스트용)</span>
-          <span style={{ color: T.txt, fontSize: 11, fontWeight: 700 }}>{volMult.toFixed(1)}</span>
-        </div>
-        <input type="range" min={0.3} max={6} step={0.1} value={volMult} onChange={e => setVolMult(Number(e.target.value))} style={{ width: '100%', accentColor: '#10B981' }} />
-      </div>
 
       {/* 시드 */}
       <div style={{ background: T.alt, borderRadius: 10, padding: '10px 12px', marginBottom: 14 }}>
@@ -85,7 +94,7 @@ export default function DynamicSizingPanel({ currency = 'KRW', symbols = ['BTC',
       <div style={{ background: T.alt, borderRadius: 12, padding: '12px 14px', marginBottom: 12 }}>
         <div style={{ color: T.muted, fontSize: 11, fontWeight: 700, marginBottom: 10 }}>변동성별 포지션 비중</div>
         {DEFAULT_VOL_TIERS.map((t, i) => {
-          const active = plan.tier.label === t.label;
+          const active = plan != null && plan.tier.label === t.label;
           const lo = i === 0 ? 0 : DEFAULT_VOL_TIERS[i - 1].max;
           return (
             <div key={t.label} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '6px 0', opacity: active ? 1 : 0.55 }}>
@@ -104,7 +113,7 @@ export default function DynamicSizingPanel({ currency = 'KRW', symbols = ['BTC',
 
       <div style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
         <TrendingDown size={13} color={T.muted} style={{ flexShrink: 0, marginTop: 1 }} />
-        <span style={{ color: T.muted, fontSize: 10, lineHeight: 1.5 }}>{plan.note} ATR%는 가격 대비 변동폭으로, 종목이 달라도 위험을 균등하게 맞춰줍니다.</span>
+        <span style={{ color: T.muted, fontSize: 10, lineHeight: 1.5 }}>{plan?.note ?? ''} ATR%는 가격 대비 변동폭으로, 종목이 달라도 위험을 균등하게 맞춰줍니다.</span>
       </div>
     </div>
   );

@@ -1,8 +1,12 @@
 // Durable PAPER cycles. The existing worker's PAPER exit sweep supplies the wakeup.
 // No browser timers, user tokens, exchange adapters, or TESTNET scheduler changes.
+import { PAPER_SWING_RECLAIM, SWING_MAX_HOLD_HOURS } from './paperSwingReclaim';
+import { NO_TIME_EXIT_HOURS } from './paperExitSweep';
 import { planEntry, planExits, DEFAULT_RUNNER, type OpenPaperPos } from './paperRunner';
 import { buildPaperPlan } from './paperPlan';
 import { dispatchPaperEntry } from './paperDispatch';
+import { isPaperBotSymbol } from './paperSymbols';
+import { userStrategySignal, type UserStrategySignalSpec } from './userStrategySignal';
 import { closePaperPosition } from './paperStore';
 import { availableView } from './paperAvailable';
 import { parseBarInterval, DEFAULT_BAR_INTERVAL, BAR_INTERVALS, type BarInterval } from '../risk/bars';
@@ -65,6 +69,53 @@ export const DEFAULT_PAPER_BOT = 'paper-auto-v1';
 function fieldOmitted(raw: unknown): boolean {
   if (raw == null) return true;
   return typeof raw === 'string' && raw.trim() === '';
+}
+
+/**
+ * 봇 설정에 저장된 **사용자 전략**을 읽는다.
+ *
+ * `'user-strategy'` 신호는 규칙이 데이터다. 그 데이터가 없거나 모양이
+ * 틀리면 **조용히 다른 전략으로 돌리지 않는다** — 사용자는 자기 전략을
+ * 켰다고 생각하는데 추세 추종이 돌면 그 봇의 기록이 쓸모없어진다.
+ */
+export function readBotUserStrategy(config: unknown):
+  { spec: UserStrategySignalSpec | null; bad: string | null } {
+  const raw = config && typeof config === 'object' && !Array.isArray(config)
+    ? (config as Record<string, unknown>).userStrategy : undefined;
+  if (fieldOmitted(raw)) return { spec: null, bad: null };
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { spec: null, bad: '사용자 전략의 모양이 올바르지 않습니다' };
+  }
+  const o = raw as Record<string, unknown>;
+  if (!Array.isArray(o.conditions) || o.conditions.length === 0) {
+    return { spec: null, bad: '사용자 전략에 조건이 없습니다' };
+  }
+  // 조건 하나하나가 최소한 지표 이름을 들고 있어야 한다.
+  for (const c of o.conditions) {
+    if (c == null || typeof c !== 'object' || Array.isArray(c)) {
+      return { spec: null, bad: '조건 하나의 모양이 올바르지 않습니다' };
+    }
+    const ind = (c as Record<string, unknown>).indicator;
+    if (typeof ind !== 'string' || ind.trim() === '') {
+      return { spec: null, bad: '지표 이름이 없는 조건이 있습니다' };
+    }
+  }
+  const action = String(o.action ?? '').toLowerCase();
+  if (action !== 'buy' && action !== 'sell') {
+    return { spec: null, bad: `매매 방향이 'buy'·'sell' 이 아닙니다: ${String(o.action).slice(0, 20)}` };
+  }
+  // **손절은 필수다.** 없으면 대신 정해 주지 않고 거절한다.
+  const stop = Number(o.stopLossPct);
+  if (!Number.isFinite(stop) || stop <= 0) {
+    return { spec: null, bad: '손절(%)이 없거나 0 이하입니다 — 모의 주문도 손절이 필수입니다' };
+  }
+  if (o.takeProfitPct != null && o.takeProfitPct !== '') {
+    const tp = Number(o.takeProfitPct);
+    if (!Number.isFinite(tp) || tp <= 0) {
+      return { spec: null, bad: '익절(%)이 숫자가 아닙니다' };
+    }
+  }
+  return { spec: o as UserStrategySignalSpec, bad: null };
 }
 
 export function readBotSignal(config: unknown): { signal: EntrySignalId; bad: string | null } {
@@ -162,7 +213,14 @@ export function parsePaperAutomationControl(body: unknown):
     /** 봉 주기. **`null`은 "안 적었다"** — 저장된 값을 지키게 한다 */
     timeframe: BarInterval | null;
     /** 배율. **`null`은 "안 적었다"** — 저장된 값을 지키게 한다 */
-    leverage: number | null } | null {
+    leverage: number | null;
+    /**
+     * 사용자가 만든 전략. **`null`은 "안 적었다"** — 저장된 것을 지킨다.
+     *
+     * `signal === 'user-strategy'` 인데 지금도 안 보내고 저장된 것도
+     * 없으면 거절한다(아래). 조용히 다른 전략으로 돌리지 않는다.
+     */
+    userStrategy: UserStrategySignalSpec | null } | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   const b = body as Record<string, unknown>;
   // **안 적으면 옛 봇이다.** 이 줄이 없으면 예전 화면이 보내던 요청이
@@ -170,11 +228,19 @@ export function parsePaperAutomationControl(body: unknown):
   const botId = b.botId == null || b.botId === '' ? DEFAULT_PAPER_BOT : String(b.botId);
   if (!PAPER_BOT_ID.test(botId)) return null;
   // 끄는 데는 전략이 필요하지 않다. null은 "안 적었다"다.
-  if (b.action === 'stop') return { enabled: false, symbol: 'BTCUSDT', interval: 60, botId, signal: null, timeframe: null, leverage: null };
+  if (b.action === 'stop') return { enabled: false, symbol: 'BTCUSDT', interval: 60, botId,
+    signal: null, timeframe: null, leverage: null, userStrategy: null };
   // **화면이 고를 수 있는 종목과 같아야 한다.** #658에서 화면 드롭다운에
   // SOLUSDT를 넣었는데 이 목록에 없어서 400으로 거절됐다 — 고를 수 있는데
   // 눌리지 않는 자리였다.
-  if (b.action !== 'start' || !['BTCUSDT','ETHUSDT','SOLUSDT'].includes(String(b.symbol))
+  //
+  // 그 뒤에도 같은 일이 한 층 아래에서 계속됐다: 여기와 화면은 고쳤는데
+  // **표의 CHECK 는 BTC·ETH 그대로**여서, SOL 을 고르면 이 검증을 통과한
+  // 뒤 RPC 가 CHECK 위반으로 실패하고 409 "기본 모의 계좌를 먼저
+  // 시작하세요"가 떴다. 계좌 문제가 아닌데 계좌를 고치라고 말한 것이다.
+  //
+  // 이제 목록은 `paperSymbols.ts` 한 곳이고, 표에는 모양 검사만 남는다.
+  if (b.action !== 'start' || !isPaperBotSymbol(b.symbol)
       || ![60,300,900].includes(b.interval as number)) return null;
   // 모르는 전략 이름은 **400으로 거절한다.** 조용히 기본값으로 켜 주면
   // 사용자는 역추세 봇을 켰다고 생각하는데 추세 추종이 돈다.
@@ -189,7 +255,16 @@ export function parsePaperAutomationControl(body: unknown):
   const levOmitted = fieldOmitted(b.leverage);
   const leverage = levOmitted ? null : parseBotLeverage(b.leverage);
   if (!levOmitted && leverage == null) return null;
-  return { enabled: true, symbol: b.symbol as string, interval: b.interval as number, botId, signal, timeframe, leverage };
+  // 사용자 전략도 같다 — 모양이 틀리면 조용히 버리지 않고 400으로 거절한다.
+  const usOmitted = fieldOmitted(b.userStrategy);
+  const us = usOmitted ? { spec: null, bad: null } : readBotUserStrategy({ userStrategy: b.userStrategy });
+  if (us.bad) return null;
+  // `'user-strategy'`를 골랐는데 전략이 **지금도 없고** 저장된 것도 모르면
+  // 돌릴 것이 없다. 저장된 것이 있는지는 라우트가 안다 — 여기서는 "이번에
+  // 안 보냈다"만 알 수 있으므로, 신호와 전략을 **함께 보낸 경우**만
+  // 새로 켜는 것으로 본다. 신호만 바꾸는 요청은 저장된 전략을 쓴다.
+  return { enabled: true, symbol: b.symbol as string, interval: b.interval as number, botId,
+    signal, timeframe, leverage, userStrategy: us.spec };
 }
 
 const n = (v: unknown): number | null => v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
@@ -205,7 +280,7 @@ export const paperAutomationSources = {
 };
 
 export async function evaluatePaperAutomation(sb: any, run: any,
-  sources = paperAutomationSources): Promise<PaperAutomationResult> {
+  sources = paperAutomationSources, entryBlock?: PaperAutomationResult): Promise<PaperAutomationResult> {
   if (run.entry_position_id) return { code: 'ENTERED', positionId: run.entry_position_id,
     message: '이전 회차의 영속 체결을 복구했습니다' };
   // `signal`은 설정값이 아니라 **전략 선택**이다. RunnerConfig에 섞어 넣으면
@@ -213,17 +288,22 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   const { signal: _signalKey, ...runCfg } = (run.config ?? {}) as Record<string, unknown>;
   const cfg = { ...DEFAULT_RUNNER, ...runCfg };
   const bot = readBotSignal(run.config);
-  // 적혀 있는데 모르는 전략이면 **진입하지 않는다.** 이 회차를 기본 전략으로
-  // 돌려 버리면 그 체결이 이 봇의 기록이 된다.
-  if (bot.bad) return { code: 'SIGNAL_UNKNOWN', message: bot.bad };
-  // 주기도 모르면 멈춘다 — 모르는 주기로 "일단 일봉" 돌리지 않는다.
   const tf = readBotTimeframe(run.config);
-  if (tf.bad) return { code: 'TIMEFRAME_UNKNOWN', message: tf.bad };
-  // 배율도 모르면 멈춘다. `runCfg`가 config를 통째로 펼치므로 검증하지
-  // 않으면 이상한 값이 그대로 `cfg.leverage`가 되어 체결에 적힌다.
   const lev = readBotLeverage(run.config, DEFAULT_RUNNER.leverage);
-  if (lev.bad) return { code: 'LEVERAGE_UNKNOWN', message: lev.bad };
+  // Entry configuration cannot veto an owned holding's saved SL/TP/liquidation.
+  // Keep the established error codes, but return only after known owned exits.
+  const settingsFailure: PaperAutomationResult | undefined = bot.bad
+    ? { code:'SIGNAL_UNKNOWN',message:bot.bad }
+    : tf.bad ? { code:'TIMEFRAME_UNKNOWN',message:tf.bad }
+    : lev.bad ? { code:'LEVERAGE_UNKNOWN',message:lev.bad }
+    : bot.signal === PAPER_SWING_RECLAIM && (tf.timeframe !== '1d' || lev.leverage !== 1)
+      ? { code:'SWING_SETTINGS_INVALID',message:'일봉 저점 회복 스윙은 일봉과 1배를 사용합니다' }
+      : undefined;
   cfg.leverage = lev.leverage;
+  // An unreadable strategy is not evidence for the default holding period.
+  // Its saved price protection still runs; do not invent a time exit policy.
+  if (!bot.bad && bot.signal === PAPER_SWING_RECLAIM) cfg.maxHoldHours = SWING_MAX_HOLD_HOURS;
+  const exitCfg = bot.bad ? { ...cfg,maxHoldHours:NO_TIME_EXIT_HOURS } : cfg;
   const rows = async () => {
     const r = await sb.from('paper_positions').select('*').eq('user_id',run.user_id)
       .eq('paper_account_id',run.paper_account_id).eq('status','open');
@@ -233,26 +313,83 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   let positions = await rows();
   // Time exits belong only to this runner and its explicit, persisted policy.
   // Global SL/TP/liquidation safety continues independently even after Stop.
-  // **이 봇의 포지션만 본다.** `paper_auto_open`이 `strategy_id`에 봇 이름을
-  // 적으므로(102번), 'paper-auto-v1'로 묶어 두면 새 봇의 포지션은 시간 청산을
-  // 영원히 못 받는다 — 손절·익절은 전역 경로가 보지만 보유시간은 이 러너만 본다.
-  const own = positions.filter(p => p.strategy_id === run.bot_id && p.market === 'USDM');
+  // 전략 이름은 후보만 고른다. 수동 주문도 같은 이름을 지정할 수 있으므로
+  // 실제 자동 체결 회차와 신호까지 연결된 보유만 이 봇의 시간 정책으로 관리한다.
+  const candidates = positions.filter(p => p.strategy_id === run.bot_id && p.market === 'USDM');
+  const ownedIds=new Set<string>();
+  if(candidates.length){
+    const unknown={code:'EVALUATION_FAILED',message:'봇 포지션 소유 근거를 조회·대조하지 못해 시간 청산과 새 진입을 보류했습니다'};
+    let proof;
+    try {
+      proof=await sb.from('paper_automation_runs').select('id,user_id,bot_id,entry_position_id')
+        .eq('user_id',run.user_id).in('entry_position_id',candidates.map(p=>p.id)).limit(candidates.length+1);
+    } catch { return unknown; }
+    if(proof.error||!Array.isArray(proof.data)||proof.data.length>candidates.length)return unknown;
+    const byPosition=new Map<string,any>();
+    for(const owner of proof.data){
+      if(!owner||typeof owner.id!=='string'||!owner.id||owner.user_id!==run.user_id
+        ||typeof owner.bot_id!=='string'||!owner.bot_id||!candidates.some(p=>p.id===owner.entry_position_id)
+        ||byPosition.has(owner.entry_position_id))return unknown;
+      byPosition.set(owner.entry_position_id,owner);
+    }
+    for(const p of candidates){
+      const owner=byPosition.get(p.id);
+      if(owner?.bot_id!==run.bot_id)continue;
+      // This immutable pair is written together by paper_auto_open (099/102/104).
+      // A user-supplied strategy name or auto-looking signal alone grants nothing.
+      if(p.signal_id!==`paper-auto:${owner.id}`)return unknown;
+      ownedIds.add(p.id);
+    }
+  }
+  const own = candidates.filter(p=>ownedIds.has(p.id));
   const quotes = new Map<string, number>();
-  for (const symbol of new Set<string>([run.symbol,...own.map(p => p.symbol)])) {
-    const price = await sources.price('USDM', symbol);
-    if (paperPriceFailed(price)) return { code: 'UNKNOWN_PRICE', message: price.reason };
-    quotes.set(symbol,price.price);
+  let exitFailure: PaperAutomationResult | undefined;
+  let quoteFailure: PaperAutomationResult | undefined;
+  let closed = 0;
+  // Entry data and an account's entry fence cannot suppress known owned exits.
+  // A failed holding remains untouched; independent known holdings still run.
+  for (const symbol of new Set<string>(own.map(p => p.symbol))) {
+    try {
+      const price = await sources.price('USDM', symbol);
+      if (paperPriceFailed(price)) quoteFailure ??= { code: 'UNKNOWN_PRICE', message: price.reason };
+      else quotes.set(symbol,price.price);
+    } catch {
+      quoteFailure ??= { code: 'UNKNOWN_PRICE', message: `${symbol} 보유 시세를 확인하지 못했습니다` };
+    }
   }
   for (const p of own) {
-    const mark = quotes.get(p.symbol)!;
-    for (const exit of planExits([openPosition(p)],mark,Date.now(),cfg)) {
-      const result = await closePaperPosition(sb,p.id,mark,exit.exitReason as any);
-      if (!result.ok && result.error !== '이미 청산된 포지션')
-        return { code: 'EXIT_FAILED', message: String(result.error).slice(0,300) };
+    const mark = quotes.get(p.symbol);
+    if (mark == null) continue;
+    for (const exit of planExits([openPosition(p)],mark,Date.now(),exitCfg)) {
+      try {
+        const result = await closePaperPosition(sb,p.id,mark,exit.exitReason as any);
+        if (result.ok) closed++;
+        else if (result.error !== '이미 청산된 포지션')
+          exitFailure ??= { code: 'EXIT_FAILED', message: String(result.error).slice(0,300) };
+      } catch {
+        exitFailure ??= { code: 'EXIT_FAILED', message: '봇 보유 청산 결과를 확인하지 못했습니다' };
+      }
     }
+  }
+  // Keep the wakeup's established account-fence code. Add a holding's quote
+  // detail without changing that API contract; actual settlement failure wins.
+  const blocked = exitFailure ?? (entryBlock && quoteFailure
+    ? { ...entryBlock, message: `${entryBlock.message} · ${quoteFailure.message}` }
+    : entryBlock ?? quoteFailure) ?? settingsFailure;
+  if (blocked) {
+    const message = settingsFailure && blocked !== settingsFailure
+      ? `${blocked.message} · ${settingsFailure.message}` : blocked.message;
+    return { ...blocked,message:closed ? `${closed}건 봇 보유 청산 완료 · ${message}` : message };
+  }
+  if (!quotes.has(run.symbol)) {
+    const price = await sources.price('USDM', run.symbol);
+    if (paperPriceFailed(price)) return { code: 'UNKNOWN_PRICE', message: price.reason };
+    quotes.set(run.symbol,price.price);
   }
   // Re-read both after settlement. A previous account snapshot must not size the next entry.
   positions = await rows();
+  if(positions.some(p=>p.strategy_id===run.bot_id&&p.market==='USDM'&&!ownedIds.has(p.id)))
+    return {code:'WAIT',message:'같은 전략 이름의 보유에 봇 체결 소유 근거가 없어 자동 인수·시간 청산·새 진입을 보류했습니다'};
   const { data: account,error } = await sb.from('paper_accounts').select('balance,started_at,is_default')
     .eq('id',run.paper_account_id).eq('user_id',run.user_id).maybeSingle();
   if (error || !account?.started_at || !account.is_default)
@@ -261,7 +398,7 @@ export async function evaluatePaperAutomation(sb: any, run: any,
   if (available.available == null) return { code: 'UNKNOWN_BALANCE', message: available.unknownReason! };
   const loss = await sources.dailyLoss({ sb,userId:run.user_id,paperAccountId:run.paper_account_id });
   if (loss.verdict.blockEntries) return { code: 'RISK_BLOCKED', message: loss.verdict.reason };
-  const regime = await sources.regime({ symbol:run.symbol,side:'LONG' });
+  const regime = await sources.regime({ symbol:run.symbol,side:'LONG', interval:tf.timeframe });
   const verdict = regime.verdict;
   const entry = planEntry({ symbol:run.symbol,regimeStatus:!verdict.regime?.dataOk ? 'unknown'
       : verdict.blockEntries ? 'blocked' : 'ok', regimeReason:verdict.reason,
@@ -273,7 +410,10 @@ export async function evaluatePaperAutomation(sb: any, run: any,
     // 봉 전체도 그대로 넘긴다. 오더블록·FVG·유동성 사냥·거래량 확인 돌파는
     // 고가·저가·거래량이 있어야 표현된다 — 없으면 그 전략들은 쉰다.
     bars:verdict.regime?.dataOk ? (regime.bars ?? null) : null,
-    signal:bot.signal,
+    signal:bot.signal, nowMs:Date.now(),
+    // 사용자 전략은 **설정에서** 온다. 여기서 조건을 평가하지 않는다 —
+    // 그 판정은 `entrySignals`('user-strategy')가 한다.
+    userStrategy:readBotUserStrategy(run.config).spec,
     markPrice:quotes.get(run.symbol) ?? null,
     // **이 봇이 들고 있는 것만 센다.** 계좌 전체 한도는 `paper_auto_open`
     // (104번)이 "켜 둔 봇 수"로 지킨다. 여기서 계좌 전체를 세면 BTC 봇이
@@ -285,6 +425,14 @@ export async function evaluatePaperAutomation(sb: any, run: any,
     openCount:positions.filter(p => p.strategy_id === run.bot_id && p.market === 'USDM').length,
     cfg });
   if (entry.kind !== 'OPEN') return { code: 'WAIT', message: entry.reason };
+  if (entry.signalDay != null) {
+    const past = await sb.from('paper_positions').select('id').eq('user_id',run.user_id)
+      .eq('paper_account_id',run.paper_account_id).eq('strategy_id',run.bot_id)
+      .gte('opened_at',new Date(entry.signalDay).toISOString()).limit(1);
+    if (past.error || !Array.isArray(past.data))
+      return { code: 'EVALUATION_FAILED', message: '오늘의 스윙 진입 기록을 확인하지 못했습니다' };
+    if (past.data.length) return { code: 'WAIT', message: '오늘 확정 일봉 신호로 이미 진입했습니다' };
+  }
   const plan = buildPaperPlan({ symbol:run.symbol,side:entry.side!,market:'USDM',
     quantity:entry.quantity!,leverage:cfg.leverage,markPrice:quotes.get(run.symbol)!,
     stopPrice:entry.stopPrice,takeProfit:entry.takeProfit,availableBalance:available.available });
@@ -306,16 +454,57 @@ export async function evaluatePaperAutomation(sb: any, run: any,
     message:fill.reason,...(fill.positionId ? { positionId:fill.positionId } : {}) };
 }
 
-/** At most one user per wakeup; expired leases recover the SAME durable signal. */
-export async function runDuePaperAutomation(sb: any, sources = paperAutomationSources) {
-  const claim = await sb.rpc('paper_auto_claim');
-  if (claim.error || !Array.isArray(claim.data)) return { ok:false,code:'CLAIM_UNAVAILABLE' };
-  if (!claim.data.length) return { ok:true,code:'NOT_DUE' };
-  const run = claim.data[0];
-  let result: PaperAutomationResult;
-  try { result = await evaluatePaperAutomation(sb,run,sources); }
-  catch { result = { code:'EVALUATION_FAILED',message:'평가 자료를 확인하지 못해 새 진입을 중단했습니다' }; }
-  const finish = await sb.rpc('paper_auto_finish',{ p_run_id:run.id,p_token:run.lease_token,p_result:result });
-  return { ok:!finish.error && finish.data === true,code:finish.error || finish.data !== true
-    ? 'RECOVERY_PENDING' : result.code };
+/** Each claimed run retains the existing PostgreSQL lease/open/finish fences. */
+export const PAPER_WAKEUP_BATCH = 10;
+export async function runDuePaperAutomation(sb: any, sources = paperAutomationSources,
+  protectionBlocks?: ReadonlyMap<string, PaperAutomationResult>,
+  now: () => number = Date.now) {
+  const started = now();
+  const results: { runId: string; botId: string; code: string; message: string }[] = [];
+  // Reuse public observations within this wakeup. Account, positions and daily
+  // loss remain fresh for EACH run, after any previous settlement/entry fee.
+  const prices = new Map<string, ReturnType<typeof sources.price>>();
+  const regimes = new Map<string, ReturnType<typeof sources.regime>>();
+  const shared: typeof sources = { ...sources,
+    price: (market, symbol) => {
+      const key = `${market}:${symbol}`;
+      if (!prices.has(key)) prices.set(key, sources.price(market, symbol));
+      return prices.get(key)!;
+    },
+    regime: args => {
+      const key = `${args.symbol}:${args.side}:${args.interval}`;
+      if (!regimes.has(key)) regimes.set(key, sources.regime(args));
+      return regimes.get(key)!;
+    },
+  };
+  const outcome = (ok: boolean, code: string) => ({ ok, code, processed: results.length, results });
+  for (let i = 0; i < PAPER_WAKEUP_BATCH; i++) {
+    // The worker allows 60s. Leave time for the last evaluation and response;
+    // never claim a lease we already know we cannot process this wakeup.
+    if (now() - started >= 30_000) return outcome(results.every(r => !runtimeFailure(r.code)), 'BATCH_TIME_LIMIT');
+    let claim;
+    try { claim = await sb.rpc('paper_auto_claim'); }
+    catch { return outcome(false, 'CLAIM_UNAVAILABLE'); }
+    if (claim.error || !Array.isArray(claim.data)) return outcome(false, 'CLAIM_UNAVAILABLE');
+    if (!claim.data.length) return outcome(results.every(r => !runtimeFailure(r.code)),
+      results.find(r => runtimeFailure(r.code))?.code ?? (results.length ? results[0].code : 'NOT_DUE'));
+    const run = claim.data[0];
+    let result: PaperAutomationResult;
+    try {
+      const block = protectionBlocks?.get(run.paper_account_id);
+      result = await evaluatePaperAutomation(sb, run, shared, block);
+    }
+    catch { result = { code:'EVALUATION_FAILED',message:'평가 자료를 확인하지 못해 새 진입을 중단했습니다' }; }
+    results.push({ runId:run.id, botId:run.bot_id, ...result });
+    try {
+      const finish = await sb.rpc('paper_auto_finish',{
+        p_run_id:run.id,p_token:run.lease_token,p_result:result });
+      if (finish.error || finish.data !== true) return outcome(false, 'RECOVERY_PENDING');
+    } catch { return outcome(false, 'RECOVERY_PENDING'); }
+  }
+  return outcome(results.every(r => !runtimeFailure(r.code)),
+    results.find(r => runtimeFailure(r.code))?.code ?? results[0].code);
+}
+function runtimeFailure(code: string) {
+  return ['EVALUATION_FAILED','ENTRY_FAILED','EXIT_FAILED'].includes(code);
 }

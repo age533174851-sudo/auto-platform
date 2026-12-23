@@ -1,5 +1,6 @@
 // /api/fmp/news — Financial Modeling Prep news
 import { NextRequest, NextResponse } from 'next/server';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 export const dynamic = 'force-dynamic';
 
 const FMP_BASE = 'https://financialmodelingprep.com/api/v3';
@@ -19,7 +20,42 @@ const MOCK_NEWS = [
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const symbol = searchParams.get('symbol') || '';
-  const limit  = parseInt(searchParams.get('limit') || '20');
+
+  // ── 조회 개수 ──
+  // 쿼리로 오는 것은 **글자**다. `parseInt` 는 못 읽은 것을 `NaN` 으로,
+  // 접두만 숫자인 것을 **조용히 다른 수**로 읽는다. `slice(0, NaN)` 은
+  // 빈 배열이라 그대로 "뉴스 0건"이 되고, 응답은 `ok: true` 다.
+  //
+  // 실측(main 9ba32c72 에서 이 라우트를 직접 호출, FMP 키 없음 → mock 3건):
+  //   limit=abc   → 200 ok=true 뉴스 0건   ← 조회한 적 없는 "없음"
+  //   limit=true  → 같다 · limit=Infinity → 같다 · limit=-5 → 같다
+  //   limit=20개  → 200 뉴스 3건           ← 접두만 읽어 20 이 됐다
+  //   limit=2,0   → 200 뉴스 2건           ← 2 로 읽혔다
+  //
+  // 판정은 형제 라우트와 **같은 정본·같은 모양**을 쓴다 — `/api/safety` 의
+  // 감사 로그 조회 개수가 이미 `positionAmountOrNull` + 정수·범위로 400 을 낸다.
+  //
+  // 공백 하나도 **못 읽은 것**으로 본다. 실측: 기준에서 `?limit=%20` 은
+  // 200 ok=true 뉴스 0건이었다. (선례가 둘로 갈려 있다 — `/api/safety` 는
+  // `trim() === ''` 를 "안 보냄"으로 보고, `/api/strategies/spot` 은 공백을
+  // 못 읽음으로 막는다. **엄격한 쪽을 따른다.**)
+  const rawLimit = searchParams.get('limit');
+  let limit = 20;
+  if (rawLimit != null && rawLimit !== '') {
+    const n = positionAmountOrNull(rawLimit);
+    if (n == null || !Number.isInteger(n) || n < 1 || n > 100) {
+      return NextResponse.json({
+        ok: false,
+        error: n == null ? 'limit_unreadable' : 'limit_out_of_range',
+        message: n == null
+          ? `조회 개수를 수로 읽지 못했습니다 (limit=${rawLimit.slice(0, 20)}) `
+            + '— 뉴스를 조회하지 않았습니다'
+          : `조회 개수가 범위를 벗어났습니다 (limit=${n}, 가능 1~100) `
+            + '— 뉴스를 조회하지 않았습니다',
+      }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+    }
+    limit = n;
+  }
   const key = process.env.FMP_API_KEY || '';
 
   if (!key) {

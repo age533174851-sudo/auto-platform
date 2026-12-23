@@ -900,6 +900,100 @@ export async function runReconcileIntegrationTests() {
     });
   }
 
+  // ══════════ ⑤-e Gate 손절 복구: 이미 걸린 손절을 먼저 본다 (#491) ══════════
+  //
+  //   장부의 `sl_order_id`가 비어 있는 이유는 둘이다 — (A) 손절이 정말 없다,
+  //   (B) 거래소에는 걸렸는데 장부 쓰기가 실패했다. 복구가 조건부 주문
+  //   목록을 보지 않고 곧장 POST하면 (B)에서 **손절이 두 개**가 된다.
+  //   하나가 발동해 포지션을 닫으면 나머지는 고아로 남아 다음 진입을 친다.
+  //
+  //   그리고 목록을 **못 읽은 것은 '없음'이 아니다** — 그때도 보내지 않는다.
+  {
+    const G_PRICE = '/api/v4/futures/usdt/price_orders';
+    const gateReattach = async (priceOrdersReply: any) => {
+      const db = new FakeDb().seed('live_orders', [pendingRow({
+        exchange: 'gate', status: 'ACKED', stop_policy: 'FIXED_SL', stop_loss: 58920.981,
+        sl_order_id: null, reduce_only: false,
+      })]);
+      const venue = new FakeVenue()
+        .on('/api/v4/futures/usdt/orders', { json: (i: number) => (i === 0
+          ? []
+          : [{ id: 9006, contract: 'BTC_USDT', size: 2, price: '0', status: 'finished',
+               finish_as: 'filled', text: 't-COID-R1', left: 0, fill_price: '60000' }]) }, 'GET')
+        .on('/api/v4/futures/usdt/positions/BTC_USDT', { json: { contract: 'BTC_USDT', size: 2 } })
+        .on('/api/v4/futures/usdt/positions', { json: [{ contract: 'BTC_USDT', size: 2 }] })
+        .on('/api/v4/futures/usdt/contracts/BTC_USDT', { json: {
+          name: 'BTC_USDT', quanto_multiplier: '0.0001', order_size_min: 1,
+          order_size_max: 1000000, order_price_round: '0.1', mark_price: '60000',
+        } }, 'GET')
+        .on(G_PRICE, priceOrdersReply, 'GET')
+        .on(G_PRICE, { json: { id: 7777 } }, 'POST');
+      const r = await scenario(venue, () => reconcile(db, 'gate'));
+      return { r, db, venue, row: () => db.row('live_orders', { id: 'ord-1' }) };
+    };
+    const gStop = (id: number, price: string) => ({
+      id, contract: 'BTC_USDT', status: 'open',
+      initial: { contract: 'BTC_USDT', size: 0, price: '0', auto_size: 'close_long', reduce_only: true },
+      trigger: { strategy_type: 0, price_type: 1, price, rule: 2 },
+      order_type: 'close-long-position',
+    });
+    const gTp = (id: number, price: string) => ({
+      id, contract: 'BTC_USDT', status: 'open',
+      initial: { contract: 'BTC_USDT', size: 0, price: '0', auto_size: 'close_long', reduce_only: true },
+      trigger: { strategy_type: 0, price_type: 1, price, rule: 1 },
+      order_type: 'close-long-position',
+    });
+    const detailsOf = (r: any) => JSON.stringify(r?.details ?? []);
+
+    const existing = await gateReattach({ json: [gStop(5551, '58920.9')] });
+    test('★ Gate 손절 복구: 같은 손절이 이미 걸려 있으면 새로 보내지 않고 그 번호를 장부에 잇는다', () => {
+      assert(!(existing.r instanceof Error), String((existing.r as any)?.message));
+      eq(existing.row()?.status, 'FILLED', '시험 전제(체결 확정)가 깨졌다');
+      eq(existing.venue.countOf(G_PRICE, 'POST'), 0,
+        `이미 걸린 손절 위에 또 걸었다 — 손절이 두 개다: ${detailsOf(existing.r)}`);
+      eq(existing.row()?.sl_order_id, '5551', '이미 걸린 손절 번호를 장부에 잇지 않았다');
+    });
+
+    for (const [label, reply] of [
+      ['조회 HTTP 503', { status: 503, json: { label: 'SERVICE_UNAVAILABLE' } }],
+      ['비배열 HTTP 200', { json: { label: 'UNKNOWN' } }],
+    ] as const) {
+      const s = await gateReattach(reply);
+      test(`★ Gate 손절 복구: 조건부 주문 목록 ${label}이면 보내지 않고 '확인 불가'를 남긴다`, () => {
+        assert(!(s.r instanceof Error), String((s.r as any)?.message));
+        eq(s.row()?.status, 'FILLED', '시험 전제(체결 확정)가 깨졌다');
+        eq(s.venue.countOf(G_PRICE, 'POST'), 0, '기존 손절을 못 읽었는데 새로 걸었다');
+        assert(s.row()?.sl_order_id == null, '못 읽었는데 손절 번호가 적혔다');
+        assert(detailsOf(s.r).includes('손절 복구 확인 불가'),
+          `못 읽은 것이 기록에 남지 않았다: ${detailsOf(s.r)}`);
+      });
+    }
+
+    const otherPrice = await gateReattach({ json: [gStop(5552, '50000')] });
+    test('★ Gate 손절 복구: 다른 가격의 손절이 걸려 있으면 겹쳐 걸지도, 내 것으로 잇지도 않는다', () => {
+      assert(!(otherPrice.r instanceof Error), String((otherPrice.r as any)?.message));
+      eq(otherPrice.venue.countOf(G_PRICE, 'POST'), 0, '이미 손절이 있는데 하나 더 걸었다');
+      assert(otherPrice.row()?.sl_order_id == null, '가격이 다른 손절을 계획한 손절로 적었다');
+      assert(detailsOf(otherPrice.r).includes('5552'),
+        `어느 주문이 걸려 있는지 기록하지 않았다: ${detailsOf(otherPrice.r)}`);
+    });
+
+    const tpOnly = await gateReattach({ json: [gTp(5553, '70000')] });
+    test('회귀: Gate 손절 복구 — 익절만 있으면 손절로 세지 않고 1회 건다', () => {
+      assert(!(tpOnly.r instanceof Error), String((tpOnly.r as any)?.message));
+      eq(tpOnly.venue.countOf(G_PRICE, 'POST'), 1, '익절을 손절로 세서 복구를 건너뛰었다');
+      eq(tpOnly.row()?.sl_order_id, '7777');
+    });
+
+    const empty = await gateReattach({ json: [] });
+    test('회귀: Gate 손절 복구 — 확인된 빈 목록이면 정확히 1회 건다', () => {
+      assert(!(empty.r instanceof Error), String((empty.r as any)?.message));
+      eq(empty.venue.countOf(G_PRICE, 'POST'), 1);
+      eq(empty.row()?.sl_order_id, '7777');
+      assert(detailsOf(empty.r).includes('손절 복구 완료'), detailsOf(empty.r));
+    });
+  }
+
   // ══════════ ⑥ Gate 선물 상태 어휘 ══════════
   {
     const db = new FakeDb().seed('live_orders', [

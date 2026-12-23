@@ -4,6 +4,11 @@
 // Gate.io: every 8h | Upbit/Bithumb: no futures
 // ─────────────────────────────────────────────────────────────
 
+// 다음 펀딩 시각은 공급자마다 모양이 다르다 — 유닉스 초·밀리초·문자열이
+// 섞인다. 그 판단은 이미 `news/collect.ts` 에 있다 (`toIso`/`toDateOrNull`).
+// 여기서 다시 짜면 두 공급자가 같은 값을 다르게 읽는다 — 실제로 그랬다.
+import { toDateOrNull } from '../news/collect';
+
 export interface FundingRate {
   symbol:      string;
   rate:        number;       // per 8h (e.g. 0.0001 = 0.01%)
@@ -58,7 +63,8 @@ export async function fetchBinanceFunding(symbol: string): Promise<FundingRate |
       rate,
       interval: 8,
       annualized: rate * 3 * 365,
-      nextFunding: d.nextFundingTime ? new Date(d.nextFundingTime) : null,
+      // 못 읽으면 null 이다 — `new Date('1e9')` 같은 Invalid Date 를 내보내지 않는다
+      nextFunding: toDateOrNull(d.nextFundingTime),
       source: 'live',
     };
   } catch { return null; }
@@ -80,7 +86,9 @@ export async function fetchBybitFunding(symbol: string): Promise<FundingRate | n
     return {
       symbol: item.symbol, rate, interval: 8,
       annualized: rate * 3 * 365,
-      nextFunding: item.nextFundingTime ? new Date(parseInt(item.nextFundingTime)) : null,
+      // `parseInt` 는 진법을 안 주면 '1e9' 를 1, '0x10' 을 16 으로 읽어
+      // **1970년 날짜**를 만든다. 정본은 그러지 않는다.
+      nextFunding: toDateOrNull(item.nextFundingTime),
       source: 'live',
     };
   } catch { return null; }

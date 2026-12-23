@@ -1,0 +1,101 @@
+name: paper-close-snapshot
+on:
+  pull_request:
+    paths:
+      - 'src/lib/engine/paperStore.ts'
+      - 'src/lib/engine/paperCloseSnapshot.ts'
+      - 'src/lib/engine/paperHalfSpot.ts'
+      - 'src/lib/engine/paperResearchSlots.ts'
+      - 'src/components/trading/markets/PaperCloseReviewSheet.tsx'
+      - 'src/components/trading/markets/ReviewSheetShell.tsx'
+      - 'src/lib/trading/usePaperCloseReview.ts'
+      - 'src/lib/trading/paperCloseReview.ts'
+      - 'scripts/probe/position-close.mjs'
+      - 'scripts/test-paper-close-snapshot*.mjs'
+      - 'scripts/test-paper-half-spot*.mjs'
+      - 'scripts/test-paper-half-policy-replay.mjs'
+      - 'scripts/apply-migrations.mjs'
+      - 'scripts/lib/paper-half-policy-replay.mjs'
+      - 'scripts/ten-slot-pg.mjs'
+      - 'supabase/migrations/**'
+      - '.github/workflows/paper-close-snapshot.yml'
+permissions:
+  contents: read
+concurrency:
+  group: paper-close-snapshot-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  real-pg-close-snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17.11
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: offline-test-only
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEN_SLOT_PG_URL: postgresql://postgres:offline-test-only@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Official PostgREST with verified checksum
+        run: |
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            -o "$RUNNER_TEMP/postgrest.tar.xz" \
+            https://github.com/PostgREST/postgrest/releases/download/v13.0.7/postgrest-v13.0.7-linux-static-x86-64.tar.xz
+          echo "4153f81ccc40e7b735edc89cd84b49da25ba27eb37d57c7f6a82c9005a0b762b  $RUNNER_TEMP/postgrest.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/postgrest.tar.xz" -C "$RUNNER_TEMP"
+      - name: Production close, partial sell interleaving, HTTP, restart and account isolation
+        env:
+          PAPER_AUTO_POSTGREST_BIN: ${{ runner.temp }}/postgrest
+          TEN_SLOT_PG_RESTART: >-
+            docker restart ${{ job.services.postgres.id }} &&
+            timeout 30 bash -c 'until pg_isready -h 127.0.0.1 -p 5432; do sleep 1; done'
+        run: node --test --test-concurrency=1 scripts/test-paper-close-snapshot.mjs scripts/test-paper-close-snapshot-pg.mjs scripts/test-paper-half-spot.mjs scripts/test-paper-half-spot-pg.mjs
+      - name: Browser tools for the existing close review probe
+        run: |
+          npm install --prefix "$RUNNER_TEMP/paper-probe" --package-lock=false playwright@1.62.1
+          "$RUNNER_TEMP/paper-probe/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Build the offline UI fixture
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: https://probe-local.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: offline-public-key
+        run: npm run build
+      - name: Close failure stays visible at 360, 390 and 430 pixels
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: https://probe-local.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: offline-public-key
+          SUPABASE_SERVICE_ROLE_KEY: offline-no-service-credentials
+          NODE_PATH: ${{ runner.temp }}/paper-probe/node_modules
+        run: |
+          set -euo pipefail
+          npm start -- --hostname 127.0.0.1 --port 3100 > "$RUNNER_TEMP/paper-close-ui-server.log" 2>&1 &
+          paper_ui_pid=$!
+          trap 'kill "$paper_ui_pid" 2>/dev/null || true' EXIT
+          node --input-type=module -e 'for(let i=0;i<100;i++){try{if((await fetch("http://127.0.0.1:3100/")).ok)process.exit(0)}catch{}await new Promise(r=>setTimeout(r,250))}process.exit(1)'
+          CHROMIUM_PATH="$(node -p "require('playwright').chromium.executablePath()")"
+          export CHROMIUM_PATH
+          node scripts/probe/position-close.mjs 3100 "$RUNNER_TEMP/paper-close-ui"
+      - name: Preserve browser evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-close-ui
+          path: |
+            ${{ runner.temp }}/paper-close-ui
+            ${{ runner.temp }}/paper-close-ui-server.log
+          retention-days: 7
+          if-no-files-found: ignore

@@ -222,9 +222,32 @@ export const WatchPanel = memo(function WatchPanel() {
                 </span>
               </div>
               <div style={{ ...NUM, color: C.dim, fontSize: FS.micro, lineHeight: 1.55 }}>
+                {/*
+                  **못 읽은 값을 0으로 적지 않는다.**
+
+                  `fmtPrice`는 이미 `null`을 `'—'`로 적는다(실측). 그런데
+                  여기서 `?? 0`을 붙여 그 정본을 덮고 있었다. 실측한 문장:
+
+                    손절선 0.00 · 최고 0.00 · −null%     ← 전부 모를 때
+                    0.00 이상일 때                       ← 트리거를 모를 때
+
+                  "손절선 0.00"은 **손절이 0원에 걸려 있다**로 읽히고,
+                  "0.00 이상일 때"는 **지금 당장 발동한다**로 읽힌다. 둘 다
+                  거짓이고, 추적손절은 되돌릴 수 없는 쪽이다.
+
+                  `direction`도 `null`일 수 있는데 `=== 'above' ? … : '이하'`는
+                  모르는 방향을 **'이하'로 지어낸다.** 방향을 못 읽으면 조건을
+                  적지 않는다.
+
+                  같은 파일 112줄이 이미 이 규칙을 지킨다(`확인 주기 미상`).
+                  여기만 갈려 있었다.
+                */}
                 {w.kind === 'TRAILING'
-                  ? `손절선 ${fmtPrice(w.stopPrice ?? 0)} · 최고 ${fmtPrice(w.highWater ?? 0)} · −${w.trailPct}%`
-                  : `${fmtPrice(w.triggerPrice ?? 0)} ${w.direction === 'above' ? '이상' : '이하'}일 때`}
+                  ? `손절선 ${fmtPrice(w.stopPrice)} · 최고 ${fmtPrice(w.highWater)}`
+                    + (!Number.isFinite(w.trailPct) ? ' · 추적폭 미상' : ` · −${w.trailPct}%`)
+                  : !Number.isFinite(w.triggerPrice) || (w.direction !== 'above' && w.direction !== 'below')
+                    ? '예약 조건을 읽지 못했습니다'
+                    : `${fmtPrice(w.triggerPrice)} ${w.direction === 'above' ? '이상' : '이하'}일 때`}
                 {w.qty != null && ` · ${fmtPrice(w.qty, 6)}`}
                 {w.quoteUsd != null && ` · $${fmtPrice(w.quoteUsd)}`}
               </div>

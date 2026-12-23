@@ -52,6 +52,22 @@ export function toIso(v: unknown): string | null {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
+/**
+ * `toIso` 와 **같은 판단**으로 읽되 `Date` 로 준다.
+ *
+ * 이름이 `toDate` 가 아닌 이유: `calendar/normalize.ts` 에 **다른 판정**의
+ * `toDate` 가 이미 있다 (그쪽은 `YYYY-MM-DD` **문자열**을 준다). 같은 이름을
+ * 두 판정에 쓰면 부르는 쪽이 어느 것인지 헷갈린다.
+ *
+ * 못 읽으면 `null` 이다 — **Invalid Date 를 만들지 않는다.** Invalid Date 는
+ * `null` 이 아니라서 "모른다"로 읽히지 않고, 그대로 흘러가 `.toISOString()`
+ * 에서 `RangeError` 를 던지거나 화면에 "Invalid Date" 로 적힌다.
+ */
+export function toDateOrNull(v: unknown): Date | null {
+  const iso = toIso(v);
+  return iso ? new Date(iso) : null;
+}
+
 const first = (o: RawArticle, keys: string[]): string => {
   for (const k of keys) {
     const v = o?.[k];

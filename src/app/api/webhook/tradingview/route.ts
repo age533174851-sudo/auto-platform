@@ -1,6 +1,7 @@
 // /api/webhook/tradingview
 // Receives TradingView/WUNDER signals — full safety validation
 import { NextRequest, NextResponse } from 'next/server';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import {
   validatePreOrder, isDuplicateWebhook, logAudit,
   getKillSwitchState,
@@ -289,7 +290,11 @@ export async function POST(req: NextRequest) {
       //   (amount/1375) / (px/1375) === amount/px
       // 결과는 같지만, 읽는 사람은 통화 변환이 일어난다고 믿는다. 실제로는
       // amount와 price가 **같은 통화**라는 가정만 있다. 그 가정을 그대로 적는다.
-      const qty = body.quantity || (px > 0 ? (body.amount || 0) / px : 0);
+      // Number()만 쓰면 배열·불리언·16진 문자열도 주문 수량이 된다.
+      // 십진 수량만 읽고, 미확인은 기존 금액/계획 관문이 거부하게 둔다.
+      const qty = positionAmountOrNull(
+        body.quantity || (px > 0 ? (body.amount || 0) / px : 0),
+      ) ?? NaN;
 
       // ── 중복 신호 차단 (멱등성) — TradingView 중복 발사·재시도 방어 ──
       const { signalKeySet, claimSignal } = await import('@/lib/risk/idempotency');

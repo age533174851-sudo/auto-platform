@@ -3,6 +3,7 @@ import { A } from '@/lib/theme/colors';
 import React, { useState, useEffect } from 'react';
 import { type UserRole, canAccessDeveloper, ROLE_INFO } from '@/lib/auth';
 import { getSessionAndRole } from '@/lib/auth/clientRole';
+import { fetchProviderStatus, type ProviderStatus } from '@/lib/api/client';
 
 // 팔레트는 공용 하나만 쓴다. 복사본을 두면 테마를 바꿨을 때
 // 이 화면만 옛 색으로 남고, 그 차이를 아무도 눈치채지 못한다.
@@ -32,14 +33,18 @@ const MOCK_ERRORS = [
   {id:'e4',level:'error',msg:'supabase not configured — using mock session',file:'lib/auth.ts',time:'09:30:01',count:1},
 ];
 
-const API_STATUS = [
-  {name:'Binance REST',status:'operational',latency:'142ms',uptime:'99.8%'},
-  {name:'Binance WebSocket',status:'degraded',latency:'892ms',uptime:'94.2%'},
-  {name:'CoinGecko',status:'operational',latency:'341ms',uptime:'98.1%'},
-  {name:'Polygon.io',status:'unconfigured',latency:'-',uptime:'-'},
-  {name:'KIS Open API',status:'unconfigured',latency:'-',uptime:'-'},
-  {name:'Supabase',status:'unconfigured',latency:'-',uptime:'-'},
-];
+// API 상태는 **서버에 물어본다**(`/api/providers/status` · 정본 리더는
+// `fetchProviderStatus`). 여기에 있던 `API_STATUS` 는 여섯 줄이 전부 상수였다:
+//
+//   Binance REST       정상 · 응답 142ms · 가동률 99.8%
+//   Binance WebSocket  저하 · 응답 892ms · 가동률 94.2%
+//   Supabase           미설정
+//
+// 셋 다 측정한 적이 없다. 거래소가 멈춰도 「정상 142ms」 가 떴고, Supabase
+// 가 붙어 있어도 「미설정」 이 떴다 — **운영 화면이 거꾸로 알려 준다.**
+//
+// 응답·가동률은 이 저장소에서 아무도 재지 않는다. 그래서 **적지 않는다** —
+// 지어낸 수를 띄우느니 칸을 비우는 쪽이 맞다.
 
 export default function DeveloperPage() {
   // role은 서버가 확인해 준 값만 쓴다.
@@ -59,7 +64,14 @@ export default function DeveloperPage() {
     supabase:false, realTradingApi:false,
     debugBanner:true, verboseLog:false, performanceMetrics:false,
   });
-  const [uptime]=useState({start:'2025-05-13 09:00:00',hours:4,builds:127,deploys:14});
+  // 여기 있던 `uptime` 은 `{hours:4,builds:127,deploys:14}` 상수였다. 화면에는
+  // 「서버 상태 정상 · 빌드 #127 · 가동 4h · 배포 14회」 로 떴고 **넷 다 측정한
+  // 적이 없다.** 빌드 번호·가동 시간·배포 횟수는 이 저장소 어디에도 출처가
+  // 없으므로 칸 자체를 없애고, 실제로 재는 것만 적는다.
+  const [providers,setProviders]=useState<Record<string,ProviderStatus>|null>(null);
+  const [providersReason,setProvidersReason]=useState('공급자 상태를 불러오는 중입니다');
+  const [deploy,setDeploy]=useState<any|null>(null);
+  const [deployReason,setDeployReason]=useState('배포 상태를 불러오는 중입니다');
 
   useEffect(()=>{
     let alive=true;
@@ -69,6 +81,35 @@ export default function DeveloperPage() {
       setWho(r.displayName ?? r.email);
       setLoading(false);
     });
+    // 공급자 상태 — 정본 리더를 쓴다. 실패하면 `data` 가 `{}` 로 오는데
+    // 그것을 「공급자 0개」 로 적지 않는다. `status` 로 가른다.
+    fetchProviderStatus().then(r=>{
+      if(!alive) return;
+      if(r.status==='live'&&r.data&&typeof r.data==='object'&&Object.keys(r.data).length>0){
+        setProviders(r.data); setProvidersReason('');
+      } else {
+        setProviders(null);
+        setProvidersReason(`공급자 상태를 읽지 못했습니다 — ${r.message??r.status}`);
+      }
+    }).catch(e=>{
+      if(!alive) return;
+      setProviders(null);
+      setProvidersReason(`공급자 상태를 읽지 못했습니다 — ${String(e?.message??e).slice(0,120)}`);
+    });
+    // 배포 사실 — `/api/system/deployment`(인증 없는 경로). 못 읽으면 숫자를 적지 않는다.
+    (async()=>{
+      try{
+        const r=await fetch('/api/system/deployment',{cache:'no-store'});
+        const j=await r.json().catch(()=>null);
+        if(!alive) return;
+        if(r.ok&&j&&j.ok===true){ setDeploy(j); setDeployReason(''); }
+        else { setDeploy(null); setDeployReason(`배포 상태를 읽지 못했습니다 — HTTP ${r.status}`); }
+      }catch(e:any){
+        if(!alive) return;
+        setDeploy(null);
+        setDeployReason(`배포 상태를 읽지 못했습니다 — ${String(e?.message??e).slice(0,120)}`);
+      }
+    })();
     return ()=>{alive=false;};
   },[]);
 
@@ -117,10 +158,14 @@ export default function DeveloperPage() {
         {/* System health mini bar */}
         <div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:8,marginBottom:16}}>
           {[
-            {l:'서버 상태',v:'정상',c:T.grn,icon:'🟢'},
-            {l:'빌드 상태',v:`#${uptime.builds}`,c:T.grn,icon:'✅'},
-            {l:'가동 시간',v:`${uptime.hours}h`,c:T.acl,icon:'⏱'},
-            {l:'배포 횟수',v:`${uptime.deploys}회`,c:T.muted,icon:'🚀'},
+            {l:'웹 커밋',v:deploy?.vercel?.short ?? '확인 못 함',c:deploy?.vercel?.short?T.grn:T.muted,icon:'🌐'},
+            {l:'워커 커밋',v:deploy?.fly?.short ?? '확인 못 함',c:deploy?.fly?.short?T.grn:T.muted,icon:'⚙️'},
+            {l:'워커',
+             v:deploy?.scheduler?.alive===true?'살아 있음':deploy?.scheduler?.alive===false?'응답 없음':'확인 못 함',
+             c:deploy?.scheduler?.alive===true?T.grn:deploy?.scheduler?.alive===false?T.red:T.muted,icon:'💓'},
+            {l:'밀린 마이그레이션',
+             v:typeof deploy?.migrations?.pendingCount==='number'?`${deploy.migrations.pendingCount}건`:'확인 못 함',
+             c:deploy?.migrations?.pendingCount===0?T.grn:typeof deploy?.migrations?.pendingCount==='number'?T.ylw:T.muted,icon:'🗂'},
           ].map(s=>(
             <Card key={s.l} style={{padding:'10px 8px',textAlign:'center'}}>
               <div style={{fontSize:14,marginBottom:2}}>{s.icon}</div>
@@ -129,6 +174,10 @@ export default function DeveloperPage() {
             </Card>
           ))}
         </div>
+        {/* 못 읽었으면 이유를 적는다 — 「확인 못 함」만 띄우고 끝내지 않는다 */}
+        {deploy==null&&(
+          <div style={{color:T.muted,fontSize:10.5,lineHeight:1.5,marginBottom:16,marginTop:-8}}>{deployReason}</div>
+        )}
 
         {/* Tabs */}
         <div style={{display:'flex',gap:6,marginBottom:16,overflowX:'auto'}}>
@@ -142,18 +191,31 @@ export default function DeveloperPage() {
           <div>
             <Card style={{padding:'16px',marginBottom:12}}>
               <div style={{color:T.txt,fontWeight:700,marginBottom:12}}>📡 API 상태</div>
-              {API_STATUS.map((api,i)=>(
-                <div key={api.name} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'10px 0',borderBottom:i<API_STATUS.length-1?`1px solid ${T.border}`:'none'}}>
+              {providers==null?(
+                <div style={{color:T.sub,fontSize:11,lineHeight:1.5}}>
+                  {providersReason}
+                  <div style={{color:T.muted,fontSize:10.5,marginTop:4}}>
+                    읽지 못한 것을 「미설정」 으로 적지 않습니다 — 연결이 없다는 뜻이 아닙니다.
+                  </div>
+                </div>
+              ):(() => {
+                const rows=Object.values(providers);
+                return rows.map((api,i)=>(
+                <div key={api.name} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'10px 0',borderBottom:i<rows.length-1?`1px solid ${T.border}`:'none'}}>
                   <div style={{display:'flex',gap:8,alignItems:'center'}}>
-                    <Dot c={api.status==='operational'?T.grn:api.status==='degraded'?T.ylw:T.muted}/>
+                    <Dot c={api.connected?T.grn:T.muted}/>
                     <div>
-                      <div style={{color:T.txt,fontSize:12,fontWeight:600}}>{api.name}</div>
-                      <div style={{color:T.muted,fontSize:10}}>응답: {api.latency} · 가동률: {api.uptime}</div>
+                      <div style={{color:T.txt,fontSize:12,fontWeight:600}}>{api.name} <span style={{color:T.muted,fontWeight:400}}>· {api.type}</span></div>
+                      <div style={{color:T.muted,fontSize:10}}>{api.note}</div>
                     </div>
                   </div>
-                  <Bdg c={api.status==='operational'?T.grn:api.status==='degraded'?T.ylw:T.muted} ch={api.status==='operational'?'정상':api.status==='degraded'?'저하':'미설정'}/>
+                  <Bdg c={api.connected?T.grn:T.muted} ch={api.connected?'연결됨':'미설정'}/>
                 </div>
-              ))}
+                ));
+              })()}
+              <div style={{color:T.muted,fontSize:10,lineHeight:1.5,marginTop:10}}>
+                서버가 키 설정 여부로 판정한 값입니다. 응답 시간·가동률은 재지 않으므로 적지 않습니다.
+              </div>
             </Card>
 
             <Card style={{padding:'16px',marginBottom:12}}>

@@ -36,13 +36,34 @@ export const DEMO_PANELS = [
   'src/components/StrategyFactoryPanel.tsx',
   'src/components/WalkForwardPanel.tsx',
   'src/components/DailyStrategyPanel.tsx',
+  // `HedgeOSPage` 는 이 규칙이 생긴 뒤에도 목록 밖이었다. 표식이 `DEMO_`
+  // 뿐이라 `MOCK_WALLET`·`MOCK_LIQ_POSITIONS`·`MOCK_API_PERMS` 로 도는
+  // 화면을 보지 못했다 — 실행해 보니 총자산 ₩93,335,000 · 청산가
+  // ₩70,400,000 · 「Binance 출금 권한 없음」 을 고지 한 줄 없이 적고 있었다.
+  'src/components/pages/HedgeOSPage.tsx',
+  // `AnalyticsPage` 도 같은 모양이었다 — 「종합 리스크 점수 72 · 건강」,
+  // 「샤프지수 1.82 · MDD −12.4% · 승률 67% · 수익팩터 2.1」 이 전부 소스
+  // 리터럴이고 고지가 없었다. 사용자는 이것을 **자기 계좌의 성과**로 읽는다.
+  'src/components/pages/AnalyticsPage.tsx',
+  // `SubscriptionPage` 가 이 가족의 마지막이다 — 「현재 플랜 Pro · 만료
+  // 2025-12-31 · 가입일 2025-01-15」 이 상수에서 나오는데, 기존의 「실제
+  // 결제 기능은 준비 중입니다」 는 결제에 대한 말이라 플랜이 지어낸 것임을
+  // 알리지 못했다.
+  'src/components/pages/SubscriptionPage.tsx',
 ] as const;
 
 /**
  * 데모 입력의 흔적. 하나라도 있으면 이 화면은 지어낸 값으로 돈다.
  * 이름만 본다 — 값은 보지 않는다.
  */
-export const DEMO_INPUT_MARKERS = ['DEMO_', 'makeDaily', 'generateSyntheticCandles'] as const;
+export const DEMO_INPUT_MARKERS = [
+  'DEMO_',
+  // `MOCK_` 이 빠져 있었다. 이 저장소에서 지어낸 데이터를 담는 상수는
+  // `MOCK_` 쪽이 더 많다(실측 26개 파일) — 표식이 없으면 규칙이 본문을
+  // 읽고도 "데모 입력 없음" 으로 판정한다.
+  'MOCK_',
+  'makeDaily', 'generateSyntheticCandles',
+] as const;
 
 /**
  * 사용자에게 보이는 고지. 화면마다 문구는 달라도 이 중 하나는 있어야 한다.

@@ -151,21 +151,56 @@ export async function createWatch(sb: any, a: CreateWatchArgs): Promise<{ ok: bo
   return { ok: true, id: data?.id, message: '감시를 등록했습니다' };
 }
 
-/** 손절선이 올라갔을 때. 상태만 갱신하고 주문은 내지 않는다 */
+/** 저장 결과. `createWatch`·`closeWatch`와 같은 평평한 모양이다 */
+export type WatchSaveResult = { ok: true } | { ok: false; message: string };
+
+/**
+ * 손절선이 올라갔을 때. 상태만 갱신하고 주문은 내지 않는다.
+ *
+ * **저장됐는지를 돌려준다.**
+ *
+ * 트레일링 상태는 전부 이 행에 있다 — `stop_loss`와 `raw_payload.highWater`.
+ * 다음 주기는 `listActiveWatches`로 그 두 칸을 다시 읽어 판단한다. 그래서
+ * 이 쓰기가 실패하면 **올라간 손절선이 어디에도 없다.** 다음 주기는 옛
+ * 손절선을 다시 읽고, 또 "올렸다"고 적고, 또 저장에 실패한다.
+ *
+ * Supabase는 실패를 던지지 않고 `error` 칸으로 돌려준다. 그 칸을 받지
+ * 않으면 거부가 성공과 똑같이 보인다 — 호출부는 `moved`를 세고 응답에
+ * `MOVE`를 적지만, 보호 수준은 한 번도 올라가지 않는다. 가격이 올랐다
+ * 되돌아오면 **올렸어야 할 손절선에 닿지 않아 팔리지 않는다.**
+ *
+ * 같은 파일의 `createWatch`는 이미 `error`를 받아 `ok: false`로 돌려주고,
+ * `closeWatch`는 "못 닫은 것을 닫았다고 넘기지 않는다". 이 자리만 달랐다.
+ */
 export async function updateWatchStop(
   sb: any, id: string, stopPrice: number, payload: WatchPayload,
-): Promise<void> {
-  await sb.from('signals').update({
+): Promise<WatchSaveResult> {
+  const { error, count } = await sb.from('signals').update({
     stop_loss: stopPrice,
     raw_payload: { ...payload, lastCheckedAt: Date.now() },
-  }).eq('id', id);
+  }, { count: 'exact' }).eq('id', id);
+  if (error) return { ok: false, message: `손절선 저장 실패: ${error.message}` };
+  // 오류 없음만으로는 삭제·필터링된 감시의 0행 갱신을 구분하지 못한다.
+  if (count !== 1) return { ok: false, message: '손절선 저장 결과를 확인하지 못했습니다' };
+  return { ok: true };
 }
 
-/** 확인만 하고 아무것도 안 바뀌었을 때 — 마지막 확인 시각을 남긴다 */
-export async function touchWatch(sb: any, id: string, payload: WatchPayload): Promise<void> {
-  await sb.from('signals').update({
+/**
+ * 확인만 하고 아무것도 안 바뀌었을 때 — 마지막 확인 시각을 남긴다.
+ *
+ * 이 쓰기가 실패하면 감시는 그대로지만 "언제 마지막으로 봤는지"가 옛
+ * 값으로 남는다. 판단을 바꾸지는 않으므로 호출부가 흐름을 멈출 이유는
+ * 없다 — 다만 **못 적은 것을 적었다고 하지는 않는다.**
+ */
+export async function touchWatch(
+  sb: any, id: string, payload: WatchPayload,
+): Promise<WatchSaveResult> {
+  const { error, count } = await sb.from('signals').update({
     raw_payload: { ...payload, lastCheckedAt: Date.now() },
-  }).eq('id', id);
+  }, { count: 'exact' }).eq('id', id);
+  if (error) return { ok: false, message: `확인 시각 저장 실패: ${error.message}` };
+  if (count !== 1) return { ok: false, message: '확인 시각 저장 결과를 확인하지 못했습니다' };
+  return { ok: true };
 }
 
 /**

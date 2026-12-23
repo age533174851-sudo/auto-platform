@@ -303,6 +303,38 @@ export function marketSupportsExchange(
   };
 }
 
+/**
+ * **증권사 연결인가** — 주식 주문 드롭다운에 올릴 수 있는가.
+ *
+ * `StockOrderPanel`이 `exchange_id === 'kis'`를 **자기 안에 다시 적고
+ * 있었다.** 바로 위 `marketSupportsExchange`의 머리말이 금지한 그것이다
+ * ("지원 여부를 여기 한 곳에 둔다. 시장을 하나 더 열 때 고칠 자리가
+ * 하나여야 한다"). 2026-12-04 실측(기준 main `57736350`, 두 함수를 같은
+ * 입력 16개에 돌려 대조):
+ *
+ *     입력        로컬 사본   정본
+ *     'kis'       true       true
+ *     ' kis '     false      true    ← 갈린다 (정본은 trim 한다)
+ *     'kis\n'     false      true    ← 갈린다
+ *     ''·null     false      true    ← 설계 차이 (아래)
+ *
+ *     갈리는 입력 6건
+ *
+ * `' kis '`는 **정본이 "낼 수 있다"고 한 연결을 화면이 막던** 경우다.
+ * 정본 머리말이 "이 저장소에서 가장 자주 반복된 실패"라고 적은 모양이
+ * 반대 방향으로 나타난 것이다.
+ *
+ * **정본의 '모르면 막지 않는다'를 그대로 끌어오지는 않는다.** 그 규칙은
+ * 보내기 전 경고용이다 — 드롭다운은 **고를 수 있는 것**만 올려야 하고,
+ * `exchange_id`를 못 읽은 연결을 증권사로 올리면 고를 수는 있는데 주문은
+ * 안 나간다. 그래서 빈 값은 여기서 막고, 적힌 값의 판정만 정본에 묻는다.
+ */
+export function isStockBrokerConnection(exchangeId: unknown): boolean {
+  const ex = String(exchangeId ?? '').trim();
+  if (!ex) return false;
+  return marketSupportsExchange(ex, 'STOCK').ok;
+}
+
 export function orderEndpointFor(mode: TradeMode, market: 'SPOT' | 'USDM' | 'COINM'): string {
   if (mode === 'PAPER') return '/api/paper/order';
   if (market === 'SPOT') return '/api/binance/spot/order';

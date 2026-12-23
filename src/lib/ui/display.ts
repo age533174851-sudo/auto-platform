@@ -19,6 +19,12 @@
 // 여기서 정하는 것은 "예쁘게"가 아니라 **무엇을 말하고 무엇을 말하지
 // 않는가**다.
 
+// 상대 경로다 — 이 파일은 **worker 빌드에도 들어간다**. worker 의
+// tsconfig 는 `@/` 별칭을 모르므로 별칭으로 적으면 `npm run worker:build` 가
+// TS2307 로 멈춘다 (실제로 멈췄다). 같은 `src/lib` 의 `derivatives/index.ts`
+// 도 이 정본을 상대 경로로 부른다.
+import { positionAmountOrNull } from '../engine/closeEvidence';
+
 /** 값의 성격에 따른 색조. `strategyCard`·`autoOverview`가 각자 정의하던 것을 여기로 모았다 */
 export type Tone = 'good' | 'warn' | 'bad' | 'muted' | 'live';
 
@@ -60,12 +66,93 @@ export function unknownShown(text: string = UNKNOWN_TEXT): Shown {
   return { text, known: false, tone: 'muted' };
 }
 
-/** 숫자로 읽을 수 있는가. `''`·null·NaN·Infinity는 값이 아니다 */
+/**
+ * 숫자로 읽을 수 있는가. **판정은 정본 하나**(`positionAmountOrNull`).
+ *
+ * 예전 이 자리는 `Number(v)` 였다. `Number` 는 공백·빈 배열을 **0** 으로,
+ * 진법 표기와 한 칸 배열을 **수로** 돌려준다. 그래서 못 읽은 것이 화면에
+ * 0 으로 적혔다 — main 9568d19a 에서 세 함수를 나란히 돌려 잰 값:
+ *
+ *   `' '`(공백만) → **0**      `'\t'` → **0**      `[]` → **0**
+ *   `[99]` → **99**            `[[99]]` → **99**
+ *   `'0x32'` → **50**          `'0b101'` → **5**
+ *
+ * 10진 정본은 이 일곱을 전부 `null` 로 돌려준다. `/api/strategies/spot` 의
+ * 주석이 이 느슨함을 이미 적어 두고 있었다 — 그 자리가 정본을 따로 부른
+ * 이유였다. 이제 이 함수가 그 정본을 부르므로 둘이 같은 답을 낸다.
+ *
+ * 정상 입력은 그대로다: `118400` · `'118400'` · `'0.5'` · `'-5'` · `'1e3'`
+ * · 앞뒤 공백이 붙은 수. `''` · `null` · `NaN` · `Infinity` · 참/거짓도
+ * 전과 같이 `null` 이다.
+ */
 export function numOrNull(v: unknown): number | null {
-  if (v == null || v === '') return null;
-  if (typeof v === 'boolean') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+  return positionAmountOrNull(v);
+}
+
+/** 청산가·청산거리를 화면에 어떻게 적을 것인가 */
+export interface LiquidationShown {
+  /** 청산가 칸 */
+  price: Shown;
+  /** 청산거리 칸 */
+  distance: Shown;
+  /** 빨갛게 경고할 것인가. **모르는 것도 경고다** — 안전의 증거가 아니다 */
+  warn: boolean;
+}
+
+/**
+ * **청산가를 모르는 것과 청산가가 0인 것은 다른 문장이다.**
+ *
+ * 무엇이 화면에 떠 있었나 (실측 2026-12-06, 기준 `c7173a6a`)
+ * ────────────────────────────────────────────────────────
+ * `buildManualPlan` 을 실제로 돌려 `LeftRail` 이 그리던 식
+ * (`Number(plan.liquidationPrice).toFixed(2)`)에 넣은 결과:
+ *
+ * ```
+ * 청산가를 안 보냄(수동 화면의 기본) → 청산가 "0.00"    · 청산거리 "0.00%"
+ * liquidationPrice: null · "" · "N/A" → 청산가 "0.00"    · 청산거리 "0.00%"
+ * liquidationPrice: true              → 청산가 "1.00"    ← 불리언이 $1 청산가가 된다
+ * liquidationPrice: 90000 (읽힌 값)    → 청산가 "90000.00" · 청산거리 "0.00%"
+ * ```
+ *
+ * 두 가지가 거짓이었다:
+ *
+ * ① **청산가 "0.00"** — 존재하지 않는 가격이다. 0 은 이 저장소에서
+ *    `riskManager` 가 "못 구했다"로 쓰는 값이고(`liquidationPrice > 0`
+ *    으로 거르는 자리가 그 증거다), 화면만 그 약속을 안 지켰다.
+ * ② **청산거리 "0.00%"** — `buildManualPlan` 은 이 값을 **항상 0 으로
+ *    둔다.** 즉 청산가를 **읽은 경우에도** 화면은 "현재가가 청산가다"라고
+ *    적었다. 재지 않은 값을 측정값처럼 적은 것이다.
+ *
+ * 규칙
+ * ────
+ * - 가격은 **유한하고 0보다 커야** 읽은 것이다. `0`·음수·`NaN`·불리언·
+ *   배열은 모르는 것이다.
+ * - 거리도 같다. `0` 은 "현재가 = 청산가"를 뜻하므로 측정값으로 쓰지
+ *   않는다 — 그 상태는 이미 청산이다.
+ * - **모르면 경고를 켠다.** 못 잰 청산거리는 안전의 증거가 아니다.
+ */
+export function liquidationShown(price: unknown, distancePct: unknown): LiquidationShown {
+  // **배열을 숫자로 접지 않는다.** 이 모듈의 `numOrNull` 은 `Number()` 를
+  // 쓰므로 `[90000]` 이 90000 이 된다 — 내가 이 시험을 쓰고서야 드러났다.
+  // (`numOrNull` 자체를 좁히면 표시 계층 전체의 답이 바뀌므로 여기서
+  //  막는다. 그 넓은 변경은 별도 결정 항목이다.)
+  const strict = (v: unknown): number | null =>
+    (typeof v === 'number' || typeof v === 'string') ? numOrNull(v) : null;
+  const p = strict(price);
+  const d = strict(distancePct);
+  const priceKnown = p != null && p > 0;
+  const distKnown = d != null && d > 0;
+  return {
+    price: priceKnown
+      // 읽힌 값의 생김새는 바꾸지 않는다 — 예전 화면도 `.toFixed(2)` 였다.
+      ? { text: p.toFixed(2), known: true, tone: 'muted' }
+      : unknownShown(UNKNOWN_LABEL),
+    distance: distKnown
+      ? { text: `${d.toFixed(2)}%`, known: true, tone: d < 1 ? 'bad' : 'muted' }
+      : unknownShown(UNKNOWN_LABEL),
+    // 못 잰 것도 경고다. 1% 미만은 실제로 위험하다.
+    warn: !distKnown || d < 1,
+  };
 }
 
 /**

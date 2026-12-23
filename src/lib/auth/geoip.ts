@@ -31,8 +31,15 @@ export function geoFromHeaders(headers: Headers): GeoResult {
                   null;
   const cityRaw = headers.get('x-vercel-ip-city') ||
                   headers.get('cf-ipcity') || null;
-  // 도시는 URL-encoded 일 수 있음
-  const city = cityRaw ? decodeURIComponent(cityRaw) : null;
+  // 도시는 URL-encoded 일 수 있음 — **서버가 만든 값이 아니다.**
+  // 퍼센트 escape 가 깨져 있으면(`cf-ipcity: Seoul%`) decodeURIComponent 가
+  // URIError 를 던지고, 유일한 호출부(`/api/auth/session-log` POST)는 그것을
+  // 받지 않는다 — 로그인 세션 기록 전체가 500 이 된다. 인코딩이 아니었던
+  // 것은 지어내지 않고 **받은 글자 그대로** 쓴다.
+  let city: string | null = null;
+  if (cityRaw) {
+    try { city = decodeURIComponent(cityRaw); } catch { city = cityRaw; }
+  }
   return { country, city };
 }
 

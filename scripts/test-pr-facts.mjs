@@ -153,9 +153,38 @@ test('buildFacts — 응답을 그대로 사실로 옮긴다', () => {
   assert.deepEqual(f.statuses, [{ context: 'Vercel', state: 'success' }]);
 });
 
-test('buildFacts — 검사를 못 읽으면 빈 배열이다 (판정기가 CHECKS_MISSING으로 막는다)', () => {
+// ★ 이 시험은 "못 읽으면 **빈 배열**이다 (판정기가 CHECKS_MISSING으로
+//   막는다)" 였다. 그 믿음은 `checks` 에는 맞고 **`statuses` 에는
+//   틀렸다** — 판정기에 필수 *검사* 이름 요구(`REQUIRED_CHECKS`)는 있지만
+//   필수 *상태* 요구는 없다. 실제 `buildFacts` + 실제 판정기로 돌려서
+//   얻은 값 (검사는 `verify` 초록, GitHub 에는 `vercel/deploy(failure)`):
+//
+//     ① 상태 조회 성공            merge=false  CHECKS_FAILED
+//     ② 상태 조회 실패 (HTTP 502) **merge=true  OK**
+//
+//   502 하나가 실패한 상태를 지우고 "squash로 합칩니다"로 바꿨다.
+//   그래서 못 읽은 것은 null 이다. 빈 배열은 여전히 "읽었고 비어 있다"다.
+test('★ buildFacts — 검사·상태를 못 읽으면 null이다 (빈 배열로 적지 않는다)', () => {
   const f = buildFacts({
     pr: prStub(), runs: fail(500), statuses: fail(500),
+    review: { unresolvedThreads: 0, changesRequested: 0 }, contains: true,
+  });
+  assert.equal(f.checks, null, '못 읽은 검사를 "없다"로 적으면 안 된다');
+  assert.equal(f.statuses, null, '못 읽은 상태를 "없다"로 적으면 안 된다');
+});
+
+test('대조 — 한쪽만 못 읽어도 그쪽만 null이다', () => {
+  const f = buildFacts({
+    pr: prStub(), runs: ok({ check_runs: [] }), statuses: fail(502),
+    review: { unresolvedThreads: 0, changesRequested: 0 }, contains: true,
+  });
+  assert.deepEqual(f.checks, [], '읽었고 비어 있는 것은 빈 배열이다');
+  assert.equal(f.statuses, null);
+});
+
+test('대조 — 읽었고 비어 있으면 빈 배열이다 (null 과 섞지 않는다)', () => {
+  const f = buildFacts({
+    pr: prStub(), runs: ok({ check_runs: [] }), statuses: ok({ statuses: [] }),
     review: { unresolvedThreads: 0, changesRequested: 0 }, contains: true,
   });
   assert.deepEqual(f.checks, []);

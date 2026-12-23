@@ -16,6 +16,7 @@
 // 남의 가상 계좌를 URL만 바꿔 들여다볼 수 있었다는 뜻이다. 여기서는
 // 인증 헤더에서만 사용자를 얻는다.
 import { NextRequest, NextResponse } from 'next/server';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 
 export const dynamic = 'force-dynamic';
@@ -63,8 +64,16 @@ export async function GET(req: NextRequest) {
 
   // **시작하지 않았으면 숫자를 만들지 않는다.** 0을 적으면 "다 잃었다"로
   // 읽히고, 자동 생성된 10,000을 적으면 고른 적 없는 종잣돈이 된다.
-  const balance = started ? (Number(acct.balance) || 0) : null;
-  const initial = started ? (Number(acct.initial_balance) || 0) : null;
+  //
+  // **그리고 못 읽은 것도 숫자가 아니다.** 예전 두 줄은 바로 위에서 부른
+  // 정본(`readPaperEquity`)의 답을 버리고 같은 원본 줄을
+  // `Number(x) || 0`으로 **다시** 셌다. READY는 잔고만 읽히면 성립하므로
+  // `initial_balance`가 null인 줄도 여기까지 온다 — 그러면 한 응답 본문이
+  // 두 답을 싣는다(`equity.initialBalance: null` · `account.initialBalance: 0`).
+  // 화면이 읽는 쪽은 `account`다. 이 저장소의 단골 고장 "경로가 둘인데
+  // 한쪽만 고침"이 **한 파일 안에서** 일어난 자리다.
+  const balance = eq.cash;
+  const initial = eq.initialBalance;
   // 증거금은 열린 포지션이 물고 있다. 가용은 그만큼 뺀 값이다 —
   // 이걸 빼먹으면 같은 돈으로 몇 번이고 진입할 수 있게 된다.
   //
@@ -116,10 +125,14 @@ export async function GET(req: NextRequest) {
       availableUnknownReason: started ? av.unknownReason : null,
       usedMargin: started ? av.usedMargin : null,
       initialBalance: initial,
-      totalPnl: started ? (Number(acct.total_pnl) || 0) : null,
-      totalFees: started ? (Number(acct.total_fees) || 0) : null,
-      tradeCount: started ? (Number(acct.trade_count) || 0) : null,
-      winCount: started ? (Number(acct.win_count) || 0) : null,
+      // **정본이 낸 답을 그대로 싣는다.** `Number(x) || 0`은 못 읽은 칸을
+      // 0으로 적었고, `total_fees: true` 같은 값은 수수료 1 USDT를
+      // 지어냈다. 거래 0회·손익 0은 "봇이 아무것도 안 했다"로 읽힌다 —
+      // 장부를 못 읽은 것과 같은 문장이 아니다.
+      totalPnl: eq.realizedPnl,
+      totalFees: eq.totalFees,
+      tradeCount: eq.tradeCount,
+      winCount: eq.winCount,
       // **같은 판정을 쓴다.** 예전에는 이 줄이 `balance`(현금)로 수익률을
       // 냈다 — 두 가지가 틀렸다: ① 충전액을 수익으로 셌고 ② 현금으로
       // 나눠서 미실현손익·증거금을 무시했다. 바로 아래 주석이 "`balance`는
@@ -144,6 +157,12 @@ export async function GET(req: NextRequest) {
       initialBalance: eq.initialBalance,
       realizedPnl: eq.realizedPnl,
       totalFees: eq.totalFees,
+      // **`/api/wallets/overview`가 싣는 칸을 여기서 빠뜨리지 않는다.**
+      // 그쪽 `equity`에는 있고 이쪽에는 없었다 — 그래서 `paperView`의
+      // `eq.tradeCount ?? p.account.tradeCount`가 이 라우트에서만
+      // `account` 쪽(= 0으로 접힌 값)으로 떨어졌다.
+      tradeCount: eq.tradeCount,
+      winCount: eq.winCount,
       /** 거래로 번 돈 — 충전·출금에 면역 */
       netPnl: eq.netPnl,
       returnPct: eq.returnPct,
@@ -318,7 +337,24 @@ export async function POST(req: NextRequest) {
     }, { headers: { 'Cache-Control': 'no-store' } });
   }
 
-  const amount = Number(body?.amount);
+  // 충전 금액은 **수 읽기 정본**으로 읽는다.
+  //
+  // 예전에는 `Number(body?.amount)` 였다. 바로 아래 관문이
+  // `!Number.isFinite(amount) || amount <= 0` 이므로 **수가 아니었는데
+  // 수로 접힌 값은 그 관문을 지나간다.** 이 라우트를 돌려 잰 값:
+  //
+  //   amount: true      → 1 USDT 충전      · 초기자본 10,000 → 10,001
+  //   amount: [50000]   → 50,000 USDT 충전 · 초기자본 10,000 → 60,000
+  //   amount: [[250]]   → 250 USDT 충전
+  //   amount: ['1000']  → 1,000 USDT 충전
+  //
+  // 잔고만 틀리는 것이 아니다. 충전은 **초기자본도 같이 올린다**(아래
+  // 주석 참고) — 수익률의 분모가 바뀌고, 그건 되돌릴 수 없다.
+  //
+  // 읽히는 값은 그대로 넘긴다: `500` · `'500'` · `'5e2'` 는 500 이고,
+  // `false` · `'abc'` · `{}` · `null` · `0` · `-5` · `''` 는 **예전과 똑같이**
+  // 아래 관문에서 걸린다. 한도(MAX_DEPOSIT)도 그대로다.
+  const amount = positionAmountOrNull(body?.amount) ?? NaN;
   if (!Number.isFinite(amount) || amount <= 0) {
     return NextResponse.json({
       ok: false, error: 'invalid_amount', message: `충전 금액이 유효하지 않습니다 (${body?.amount})`,
