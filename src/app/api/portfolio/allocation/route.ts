@@ -16,6 +16,7 @@
 // 모의에서 30거래도 못 채운 전략을 실거래 점수로 평가할 이유가 없다.
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import { aggregateStrategies, type ClosedTrade } from '@/lib/portfolio/stats';
 import { readAllocationTrades, allocationTradesFailed, ALLOCATION_TRADE_LIMIT } from '@/lib/portfolio/allocationTrades';
 import { scoreAll } from '@/lib/portfolio/strategyScore';
@@ -76,12 +77,14 @@ export async function GET(req: NextRequest) {
   // (allocation.ts의 unknown 등급).
   let equityUsd: number | null = null;
   try {
-    const { data } = await sb.from('paper_accounts')
+    const { data, error } = await sb.from('paper_accounts')
       // **기본 계좌만.** 계좌가 여럿이 되면 user_id만으로는 여러 줄이
       // 나오고 maybeSingle()이 던진다. 챌린지 계좌를 자산에 섞지도 않는다.
       .select('balance').eq('user_id', uid).eq('is_default', true).maybeSingle();
-    const v = Number(data?.balance);
-    equityUsd = Number.isFinite(v) ? v : null;
+    // 오류와 함께 온 값은 근거가 아니다. 빈 칸·배열·boolean을 0원으로
+    // 바꾸지 않고, 확인된 십진 숫자(실제 0 포함)만 배분에 쓴다.
+    if (error) throw new Error('paper balance read failed');
+    equityUsd = positionAmountOrNull(data?.balance);
     if (equityUsd == null) warnings.push('모의 계좌 잔고를 확인하지 못했습니다');
   } catch {
     warnings.push('모의 계좌 잔고를 확인하지 못했습니다');

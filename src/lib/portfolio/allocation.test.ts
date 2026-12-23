@@ -333,7 +333,7 @@ export function runAllocationTests() {
   });
 
   // ── 실제 라우트 핸들러 + 가짜 Supabase. 실제 DB·외부 호출 없음 ──
-  async function callAllocation(rows: unknown) {
+  async function callAllocation(rows: unknown, accountRead?: { data: unknown; error: unknown }) {
     const routePath = resolve(__dirname, '../../app/api/portfolio/allocation/route.js');
     const limits: number[] = [];
     const fakeDb: any = {
@@ -342,7 +342,7 @@ export function runAllocationTests() {
           select() { return q; }, eq() { return q; }, gte() { return q; }, order() { return q; },
           limit(n: number) { limits.push(Number(n)); return q; },
           maybeSingle() {
-            if (table === 'paper_accounts') return Promise.resolve({ data: { id: 'acct_default', balance: 10_000 }, error: null });
+            if (table === 'paper_accounts') return Promise.resolve(accountRead ?? { data: { id: 'acct_default', balance: 10_000 }, error: null });
             return Promise.resolve({ data: null, error: null });
           },
           then(res: any, rej: any) {
@@ -364,6 +364,7 @@ export function runAllocationTests() {
       '@/lib/portfolio/strategyScore': require('./strategyScore'),
       '@/lib/portfolio/allocation': require('./allocation'),
       '@/lib/portfolio/allocationTrades': require('./allocationTrades'),
+      '@/lib/engine/closeEvidence': require('../engine/closeEvidence'),
     };
     const fixtureRequire = (id: string) => {
       if (!(id in deps)) throw new Error('fixture dependency not allowed: ' + id);
@@ -403,4 +404,52 @@ export function runAllocationTests() {
     eq(r.body.tradeCount, 2);
     eq(r.body.plan.equityUsd, 10_000, '읽은 잔고로 배분한다');
   });
+
+  // 거래 기록의 완전성과 별개로, 잔고 조회도 성공한 숫자만 근거로 쓴다.
+  // DB 인증/응답은 합성이며 실제 GET·통계·배분 함수는 그대로 실행한다.
+  const balanceRows = [closedRow(0, 10), closedRow(1, -3)];
+  for (const [name, balance] of [
+    ['NULL', null], ['undefined', undefined], ['empty', ''], ['space', '   '],
+    ['false', false], ['true', true], ['array-empty', []], ['array-value', [10_000]],
+    ['object', {}], ['hex', '0x100'], ['binary', '0b100'],
+    ['NaN', NaN], ['Infinity', Infinity], ['string-Infinity', 'Infinity'],
+    ['overflow', '1e309'], ['underflow', '1e-999'],
+  ] as const) {
+    test(`allocation 라우트: 잔고 ${name}은 확인된 잔고로 배분하지 않는다`, async () => {
+      const r = await callAllocation(balanceRows, { data: { balance }, error: null });
+      eq(r.status, 200);
+      eq(r.body.tradeCount, 2, '정상 거래 기록은 그대로 보존한다');
+      eq(r.body.plan.equityUsd, null, '미확인 잔고를 0원 또는 양수로 만들지 않는다');
+      eq(r.body.plan.tier.id, 'unknown');
+      eq(r.body.plan.slots.length, 0);
+      assert(r.body.warnings.some((w: string) => w.includes('잔고')), '잔고 확인 불가를 남긴다');
+    });
+  }
+
+  test('allocation 라우트: 잔고 조회 오류가 있으면 함께 온 양수도 쓰지 않는다', async () => {
+    const r = await callAllocation(balanceRows, {
+      data: { balance: 10_000 }, error: { message: 'synthetic account read failure' },
+    });
+    eq(r.body.plan.equityUsd, null, '실패 응답의 잔고는 배분 근거가 아니다');
+    eq(r.body.plan.tier.id, 'unknown');
+    assert(r.body.warnings.some((w: string) => w.includes('잔고')));
+  });
+
+  test('allocation 라우트: 잔고 행이 없으면 확인 불가다', async () => {
+    const r = await callAllocation(balanceRows, { data: null, error: null });
+    eq(r.body.plan.equityUsd, null);
+    assert(r.body.warnings.some((w: string) => w.includes('잔고')));
+  });
+
+  for (const [name, balance, expected] of [
+    ['zero-number', 0, 0], ['zero-string', '0', 0],
+    ['decimal', '10000.25', 10000.25], ['exponent', '1e4', 10_000],
+    ['number', 10_000, 10_000],
+  ] as const) {
+    test(`allocation 라우트: 확인된 잔고 ${name}은 그대로 쓴다`, async () => {
+      const r = await callAllocation(balanceRows, { data: { balance }, error: null });
+      eq(r.body.plan.equityUsd, expected);
+      assert(!r.body.warnings.some((w: string) => w.includes('잔고')), '확인된 0도 미확인으로 바꾸지 않는다');
+    });
+  }
 }
