@@ -25,7 +25,6 @@
 // `flyctl secrets set`은 값이 명령줄에 들어가므로 stdio를 통째로 가린다.
 
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,16 +37,22 @@ const VERCEL_PROJECT_ID = process.env.VERCEL_PROJECT_ID || '';
 const VERCEL_TEAM_ID = process.env.VERCEL_TEAM_ID || '';
 const APP_URL = (process.env.APP_URL || '').replace(/\/+$/, '');
 
-/** 지문. **값은 되찾을 수 없다** */
-const fp = (v) => (v ? createHash('sha256').update(String(v), 'utf8').digest('hex').slice(0, 6) : null);
 
 function loadJudge() {
   const dir = mkdtempSync(join(tmpdir(), 'traigo-sync-'));
   const tsc = join('node_modules', 'typescript', 'bin', 'tsc');
   if (!existsSync(tsc)) throw new Error('typescript를 찾지 못했습니다 — npm ci 먼저');
   execFileSync(process.execPath, [
-    tsc, 'src/lib/ops/secretSync.ts', 'src/lib/ops/vercelEnv.ts',
-    '--outDir', dir, '--module', 'commonjs', '--target', 'es2019',
+    tsc,
+    'src/lib/ops/secretSync.ts', 'src/lib/ops/vercelEnv.ts',
+    // ★ 지문도 **앱과 같은 파일**을 컴파일해서 쓴다 (아래 이유를 보라).
+    'src/lib/system/fingerprint.ts',
+    '--outDir', dir,
+    // `--rootDir`를 못 박는다. 없으면 tsc가 **입력들의 공통 조상**으로
+    // 레이아웃을 정하므로, import를 하나 더하는 순간 출력 경로가 조용히
+    // 바뀌어 아래 `import`가 깨진다. 박아 두면 항상 `ops/…`·`system/…`이다.
+    '--rootDir', 'src/lib',
+    '--module', 'commonjs', '--target', 'es2019',
     '--skipLibCheck', '--esModuleInterop',
   ], { stdio: 'pipe' });
   return dir;
@@ -92,8 +97,34 @@ const NAMES = ['SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'EXCHANGE_ENCRYPTION
 
 async function main() {
   const dir = loadJudge();
-  const { syncPlanOf, syncVerify, syncReport } = await import(`file://${join(dir, 'secretSync.js')}`);
-  const V = await import(`file://${join(dir, 'vercelEnv.js')}`);
+  const { syncPlanOf, syncVerify, syncReport } = await import(`file://${join(dir, 'ops', 'secretSync.js')}`);
+  const V = await import(`file://${join(dir, 'ops', 'vercelEnv.js')}`);
+  /**
+   * 지문은 **앱·워커와 같은 함수**로 만든다.
+   *
+   * 여기에는 사본이 있었다:
+   *
+   *     const fp = (v) => (v ? createHash('sha256').update(String(v), 'utf8')
+   *       .digest('hex').slice(0, 6) : null);
+   *
+   * 정본(`src/lib/system/fingerprint.ts`)은 **`trim()`을 한다.** 사본은 안
+   * 했다. 그래서 GitHub Secrets 값에 앞뒤 공백이 섞이면(붙여넣기로 흔하다)
+   * 기준 지문만 다른 값이 나왔다. `ed00c1a4`에서 실제 `syncVerify`·
+   * `syncReport`를 컴파일해 돌려 쟀다:
+   *
+   *   사본  기준 845a69 · 앱/워커 e496e3 → MISMATCH → BLOCKED
+   *                                     → **신규 진입 차단**
+   *   정본  기준 e496e3 · 앱/워커 e496e3 → SYNCED → SELF_HEALED → 허용
+   *
+   * 차단은 한 번으로 끝나지 않는다. 다음 회차도 같은 값을 밀고 워커를
+   * 재배포하고 또 차단한다 — 이 저장소가 적어 둔 "언제나 빨강인 검사는
+   * 진짜 어긋난 날의 빨강과 구별되지 않는다"가 그대로 일어난다.
+   *
+   * 웹(`runtime-health`)과 워커(`worker/src/supabase.ts`)는 **둘 다 이미**
+   * 같은 규칙(`trim()` + 빈 값은 null)을 쓴다. 3자 비교에서 어긋난 생산자는
+   * 이 스크립트 하나였다. 그래서 사본을 지우고 같은 파일을 가져다 쓴다.
+   */
+  const { fingerprintOf } = await import(`file://${join(dir, 'system', 'fingerprint.js')}`);
 
   // ── 기준값 ──
   //
@@ -102,8 +133,10 @@ async function main() {
   const sourceFp = {};
   for (const n of NAMES) {
     const v = process.env[n] || '';
+    // 값은 **그대로** 보관한다 — 사람이 넣은 시크릿을 우리가 고치지 않는다.
+    // 지문만 정본 규칙으로 만든다.
     if (v) source[n] = v;
-    sourceFp[n] = fp(v);
+    sourceFp[n] = fingerprintOf(v);
   }
   console.log('기준값(GitHub Secrets):');
   for (const n of NAMES) console.log(`  ${n}: ${sourceFp[n] ? `있음 (지문 ${sourceFp[n]})` : '없음'}`);
