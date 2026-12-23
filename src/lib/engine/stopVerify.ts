@@ -39,6 +39,12 @@ export interface OpenOrderLike {
   orderId?: number | string | null;
   reduceOnly?: boolean | null;
   closePosition?: boolean | null;
+  /**
+   * 바이낸스 매핑(`getFuturesOpenOrders`)이 원본에 closePosition 칸이
+   * 있었는지 적은 값. false면 위 두 boolean은 `!!undefined`로 만든 값이라
+   * 증거가 아니다.
+   */
+  closePositionKnown?: boolean | null;
 }
 
 export type StopVerdict = 'attached' | 'missing' | 'unknown';
@@ -76,6 +82,26 @@ function isStopType(t: any): boolean {
 }
 
 /**
+ * 이 주문이 **포지션을 줄이기만 하는** 주문인가.
+ *
+ *   true  — reduceOnly 또는 closePosition이 true
+ *   false — 둘 다 확인된 false: 진입 예약이다. 포지션이 닫힌 뒤에(수량이
+ *           더 크면 그 즉시) **반대 포지션을 연다.** 방어선이 아니다.
+ *   null  — 표시를 읽지 못했다. '아니다'로도 '맞다'로도 적지 않는다.
+ *
+ * 규칙은 `protectiveReadback.binanceProtectiveKind`와 `futuresAdapter`의
+ * 보호주문 세기·지우기와 같다(둘 중 하나가 true여야 보호주문). 이 파일만
+ * 그것을 보지 않아서, 같은 STOP을 엔진은 NOT_PROTECTIVE로, 화면은 「손절
+ * 있음」으로 적고 있었다 (#494).
+ */
+function closeOnlyOf(o: OpenOrderLike): boolean | null {
+  if (o.reduceOnly === true || o.closePosition === true) return true;
+  if (o.closePositionKnown === false) return null;
+  if (o.reduceOnly === false && o.closePosition === false) return false;
+  return null;
+}
+
+/**
  * 되읽은 주문 목록에서 이 손절을 찾는다.
  *
  * 순수 함수다 — 네트워크를 타지 않는다.
@@ -108,6 +134,11 @@ export function verifyStopAttached(
 
   const tol = Math.abs(wantPx) * (Math.max(0, tolPct) / 100);
 
+  // 자리는 맞는데 청산 전용이 아니거나(false) 그 표시를 못 읽은(null) STOP.
+  // 'attached'로 세지 않는다. 그렇다고 'missing'으로 적어 되돌리기(시장가
+  // 청산)를 열지도 않는다 — 주문은 실재하고, 그것이 무엇인지 모를 뿐이다.
+  let notCloseOnly = 0, closeOnlyUnread = 0;
+
   for (const o of orders) {
     if (!o) continue;
     if (sym && String(o.symbol || '').toUpperCase() !== sym) continue;
@@ -119,12 +150,25 @@ export function verifyStopAttached(
     if (px == null) continue;
     if (Math.abs(px - wantPx) > tol) continue;
 
+    const co = closeOnlyOf(o);
+    if (co === false) { notCloseOnly++; continue; }
+    if (co == null) { closeOnlyUnread++; continue; }
+
     return {
       status: 'attached',
       reason: `손절이 거래소에 걸려 있습니다 (발동가 ${px})`,
       orderId: o.orderId == null ? null : String(o.orderId),
       foundStopPrice: px,
     };
+  }
+
+  if (closeOnlyUnread > 0) {
+    return none('unknown',
+      `손절 자리에 주문이 있지만 청산 전용(reduceOnly/closePosition) 여부를 읽지 못했습니다 (${sym} ${side} ${wantPx})`);
+  }
+  if (notCloseOnly > 0) {
+    return none('unknown',
+      `손절 자리의 주문이 청산 전용(reduceOnly/closePosition)이 아닙니다 — 포지션이 닫히면 반대 포지션을 엽니다 (${sym} ${side} ${wantPx})`);
   }
 
   // 목록은 읽었는데 없다. 이건 확인된 '없음'이다.
@@ -182,11 +226,20 @@ export function findAnyStop(
   // 포지션을 닫는 방향. 이걸 안 보면 반대 방향 진입 예약이 손절로 잡힌다.
   const closeSide = want?.positionSide === 'LONG' ? 'SELL' : 'BUY';
 
+  let notCloseOnly = 0, closeOnlyUnread = 0;
+
   for (const o of orders) {
     if (!o) continue;
     if (sym && String(o.symbol || '').toUpperCase() !== sym) continue;
     if (String(o.side || '').toUpperCase() !== closeSide) continue;
     if (!isStopType(o.type)) continue;
+
+    // 청산 전용이 아닌 STOP은 손절이 아니다 — 진입 예약이다. 이것을
+    // 손절로 세면 무포지션 심볼에서는 사용자가 일부러 건 진입 예약을
+    // '고아 보호주문'으로 적고, 보유 중에는 없는 방어선을 있다고 적는다.
+    const co = closeOnlyOf(o);
+    if (co === false) { notCloseOnly++; continue; }
+    if (co == null) { closeOnlyUnread++; continue; }
 
     const px = num(o.stopPrice) ?? num(o.triggerPrice) ?? num(o.price);
 
@@ -216,6 +269,14 @@ export function findAnyStop(
     };
   }
 
+  if (closeOnlyUnread > 0) {
+    return none('unknown',
+      '손절형 주문이 있지만 청산 전용(reduceOnly/closePosition) 여부를 읽지 못해 손절인지 확인하지 못했습니다');
+  }
+  if (notCloseOnly > 0) {
+    return none('missing',
+      `이 포지션에 걸린 손절 주문이 없습니다 — 손절형 주문 ${notCloseOnly}건은 청산 전용(reduceOnly/closePosition)이 아니라 포지션이 닫히면 반대 포지션을 엽니다`);
+  }
   return none('missing', '이 포지션에 걸린 손절 주문이 없습니다');
 }
 
