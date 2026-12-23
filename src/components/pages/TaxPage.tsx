@@ -5,6 +5,7 @@ import { T, CURRENCIES, LANGS, I18N, WORLD_MARKETS, MOCK_NEWS, ECON_EVENTS, LOGO
 import { cvt, fmt, fmtPct, clamp, tr, gS, sS, uid } from '@/lib/utils';
 import { ASSETS, TYPE_LABEL, TYPE_COLOR, simulatePriceUpdate } from '@/data/assets';
 import type { Asset } from '@/types';
+import { taxYearSummary, taxYearOptions } from '@/lib/ui/taxYearSummary';
 import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
          TradingChart, Logo, getBgColor, resolveLogoUrl, getKrName, cleanName, resolveTVSym,
          DonutChart, MiniBar, GlobalSearch, getLeverageRec,
@@ -14,8 +15,9 @@ import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
 
 function TaxPage({currency}:{currency:string}) {
   const [year, setYear]  = useState(() => {
-    if (typeof window === 'undefined') return '2025';
-    try { return localStorage.getItem('tg_tax_year') || '2025'; } catch { return '2025'; }
+    const now = String(new Date().getFullYear());
+    if (typeof window === 'undefined') return now;
+    try { return localStorage.getItem('tg_tax_year') || now; } catch { return now; }
   });
   const [tab, setTab]    = useState<'summary'|'history'|'export'|'calculator'>('summary');
   const [loading, setLoading] = useState(false);
@@ -64,52 +66,21 @@ function TaxPage({currency}:{currency:string}) {
     try { return JSON.parse(localStorage.getItem('tg_journal_v1') || '[]'); } catch { return []; }
   })();
 
-  // Filter by selected year
-  const yearEntries = journalEntries.filter(e => {
-    const d = e.date || e.createdAt || '';
-    return d.startsWith(year);
-  });
-
-  // Year-specific mock data (different per year to show filtering works)
-  const YEAR_DATA: Record<string, any> = {
-    '2023': {realized:1240000,unrealized:480000,fee:58000,net:1182000,taxRate:22,trades:18,winTrades:11,lossTrades:7,
-      monthly:[{m:'1월',pnl:0,trades:0},{m:'2월',pnl:0,trades:0},{m:'3월',pnl:120000,trades:3},{m:'4월',pnl:-30000,trades:2},{m:'5월',pnl:80000,trades:3},{m:'6월',pnl:220000,trades:4},{m:'7월',pnl:180000,trades:2},{m:'8월',pnl:-40000,trades:1},{m:'9월',pnl:310000,trades:2},{m:'10월',pnl:0,trades:0},{m:'11월',pnl:200000,trades:1},{m:'12월',pnl:200000,trades:0}],
-      history:[{date:'2023-09-12',asset:'BTC/USDT',side:'buy',amount:800000,pnl:240000,fee:400,type:'현물'},{date:'2023-06-28',asset:'ETH/USDT',side:'sell',amount:500000,pnl:130000,fee:250,type:'현물'},{date:'2023-04-15',asset:'AAPL',side:'buy',amount:300000,pnl:-30000,fee:150,type:'주식CFD'}]},
-    '2024': {realized:5480000,unrealized:2100000,fee:218000,net:5262000,taxRate:22,trades:34,winTrades:22,lossTrades:12,
-      monthly:[{m:'1월',pnl:680000,trades:4},{m:'2월',pnl:320000,trades:3},{m:'3월',pnl:-180000,trades:5},{m:'4월',pnl:540000,trades:4},{m:'5월',pnl:1100000,trades:6},{m:'6월',pnl:820000,trades:4},{m:'7월',pnl:-200000,trades:3},{m:'8월',pnl:940000,trades:2},{m:'9월',pnl:1180000,trades:3},{m:'10월',pnl:280000,trades:0},{m:'11월',pnl:0,trades:0},{m:'12월',pnl:0,trades:0}],
-      history:[{date:'2024-09-05',asset:'NVDA',side:'sell',amount:800000,pnl:420000,fee:400,type:'주식CFD'},{date:'2024-07-22',asset:'BTC/USDT',side:'buy',amount:2000000,pnl:-180000,fee:1000,type:'선물'},{date:'2024-05-14',asset:'ETH/USDT',side:'sell',amount:600000,pnl:240000,fee:300,type:'현물'},{date:'2024-03-01',asset:'SOL/USDT',side:'buy',amount:400000,pnl:-90000,fee:200,type:'현물'},{date:'2024-01-08',asset:'SPY',side:'buy',amount:500000,pnl:200000,fee:250,type:'ETF CFD'}]},
-    '2025': {realized:2870000,unrealized:1230000,fee:124000,net:2746000,taxRate:22,trades:47,winTrades:32,lossTrades:15,
-      monthly:[{m:'1월',pnl:480000,trades:8},{m:'2월',pnl:-120000,trades:6},{m:'3월',pnl:640000,trades:10},{m:'4월',pnl:310000,trades:7},{m:'5월',pnl:1560000,trades:16},{m:'6월',pnl:0,trades:0},{m:'7월',pnl:0,trades:0},{m:'8월',pnl:0,trades:0},{m:'9월',pnl:0,trades:0},{m:'10월',pnl:0,trades:0},{m:'11월',pnl:0,trades:0},{m:'12월',pnl:0,trades:0}],
-      history:[{date:'2025-05-10',asset:'BTC/USDT',side:'buy',amount:500000,pnl:87000,fee:250,type:'선물'},{date:'2025-05-08',asset:'NVDA',side:'sell',amount:280000,pnl:54000,fee:140,type:'주식CFD'},{date:'2025-05-05',asset:'ETH/USDT',side:'buy',amount:200000,pnl:-12000,fee:100,type:'선물'},{date:'2025-04-28',asset:'SOL/USDT',side:'sell',amount:150000,pnl:45000,fee:75,type:'현물'},{date:'2025-04-20',asset:'SPY',side:'buy',amount:400000,pnl:32000,fee:200,type:'ETF CFD'}]},
-  };
-
-  // Merge real journal entries into year data
-  const base = YEAR_DATA[year] || YEAR_DATA['2025'];
-  const journalPnl = yearEntries.reduce((s:number, e:any) => s + (Number(e.pnl)||0), 0);
-  const YEARLY = {
-    ...base,
-    realized:  base.realized + journalPnl,
-    net:       base.net + journalPnl,
-    taxEst:    Math.round((base.net + journalPnl) * base.taxRate / 100),
-    trades:    base.trades + yearEntries.length,
-    winTrades: base.winTrades + (Array.isArray(yearEntries) ? yearEntries : []).filter((e:any)=>(e.pnl||0)>0).length,
-    lossTrades:base.lossTrades + (Array.isArray(yearEntries) ? yearEntries : []).filter((e:any)=>(e.pnl||0)<0).length,
-  };
-
-  const MONTHLY = Array.isArray(base?.monthly) ? base.monthly : [];
-  const maxPnl  = MONTHLY.length > 0 ? Math.max(1, ...MONTHLY.map(m => Math.abs(m.pnl || 0))) : 1;
-  const HISTORY = [
-    ...yearEntries.map((e:any,i:number) => ({
-      date: e.date||'—', asset: e.sym||'—', side: e.side==='매수'?'buy':'sell',
-      amount: Math.abs(e.pnl||0)*10, pnl: e.pnl||0, fee: Math.round(Math.abs(e.pnl||0)*0.001)||0, type: '일지'
-    })),
-    ...(Array.isArray(base?.history) ? base.history : []),
-  ];
-
-  const hasData = base.trades > 0 || yearEntries.length > 0;
+  // **일지로만 만든다.** 예전에는 연도마다 하드코딩된 연도 자료(실현손익·
+  // 거래 다섯 줄)에 일지를 더해 보여 줬다 — 일지가 비어 있어도 수백만 원
+  // 손익이 떴고 CSV 에 사용자가 한 적 없는 거래가 담겼다. 판정과 이유는
+  // `src/lib/ui/taxYearSummary.ts` 한 곳에 있다.
+  const YEAR_OPTIONS = taxYearOptions(journalEntries, new Date().getFullYear());
+  const YEARLY  = taxYearSummary(journalEntries, year);
+  const MONTHLY = YEARLY.monthly;
+  const maxPnl  = Math.max(1, ...MONTHLY.map(m => Math.abs(m.pnl || 0)));
+  const HISTORY = YEARLY.history;
+  const hasData = YEARLY.hasData;
+  // 모르는 값은 "—" — 0원으로 적지 않는다
+  const money = (v: number | null) => v == null ? '—' : cvt(Math.abs(v), currency);
 
   const csvExport = () => {
-    const rows = [['날짜','종목','방향','금액','손익','수수료','유형'],...HISTORY.map(h=>[h.date,h.asset,h.side,h.amount,h.pnl,h.fee,h.type])];
+    const rows = [['날짜','종목','방향','금액','손익','수수료','유형'],...HISTORY.map(h=>[h.date,h.asset,h.side ?? '',h.amount ?? '',h.pnl ?? '',h.fee ?? '',h.type])];
     const csv = rows.map(r=>r.join(',')).join('\n');
     const blob = new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'});
     const url  = URL.createObjectURL(blob);
@@ -122,7 +93,7 @@ function TaxPage({currency}:{currency:string}) {
     <div style={{opacity:loading?0.6:1,transition:'opacity .3s'}}>
       {/* Year selector */}
       <div style={{display:'flex',gap:6,marginBottom:14}}>
-        {['2023','2024','2025'].map(y=>(
+        {YEAR_OPTIONS.map(y=>(
           <button key={y} onClick={()=>selectYear(y)} style={{flex:1,padding:'10px',background:year===y?T.acg:'transparent',color:year===y?T.acl:T.muted,border:`2px solid ${year===y?T.acl:T.border}`,borderRadius:10,fontSize:13,fontWeight:700,cursor:'pointer',transition:'all .15s'}}>
             {y}년{year===y&&<span style={{marginLeft:5,fontSize:9,background:T.acl,color:'#fff',borderRadius:99,padding:'1px 5px'}}>선택</span>}
           </button>
@@ -148,14 +119,20 @@ function TaxPage({currency}:{currency:string}) {
       {tab==='summary'&&(
         <div>
           <div style={{background:'linear-gradient(135deg,var(--t-card),var(--t-surf))',border:`1px solid ${T.border2}`,borderRadius:18,padding:'18px 16px',marginBottom:14}}>
-            <div style={{color:T.muted,fontSize:11,marginBottom:2}}>{year}년 순 실현손익 (모의)</div>
+            <div style={{color:T.muted,fontSize:11,marginBottom:2}}>{year}년 순 실현손익 (매매일지 기준)</div>
             <div style={{color:YEARLY.net>=0?T.grn:T.red,fontSize:28,fontWeight:900,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums'}}>{YEARLY.net>=0?'+':''}{cvt(YEARLY.net,currency)}</div>
             <div style={{display:'flex',gap:16,marginTop:8,flexWrap:'wrap'}}>
-              {[{l:'실현손익',v:YEARLY.realized,c:T.grn},{l:'수수료',v:-YEARLY.fee,c:T.red},{l:'예상세금',v:-YEARLY.taxEst,c:T.red}].map(r=>(
-                <div key={r.l}><div style={{color:T.muted,fontSize:10}}>{r.l}</div><div style={{color:r.c,fontWeight:700,fontSize:12}}>{r.v>=0?'+':''}{cvt(Math.abs(r.v),currency)}</div></div>
+              {[{l:'실현손익',v:YEARLY.realized as number|null,c:YEARLY.realized>=0?T.grn:T.red},{l:'수수료',v:YEARLY.fee==null?null:-YEARLY.fee,c:T.red},{l:'예상세금',v:-YEARLY.taxEst as number|null,c:T.red}].map(r=>(
+                <div key={r.l}><div style={{color:T.muted,fontSize:10}}>{r.l}</div><div style={{color:r.v==null?T.muted:r.c,fontWeight:700,fontSize:12}}>{r.v==null?'':r.v>=0?'+':'-'}{money(r.v)}</div></div>
               ))}
             </div>
           </div>
+
+          {YEARLY.unknownPnl > 0 && (
+            <div style={{background:A(T.ylw,'12'),border:`1px solid ${A(T.ylw,'30')}`,borderRadius:10,padding:'8px 12px',marginBottom:14,color:T.ylw,fontSize:10}}>
+              손익을 읽지 못한 일지 {YEARLY.unknownPnl}건은 합계·승패에 넣지 않았습니다 — 본전(0원)으로 세지 않습니다.
+            </div>
+          )}
 
           {/* Monthly bars */}
           <Card style={{padding:'14px 16px',marginBottom:14}}>
@@ -199,8 +176,8 @@ function TaxPage({currency}:{currency:string}) {
                       <div style={{color:T.muted,fontSize:9}}>{h.date} · {h.type}</div>
                     </div>
                     <div style={{textAlign:'right'}}>
-                      <div style={{color:(h.pnl||0)>=0?T.grn:T.red,fontSize:11,fontWeight:700}}>{(h.pnl||0)>=0?'+':''}{cvt(Math.abs(h.pnl||0),currency)}</div>
-                      <div style={{color:T.muted,fontSize:9}}>수수료 {cvt(h.fee,currency)}</div>
+                      <div style={{color:h.pnl==null?T.muted:h.pnl>=0?T.grn:T.red,fontSize:11,fontWeight:700}}>{h.pnl==null?'손익 미확인':(h.pnl>=0?'+':'-')+money(h.pnl)}</div>
+                      <div style={{color:T.muted,fontSize:9}}>수수료 {money(h.fee)}</div>
                     </div>
                   </div>
                 </div>
