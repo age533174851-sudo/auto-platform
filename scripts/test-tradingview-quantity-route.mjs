@@ -72,7 +72,24 @@ const cases=[];
 for(const q of [0.0004,0.0006,0.001,0.0015,0.0016,0.0025,0.0036,0.01])for(const exit of [false,true])cases.push({id:'qty-'+q+'-'+(exit?'exit':'entry'),kind:'quantity',body:{quantity:q,...(exit?{reduceOnly:true,side:'sell',orderType:'closeLong'}:{})},expectedPlan:q,expectedQuant:q<0.001?null:Math.floor(q*1000)/1000});
 for(const q of ['0.0016','1.6e-3',' 0.0016 '])cases.push({id:'decimal-string-'+JSON.stringify(q),kind:'quantity',body:{quantity:q},expectedPlan:0.0016,expectedQuant:0.001});
 cases.push({id:'amount-derived-small-price',kind:'quantity',liquidationPrice:500,body:{quantity:undefined,amount:1.6,price:1000,stopPrice:900,stopLoss:900},expectedPlan:0.0016,expectedQuant:0.001});
-cases.push({id:'amount-derived-high-price-preorder-block',kind:'existing-amount-block',body:{quantity:undefined,amount:160}});
+cases.push({id:'amount-derived-high-price',kind:'quantity',body:{quantity:undefined,amount:160},expectedPlan:0.0016,expectedQuant:0.001});
+for(const [id,body]of [
+ ['quote-string',{quantity:undefined,amount:'160',price:'100000'}],
+ ['quote-exponent',{quantity:undefined,amount:'1.6e2',price:'1e5'}],
+ ['quantity-precedes-amount',{quantity:0.0016,amount:1e8}],
+ ['zero-quantity-fallback',{quantity:0,amount:160}],
+])cases.push({id,kind:'quantity',body,expectedPlan:0.0016,expectedQuant:0.001});
+cases.push({id:'quote-exit',kind:'quantity',body:{quantity:undefined,amount:160,reduceOnly:true,side:'sell',orderType:'closeLong'},expectedPlan:0.0016,expectedQuant:0.001});
+for(const [id,body]of [
+ ['quote-hex',{quantity:undefined,amount:'0x1',price:1000}],
+ ['quote-array',{quantity:undefined,amount:[1.6],price:1000}],
+ ['quote-true',{quantity:undefined,amount:true,price:1000}],
+ ['quote-price-array',{quantity:undefined,amount:1.6,price:[1000]}],
+ ['quote-price-hex',{quantity:undefined,amount:1.6,price:'0x3e8'}],
+ ['quote-no-price',{quantity:undefined,amount:160,price:0}],
+ ['quote-empty',{quantity:undefined,amount:'',price:1000}],
+])cases.push({id,kind:'invalid-shape',liquidationPrice:500,body});
+cases.push({id:'quote-position-limit',kind:'quote-limit',body:{quantity:undefined,amount:5001000}});
 for(const [id,config]of Object.entries({
  'bad-code':{body:{code:'BAD'}},'bad-json':{badJson:true},'global-kill':{globalKill:true},'global-secret-absent':{noSecret:true},'user-auth-fail':{authFail:true},'owner-mismatch':{wrongOwner:true},'no-connection':{noConnection:true},'withdrawal':{withdrawal:true},'kill-active-entry':{killActive:true},'kill-unknown-entry':{killUnknown:true},'auto-gate-block':{autoGateBlock:true},'persistent-duplicate':{duplicateClaim:true},'no-stop':{body:{stopPrice:null}},'bad-stop-side':{body:{stopPrice:110000}},'zero-margin':{noMargin:true},'unreachable':{unreachable:true},'unresolved':{unresolved:true},'no-clock':{noClock:true},'no-price':{noPrice:true,body:{price:0}},'filters-unknown-entry':{filtersUnknown:true},'unsupported-exchange':{exchange:'unknown'},'invalid-qty':{body:{quantity:'x'}},'zero-qty':{body:{quantity:0}},'negative-qty':{body:{quantity:-1}}
 }))cases.push({id,kind:'guard',...config});
@@ -83,6 +100,7 @@ for(const [id,q]of [['hex','0x1'],['array',[0.0016]],['nested-array',[[0.0016]]]
 for(const c of cases)test('TradingView POST: '+c.id,async()=>{
  const actual=await fixture('candidate',c).run(),q=actual.quantized.at(-1);
  if(c.kind==='quantity'){
+  assert.equal(Number(actual.safetyInputs[0].quantity),c.expectedPlan,'safety and plan use the same base quantity');
   assert.equal(actual.plans.length,1,'one plan');
   assert.equal(actual.plans[0].quantity,c.expectedPlan,'unrounded requested quantity');
   assert.equal(actual.attempts.length,1,'one synthetic execution boundary');
@@ -98,10 +116,10 @@ for(const c of cases)test('TradingView POST: '+c.id,async()=>{
   assert.equal(actual.attempts.length,1);
   assert.equal(q.ok,true);
  }
- if(c.kind==='existing-amount-block'){
+ if(c.kind==='quote-limit'){
   assert.equal(actual.attempts.length,0);
   assert.equal(actual.first.body.blocked,true);
-  assert(actual.first.body.reasons.some(s=>s.includes('16,000,000')));
+  assert(actual.first.body.reasons.some(s=>s.includes('5,001,000')));
  }
  for(const input of actual.attempts)assert.equal(input.mode,'TESTNET');
  for(const notice of actual.notices)assert(!JSON.stringify(notice).match(/REAL_NETWORK_FORBIDDEN|UNEXPECTED_IMPORT|UNRESOLVED|UNEXPECTED_CLEANUP/),'unexpected fixture boundary must fail the test');
