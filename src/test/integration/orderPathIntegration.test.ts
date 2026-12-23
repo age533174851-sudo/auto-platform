@@ -2400,6 +2400,68 @@ export async function runPrecisionIntegrationTests() {
     });
   }
 
+  // ══════════ ②-c4 Algo 경로로 걸린 손절을 「없음」으로 읽어 청산하지 않는다 (#1089) ══════════
+  //
+  //   일반 /fapi/v1/order 가 두 모양 모두 -4120 이면 손절은
+  //   /fapi/v1/algoOrder 로 접수되고 응답에는 `algoId` 만 온다. 그 주문은
+  //   /fapi/v1/openOrders 가 아니라 /fapi/v1/openAlgoOrders 에 있다.
+  //   예전에는 일반 목록만 되읽어 `missing` → REQUIRED 진입을 시장가로
+  //   즉시 닫았다 (걸려 있는 손절은 고아로 남는다).
+  {
+    const algoVenue = (SYM: string, algoRead: any) => venueFor(SYM, [
+      { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001' },
+      { filterType: 'MARKET_LOT_SIZE', stepSize: '0', minQty: '0' },
+      { filterType: 'PRICE_FILTER', tickSize: '0.10' },
+    ])
+      .onParams(BN_ORDER, 'POST', { type: 'STOP_MARKET' },
+        { status: 400, json: { code: -4120, msg: 'not supported for this endpoint' } })
+      .onParams(BN_ORDER, 'POST', { type: 'MARKET', reduceOnly: 'true' },
+        { json: bnOrder({ symbol: SYM, status: 'FILLED', executedQty: '0.003', avgPrice: '60000' }) })
+      .on(BN_ORDER, { json: bnOrder({ symbol: SYM, status: 'FILLED',
+        executedQty: '0.003', avgPrice: '60000' }) }, 'POST')
+      .on('/fapi/v1/algoOrder', { json: { algoId: 880001, symbol: SYM } }, 'POST')
+      .on('/fapi/v1/openOrders', { json: [] }, 'GET')
+      .on('/fapi/v1/openAlgoOrders', algoRead, 'GET');
+    const algoRow = (SYM: string) => ({ algoId: 880001, symbol: SYM, side: 'SELL',
+      orderType: 'STOP_MARKET', triggerPrice: '59000', closePosition: true,
+      reduceOnly: false, algoStatus: 'NEW' });
+    const run = async (SYM: string, algoRead: any) => {
+      const db = new FakeDb();
+      const venue = algoVenue(SYM, algoRead);
+      const r = await scenario(venue, () => exec(db, {
+        plan: plan({ symbol: SYM, quantity: 0.003,
+          liquidationPrice: 58000, liquidationDistancePct: 3 }),
+        stopLoss: 59000, stopPolicy: 'FIXED_STOP',
+        protectionPolicy: 'REQUIRED',
+      }));
+      const closes = venue.orderSends().filter(c => c.params.type === 'MARKET'
+        && c.params.reduceOnly === 'true');
+      return { r, venue, closes };
+    };
+
+    const found = await run('ALGOAUSDT', { json: [algoRow('ALGOAUSDT')] });
+    const unread = await run('ALGOBUSDT', { status: 500, json: { code: -1001, msg: 'down' } });
+    const gone = await run('ALGOCUSDT', { json: [] });
+
+    test('★★ Algo 손절이 조건부 장부에 있으면 REQUIRED 진입을 청산하지 않는다', () => {
+      assert(!(found.r instanceof Error), String((found.r as any)?.message));
+      eq(found.venue.countOf('/fapi/v1/algoOrder', 'POST'), 1, 'Algo 손절 접수가 일어나지 않았다');
+      assert(found.venue.countOf('/fapi/v1/openAlgoOrders', 'GET') >= 1,
+        'Algo 로 걸린 손절을 조건부 장부에서 되읽지 않았다');
+      eq(found.closes.length, 0, '걸려 있는 Algo 손절을 「없음」으로 읽고 진입을 청산했다');
+      eq((found.r as any).ok, true, String((found.r as any)?.message));
+    });
+    test('★★ 조건부 장부를 못 읽으면 확인 불가 — 청산하지 않는다 (없음으로 치지 않는다)', () => {
+      assert(!(unread.r instanceof Error), String((unread.r as any)?.message));
+      eq(unread.closes.length, 0, '조회 실패를 손절 없음으로 읽고 청산했다');
+    });
+    test('★ 조건부 장부에도 없으면 확인된 없음 — REQUIRED 되돌리기 관문은 그대로', () => {
+      assert(!(gone.r instanceof Error), String((gone.r as any)?.message));
+      eq(gone.closes.length, 1, '손절이 정말 없는데 REQUIRED 진입을 닫지 않았다');
+      eq((gone.r as any).ok, false);
+    });
+  }
+
   // ══════════ ②-d 잘못된 PARTIAL_TP는 closePosition으로 승격되지 않는다 ══════════
   {
     const SYM = 'PRECIUSDT';
