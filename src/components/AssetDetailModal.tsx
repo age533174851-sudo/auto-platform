@@ -8,10 +8,9 @@ import { cvt, fmtPct } from '@/lib/utils';
 import { Card, Logo, AreaChart, Bdg } from './pages/SharedUI';
 import { X, TrendingUp, Star, Sparkles, ArrowUpDown } from 'lucide-react';
 
-const WL_STORE = 'tg_watchlist_v2';
-
-function loadWL(): any[] { if (typeof window === 'undefined') return []; try { return JSON.parse(localStorage.getItem(WL_STORE) || '[]'); } catch { return []; } }
-function saveWL(arr: any[]) { try { localStorage.setItem(WL_STORE, JSON.stringify(arr)); } catch {} }
+// 관심종목은 정본 하나로 읽고 쓴다. 여기서 키를 직접 쓰면 열려 있는
+// 관심종목 화면이 그 변경을 모르고, 다음 쓰기로 되돌린다(watchlistStore 머리말).
+import { readWatchlist, isWatched, watchKey, addWatch, removeWatch, WATCHLIST_MAX } from '@/lib/ui/watchlistStore';
 
 export default function AssetDetailModal({
   asset, currency = 'KRW', logoUrl, prices, onClose, onTrade, onPnL, onNav,
@@ -30,7 +29,7 @@ export default function AssetDetailModal({
 
   useEffect(() => {
     if (!asset) return;
-    setWatched(loadWL().some(w => (w.id || w.sym) === (asset.id || asset.sym)));
+    setWatched(isWatched(readWatchlist(), watchKey(asset)));
   }, [asset]);
 
   if (!asset) return null;
@@ -55,13 +54,11 @@ export default function AssetDetailModal({
   const sym = asset.sym || asset.id;
 
   const toggleWatch = () => {
-    const wl = loadWL();
-    const key = asset.id || asset.sym;
-    const exists = wl.some(w => (w.id || w.sym) === key);
-    if (exists) { saveWL(wl.filter(w => (w.id || w.sym) !== key)); setWatched(false); }
+    const key = watchKey(asset);
+    if (isWatched(readWatchlist(), key)) { removeWatch(key); setWatched(false); }
     else {
-      saveWL([{ id: asset.id, sym, nameKr, clr: asset.clr || '#3B82F6', t: asset.t || 'coin', p: asset.p, c: asset.c }, ...wl].slice(0, 100));
-      setWatched(true);
+      addWatch({ id: asset.id, sym, nameKr, clr: asset.clr || '#3B82F6', t: asset.t || 'coin', p: asset.p, c: asset.c }, WATCHLIST_MAX);
+      setWatched(isWatched(readWatchlist(), key));
     }
   };
 
