@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { QUOTES, isSupportedQuote, isDollarQuote, acceptPair, baseOf } from '@/lib/markets/pair';
+import { parseTicker24h } from '@/lib/trading/streamEndpoints';
 
 // ─── Types ───────────────────────────────────────────────────────
 interface PriceResult {
@@ -197,7 +198,9 @@ async function fetchBinanceAll(quote: string = 'USDT'): Promise<any[]> {
         price:     parseFloat(t.lastPrice) * (isDollarQuote(q) ? KRW : 1),
         priceInQuote: parseFloat(t.lastPrice),
         krw:       isDollarQuote(q),
-        change24h: parseFloat(t.priceChangePercent),
+        // MINI 응답에는 priceChangePercent가 없다 — 시가·현재가로 내는
+        // 파서 한 곳을 쓴다. 못 내면 null이다(0%가 아니다).
+        change24h: parseTicker24h(t)?.changePct ?? null,
         volume24h: parseFloat(t.quoteVolume),
         source:    'binance',
       });
@@ -224,7 +227,7 @@ async function fetchTrending(): Promise<any[]> {
         price:     parseFloat(t.lastPrice) * KRW,
         quotePrice: parseFloat(t.lastPrice),
         quoteCurrency: 'USDT',
-        change24h: parseFloat(t.priceChangePercent),
+        change24h: parseTicker24h(t)?.changePct ?? null,
         volume24h: parseFloat(t.quoteVolume),
         source:    'binance',
       }));
@@ -351,7 +354,10 @@ export async function GET(req: NextRequest) {
 
   // ── Top gainers / losers ──
   if (action === 'gainers' || action === 'losers') {
-    const all = await fetchBinanceAll();
+    // 변동률을 모르는 종목은 순위에 넣지 않는다 — NaN·null 비교는 정렬을
+    // 무작위로 만들고, 그 종목이 '급등'·'급락' 칸에 지어낸 순위로 앉는다.
+    const all = (await fetchBinanceAll())
+      .filter(t => typeof t.change24h === 'number' && Number.isFinite(t.change24h));
     const sorted = all.sort((a,b) =>
       action === 'gainers' ? b.change24h - a.change24h : a.change24h - b.change24h
     ).slice(0, 20);
