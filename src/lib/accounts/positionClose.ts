@@ -25,6 +25,7 @@
 // 넘긴다.** 식을 복제하면 화면과 청산이 다른 손익을 말하는 날이 온다.
 import type { HubPosition } from './types';
 import { positionUnrealized } from './store';
+import { positionAmountOrNull } from '../engine/closeEvidence';
 
 /**
  * 돈·수량 칸 하나를 읽는다. **못 읽으면 null 이다.**
@@ -32,14 +33,11 @@ import { positionUnrealized } from './store';
  * `0` 은 "0원/0주"라는 확인된 사실이므로 통과시킨다. 빈 문자열·공백·불리언·
  * 객체·배열·NaN·Infinity 는 확인된 수가 아니다 (`Number('')` 와
  * `Number([])` 가 0 이라 `Number()` 만으로는 빈 칸이 0 으로 둔갑한다).
+ * 진법 글자와 0으로 언더플로하는 문자열도 확인된 수량·금액이 아니다.
+ * 기존 십진 숫자 판정을 재사용해 실제 0·부호·지수 표기는 보존한다.
  */
 export function moneyOrNull(v: unknown): number | null {
-  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
-  if (typeof v !== 'string') return null;
-  const t = v.trim();
-  if (t === '') return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? n : null;
+  return positionAmountOrNull(v);
 }
 
 export interface CloseProceeds {

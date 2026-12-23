@@ -178,4 +178,81 @@ export function runPositionCloseTests() {
     eq(matchPositions(st, { scope: 'all' }).length, 3);
     assert(matchPositions(st, { scope: 'all' }).some(p => p.id === 'broken'), 'all 은 셋 다 본다');
   });
+
+  // localStorage/계좌 fixture의 잘못된 문자열을 체결 수량·정산금으로 만들지 않는다.
+  // 실제 서버 PAPER 장부·거래소를 호출하지 않고 기존 청산/매도 함수를 실행한다.
+  for (const [name, value] of [
+    ['hex', '0x10'], ['binary', '0b10'], ['octal', '0o10'],
+    ['positive-underflow', '1e-999'], ['negative-underflow', '-1e-999'],
+  ] as const) {
+    test(`account money: ${name}은 확인된 금액·수량이 아니다`, () => {
+      eq(moneyOrNull(value), null, '잘못된 문자열을 숫자나 확인된0으로 바꾸지 않는다');
+    });
+  }
+
+  for (const [text, expected] of [
+    ['0', 0], ['-0', 0], ['-12.5', -12.5], ['+12.5', 12.5],
+    ['1e2', 100], ['1.25e-2', 0.0125], ['.5', 0.5], [' 12 ', 12],
+  ] as const) {
+    test(`account money: 십진 문자열 ${text}의 실제 값은 보존한다`, () => {
+      eq(moneyOrNull(text), expected);
+    });
+  }
+
+  for (const [field, value] of [
+    ['qty', '0x2'], ['avgPrice', '0x32'], ['currentPrice', '0x37'], ['leverage', '0x5'],
+    ['qty', '1e-999'], ['avgPrice', '1e-999'], ['currentPrice', '1e-999'],
+  ] as const) {
+    test(`closeProceeds: ${field}=${value}로 정산 영수증을 만들지 않는다`, () => {
+      eq(closeProceeds(pos({ [field]: value })), null);
+    });
+  }
+
+  for (const [ratio, qty] of [[100, '1e-999'], [50, '1e-999'], [100, '0x2'], [50, '0x2']] as const) {
+    test(`executeSell: ${ratio}%·수량 ${qty}는 줄을 보존하고 읽힌 포지션만 정산한다`, () => {
+      const r = executeSell(stateOf(account({ positions: [pos({ id: 'good' }), pos({ id: 'broken', qty })] })), 'all', ratio);
+      eq(r.unreadable, 1);
+      eq(r.closedCount, ratio === 100 ? 1 : 0);
+      eq(r.reducedCount, ratio === 50 ? 1 : 0);
+      eq(r.totalRealized, 5_000_000 * ratio / 100);
+      eq(r.totalCashReturned, 15_000_000 * ratio / 100);
+      const kept = r.state.accounts[0].positions.find(p => p.id === 'broken');
+      eq(kept?.qty, qty as any, '미확인 줄을 0 수량이나 다른 수량으로 덮지 않는다');
+    });
+  }
+
+  test('executeEmergency: 언더플로 수량을 0원 청산 완료로 세지 않는다', () => {
+    const r = executeEmergency(stateOf(account({ positions: [pos({ id: 'good' }), pos({ id: 'broken', qty: '1e-999' })] })), { closeSpot: true, closeLongterm: true });
+    eq(r.result.closedPerpPositions, 1);
+    eq(r.result.notClosed, 1);
+    eq(r.result.unreadable, 1);
+    eq(r.result.realizedPnl, 5_000_000);
+    eq(r.result.cashRecovered, 15_000_000);
+    eq(r.state.accounts[0].positions.map(p => p.id).join(','), 'broken');
+    eq(r.state.accounts[0].positions[0].qty, '1e-999' as any);
+    eq(r.state.accounts[0].botActive, false, '기존 긴급 정지 정책은 유지한다');
+  });
+
+  for (const field of ['cash', 'balance', 'realizedPnl', 'todayPnl'] as const) {
+    test(`accountMoneyOrNull: ${field}의 진법·언더플로 값은 기준 잔고가 아니다`, () => {
+      for (const value of ['0x10', '1e-999']) eq(accountMoneyOrNull(account({ [field]: value })), null);
+    });
+  }
+
+  for (const cash of ['0x10', '1e-999']) {
+    test(`계좌 cash=${cash}: 매도·긴급 탈출 모두 기준 금액과 포지션을 보존한다`, () => {
+      const state = stateOf(account({ cash, positions: [pos()] }));
+      const sell = executeSell(state, 'all', 100);
+      eq(sell.closedCount, 0);
+      eq(sell.unreadable, 1);
+      eq(sell.state.accounts[0].cash, cash as any);
+      eq(sell.state.accounts[0].positions.length, 1);
+      const emergency = executeEmergency(state, { closeSpot: true, closeLongterm: true });
+      eq(emergency.result.closedPerpPositions, 0);
+      eq(emergency.result.unreadable, 1);
+      eq(emergency.state.accounts[0].cash, cash as any);
+      eq(emergency.state.accounts[0].positions.length, 1);
+      eq(emergency.state.accounts[0].botActive, false);
+    });
+  }
 }
