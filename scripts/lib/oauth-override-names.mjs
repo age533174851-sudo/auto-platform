@@ -43,6 +43,42 @@ export function overrideNameOf(key) {
   return BY_LOWER.get(String(key).trim().toLowerCase()) ?? null;
 }
 
+/**
+ * 프로젝트 설정 파일의 **공식 이름** — 어느 깊이에 있어도 같다.
+ *
+ * ★ 소비자(`check-claude-hourly.mjs`)가 이것을 **루트의 두 경로로 고정**해
+ *   두었다. 그래서 추적되는 설정 파일이 다른 곳에 있으면 **읽지 않고
+ *   "없음"으로 끝났다.** 격리 worktree 에서 실제로 돌려서 얻은 값
+ *   (대조 rc=0 · **루트 파일 대조 rc=1** 로 탐침 유효):
+ *
+ *     .claude/settings.json            { apiKeyHelper }            rc=1  옳다
+ *     apps/web/.claude/settings.json   { apiKeyHelper }            rc=0  구멍
+ *     worker/.claude/settings.local.json { env.ANTHROPIC_API_KEY } rc=0  구멍
+ *
+ *   이 저장소에는 지금 루트의 `.claude/settings.local.json` 하나만
+ *   추적되므로(측정했다) 아직 쓰이지 않은 모양이다. 그래도 **못 읽은 것을
+ *   "없음"으로 적는 것**은 이 파일 머리말이 금지한 바로 그것이다.
+ *
+ * 공식 문서가 적는 이름 둘만 센다. `settings.ci.json` 처럼 다른 이름이
+ * 적용되는지는 **UNKNOWN 이고, 모르는 것을 판정하지 않는다** — 그 자리는
+ * 닫혔다고 적지 않는다.
+ */
+export const SETTINGS_FILE_RE = /(?:^|\/)\.claude\/settings(?:\.local)?\.json$/;
+
+/**
+ * 추적되는 경로 목록에서 설정 파일만 고른다. **깊이를 묻지 않는다.**
+ *
+ * 경로 문자열만 보고, 파일을 읽지 않는다 (읽는 것은 호출하는 쪽이다).
+ */
+export function settingsFilesIn(trackedPaths) {
+  const out = [];
+  for (const p of trackedPaths ?? []) {
+    const f = String(p).replaceAll('\\', '/');
+    if (f && SETTINGS_FILE_RE.test(f)) out.push(f);
+  }
+  return [...new Set(out)].sort();
+}
+
 /** 중첩이 이보다 깊으면 **다 보지 못했다고 적는다.** 끝까지 봤다고 하지 않는다 */
 export const MAX_DEPTH = 32;
 
