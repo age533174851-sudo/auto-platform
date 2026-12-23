@@ -16,7 +16,8 @@
 // 모의에서 30거래도 못 채운 전략을 실거래 점수로 평가할 이유가 없다.
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
-import { aggregateStrategies, paperRowToTrade, type ClosedTrade } from '@/lib/portfolio/stats';
+import { aggregateStrategies, type ClosedTrade } from '@/lib/portfolio/stats';
+import { readAllocationTrades, allocationTradesFailed, ALLOCATION_TRADE_LIMIT } from '@/lib/portfolio/allocationTrades';
 import { scoreAll } from '@/lib/portfolio/strategyScore';
 import { allocate, readTiers, RISK_PER_TRADE_PCT } from '@/lib/portfolio/allocation';
 
@@ -51,13 +52,16 @@ export async function GET(req: NextRequest) {
       .eq('user_id', uid).eq('paper_account_id', scope.accountId).eq('status', 'closed')
       .gte('closed_at', since)
       .order('closed_at', { ascending: true })
-      .limit(5000);
+      // 판정(`readAllocationTrades`)과 **같은 수**다. 오름차순이라 상한에
+      // 닿으면 빠지는 쪽이 최근 거래다 — 잘린 기록으로 배분하지 않는다.
+      .limit(ALLOCATION_TRADE_LIMIT);
     if (error) throw new Error(error.message);
-    const rows = Array.isArray(data) ? data : [];
-    trades = rows.map(paperRowToTrade).filter(Boolean) as ClosedTrade[];
+    const read = readAllocationTrades(data, ALLOCATION_TRADE_LIMIT);
+    if (allocationTradesFailed(read)) throw new Error(read.reason);
+    trades = read.trades;
     tradesOk = true;
     // 손익·청산 시각을 모르는 행은 0원 거래로 세지 않고 뺐다 — 뺐다는 사실은 남긴다.
-    const skipped = rows.length - trades.length;
+    const skipped = read.skipped;
     if (skipped > 0) {
       warnings.push(`청산 기록 ${skipped}건은 손익 또는 청산 시각이 비어 있어 통계에서 제외했습니다 (0원 거래로 세지 않음)`);
     }
