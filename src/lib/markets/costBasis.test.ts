@@ -64,6 +64,40 @@ export function runCostBasisTests() {
     assert(near(r.realizedPnl, 19.5), `수수료가 반영되지 않았다: ${r.realizedPnl}`);
   });
 
+  test('매도 수수료를 기초자산으로 내면 매도분과 수수료분을 모두 차감한다', () => {
+    const r = computeCostBasis([buy(2, 100), sell(1, 120, 0.1, 'BTC')]);
+    assert(near(r.qty, 0.9), `매도 1 + 수수료 0.1 이후 잔량: ${r.qty}`);
+    assert(near(r.avgPrice!, 100), '남은 코인의 이동평균 원가는 변하지 않는다');
+    // 수수료 코인도 보유 원가를 소비한다. 현금 유입 120 - 소비 원가 110.
+    assert(near(r.realizedPnl, 10), String(r.realizedPnl));
+    const marked = unrealizedPnl(r, 120)!;
+    assert(near(r.realizedPnl + marked.pnl, 120 + 0.9 * 120 - 200), '현금+잔고 가치가 총손익과 맞지 않는다');
+  });
+
+  test('기초자산 매도 수수료가 잔량까지 소진하면 유령 보유와 평균가가 남지 않는다', () => {
+    const r = computeCostBasis([buy(0.9, 100), sell(0.8, 120, 0.1, 'BTC')]);
+    eq(r.qty, 0);
+    eq(r.avgPrice, null);
+    assert(near(r.realizedPnl, 6), `현금 유입96 - 원가90: ${r.realizedPnl}`);
+    eq(unrealizedPnl(r, 120), null);
+  });
+
+  test('분할 매도·재매수·기초자산 수수료를 재생해도 현금과 잔량이 보존된다', () => {
+    const trades = [buy(2, 100), sell(0.5, 130, 0.01, 'BTC'), buy(0.5, 110), sell(0.5, 140, 0.02, 'BTC')];
+    const r = computeCostBasis(JSON.parse(JSON.stringify(trades)));
+    assert(near(r.qty, 1.47), String(r.qty));
+    assert(near(r.avgPrice!, 204 / 1.99), String(r.avgPrice));
+    assert(near(r.realizedPnl + unrealizedPnl(r, 140)!.pnl, 85.8), '현금135 + 잔량205.8 - 매수255');
+    eq(JSON.stringify(r), JSON.stringify(computeCostBasis(trades)), '같은 체결 내역 재생 결과가 달라졌다');
+  });
+
+  test('알려진 보유를 넘는 매도·수수료 기록이 음수 잔량이나 가짜 수수료 원가를 만들지 않는다', () => {
+    const r = computeCostBasis([buy(1, 100), sell(3, 120, 0.1, 'BTC')]);
+    eq(r.qty, 0);
+    eq(r.avgPrice, null);
+    assert(near(r.realizedPnl, 20), '기록에 없는 입고의 원가를 만들어내면 안 된다');
+  });
+
   test('수수료 합계를 따로 센다', () => {
     const r = computeCostBasis([buy(1, 100, 0.1), sell(1, 120, 0.2)]);
     assert(near(r.feePaid, 0.3), String(r.feePaid));
