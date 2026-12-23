@@ -1,6 +1,7 @@
 // /api/webhook/tradingview
 // Receives TradingView/WUNDER signals — full safety validation
 import { NextRequest, NextResponse } from 'next/server';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 import {
   validatePreOrder, isDuplicateWebhook, logAudit,
   getKillSwitchState,
@@ -104,13 +105,22 @@ export async function POST(req: NextRequest) {
   const userId = body.userId || 'anon';
   const symbol = body.symbol || body.asset || 'UNKNOWN';
 
+  // amount와 price는 같은 호가 통화다. 한 번만 나눠 기초자산 수량을 만든다.
+  // 안전 검사에 금액을 수량으로 넘기면 price를 다시 곱해 잘못된 규모를 검사한다.
+  const quoteAmount = positionAmountOrNull(body.amount);
+  const quotePrice = positionAmountOrNull(body.price);
+  const qty = positionAmountOrNull(body.quantity || (
+    quoteAmount != null && quotePrice != null && quotePrice > 0
+      ? quoteAmount / quotePrice : NaN
+  )) ?? NaN;
+
   const safetyResult = await validatePreOrder({
     userId,
     connectionId: body.connectionId || '',
     exchange:     body.exchange || 'binance',
     symbol,
     side:         body.side || (body.orderType?.includes('Long') ? 'buy' : 'sell'),
-    quantity:     body.quantity || body.amount || 0,
+    quantity:     qty,
     price:        body.price || 0,
     leverage:     body.leverage || 1,
     stopLoss:     body.stopLoss,
@@ -285,11 +295,6 @@ export async function POST(req: NextRequest) {
       const isTestnet = mode === 'testnet' ? true : (conn.is_testnet !== false);
 
       const px = body.price || 0;
-      // 예전 식에는 `/1375`(원-달러 추정치)가 두 번 들어가 서로 상쇄되고 있었다.
-      //   (amount/1375) / (px/1375) === amount/px
-      // 결과는 같지만, 읽는 사람은 통화 변환이 일어난다고 믿는다. 실제로는
-      // amount와 price가 **같은 통화**라는 가정만 있다. 그 가정을 그대로 적는다.
-      const qty = body.quantity || (px > 0 ? (body.amount || 0) / px : 0);
 
       // ── 중복 신호 차단 (멱등성) — TradingView 중복 발사·재시도 방어 ──
       const { signalKeySet, claimSignal } = await import('@/lib/risk/idempotency');
@@ -561,7 +566,11 @@ export async function POST(req: NextRequest) {
       const built = buildManualPlan({
         symbol: tradeSymbol,
         side: sideUp,
-        quantity: Number(qty.toFixed(3)),
+        // **자리수를 여기서 정하지 않는다.** 예전 `Number(qty.toFixed(3))`는
+        // 반올림이라 0.0006이 0.001로 커져 나갔다 — 위의 1회 상한·증거금
+        // 점검은 반올림 **전** 수량(`notionalUsd`)으로 끝난 뒤였다. 거래소
+        // 규격은 `executeOrder`의 `quantizeOrder`가 stepSize로 **내림**한다.
+        quantity: Number(qty),
         leverage: levNum > 0 ? levNum : Number(risk?.leverage ?? 0),
         reduceOnly: isExit,
         liquidationPrice: risk?.liquidationPrice ?? null,
