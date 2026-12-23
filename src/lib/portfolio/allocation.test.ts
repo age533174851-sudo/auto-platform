@@ -18,6 +18,9 @@ import {
   allocate, tierFor, readTiers, TIERS, UNKNOWN_TIER,
   RISK_PER_TRADE_PCT, RISK_PER_TRADE_HARD_MAX,
 } from './allocation';
+import { readAllocationTrades, allocationTradesFailed, ALLOCATION_TRADE_LIMIT } from './allocationTrades';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 
 const stats = (o: Partial<StrategyStats> = {}): StrategyStats => ({
   id: 'a', label: 'A', trades: 100,
@@ -289,4 +292,164 @@ export function runAllocationTests() {
     assert(p.benched.some(b => b.id === 'blown'), '낙폭 초과는 대기');
     eq(p.riskPerTradePct, 1, '집중해도 거래당 위험은 1%');
   });
+
+  // ══════════ 잘린 거래 기록으로 배분하지 않는다 ══════════
+  //
+  // 라우트는 180일 청산 기록을 오래된 것부터 `.limit(5000)`으로 읽는다.
+  // 상한에 닿으면 빠지는 쪽은 **가장 최근 거래**인데, 예전에는 그 사실을
+  // 보지 않고 반년 전 성적으로 점수·배분을 냈다.
+  const closedRow = (i: number, pnl: number) => ({
+    strategy_id: 's1', realized_pnl: pnl,
+    closed_at: new Date(Date.UTC(2026, 6, 1) + i * 60_000).toISOString(),
+  });
+
+  test('allocationTrades: 상한보다 적게 받으면 전부 읽은 것이다', () => {
+    const r = readAllocationTrades([closedRow(0, 5), closedRow(1, -2)], 3);
+    assert(!allocationTradesFailed(r), 'ok');
+    if (!allocationTradesFailed(r)) { eq(r.trades.length, 2); eq(r.skipped, 0); }
+  });
+
+  test('★ allocationTrades: 상한에 닿은 기록은 전체로 쓰지 않는다', () => {
+    const r = readAllocationTrades([closedRow(0, 5), closedRow(1, -2), closedRow(2, 1)], 3);
+    eq(r.ok, false, '상한에 닿으면 더 있을 수 있다');
+    if (allocationTradesFailed(r)) eq(r.code, 'TRUNCATED');
+  });
+
+  test('★ allocationTrades: 목록이 아닌 응답은 「거래 0건」이 아니다', () => {
+    const r = readAllocationTrades(null);
+    eq(r.ok, false);
+    if (allocationTradesFailed(r)) eq(r.code, 'NOT_A_LIST');
+  });
+
+  test('allocationTrades: 상한을 모르면 전체라고 단정하지 않는다', () => {
+    eq(readAllocationTrades([closedRow(0, 1)], NaN).ok, false);
+    eq(readAllocationTrades([closedRow(0, 1)], 0).ok, false);
+  });
+
+  test('allocationTrades: 손익·시각을 모르는 줄은 빼고 뺀 수를 남긴다', () => {
+    const r = readAllocationTrades([closedRow(0, 1), { strategy_id: 's1', realized_pnl: null, closed_at: null }], 10);
+    assert(!allocationTradesFailed(r), 'ok');
+    if (!allocationTradesFailed(r)) { eq(r.trades.length, 1); eq(r.skipped, 1); }
+  });
+
+  // ── 실제 라우트 핸들러 + 가짜 Supabase. 실제 DB·외부 호출 없음 ──
+  async function callAllocation(rows: unknown, accountRead?: { data: unknown; error: unknown }) {
+    const routePath = resolve(__dirname, '../../app/api/portfolio/allocation/route.js');
+    const limits: number[] = [];
+    const fakeDb: any = {
+      from(table: string) {
+        const q: any = {
+          select() { return q; }, eq() { return q; }, gte() { return q; }, order() { return q; },
+          limit(n: number) { limits.push(Number(n)); return q; },
+          maybeSingle() {
+            if (table === 'paper_accounts') return Promise.resolve(accountRead ?? { data: { id: 'acct_default', balance: 10_000 }, error: null });
+            return Promise.resolve({ data: null, error: null });
+          },
+          then(res: any, rej: any) {
+            const r = table === 'paper_positions' ? { data: rows, error: null } : { data: null, error: null };
+            return Promise.resolve(r).then(res, rej);
+          },
+        };
+        return q;
+      },
+    };
+    const deps: Record<string, unknown> = {
+      'next/server': require('next/server'),
+      '@/lib/supabase/admin': { getSupabaseAdmin: () => fakeDb, resolveUserId: async () => 'u-alloc' },
+      '@/lib/engine/paperScope': {
+        resolvePaperScope: async () => ({ ok: true, accountId: 'acct_default' }),
+        paperScopeFailed: (s: any) => !s?.ok,
+      },
+      '@/lib/portfolio/stats': require('./stats'),
+      '@/lib/portfolio/strategyScore': require('./strategyScore'),
+      '@/lib/portfolio/allocation': require('./allocation'),
+      '@/lib/portfolio/allocationTrades': require('./allocationTrades'),
+      '@/lib/engine/closeEvidence': require('../engine/closeEvidence'),
+    };
+    const fixtureRequire = (id: string) => {
+      if (!(id in deps)) throw new Error('fixture dependency not allowed: ' + id);
+      return deps[id];
+    };
+    const mod = { exports: {} as any };
+    new Function('require', 'module', 'exports', readFileSync(routePath, 'utf8'))(fixtureRequire, mod, mod.exports);
+    const url = new URL('https://example.test/api/portfolio/allocation');
+    const res = await mod.exports.GET({
+      nextUrl: url, url: url.toString(),
+      headers: { get(n: string) { return n.toLowerCase() === 'authorization' ? 'Bearer fake' : null; } },
+    });
+    return { status: res.status, body: await res.json(), limits };
+  }
+
+  test('★ allocation 라우트: 상한에 닿은 거래 기록으로 점수·배분을 내지 않는다', async () => {
+    // 오래된 쪽 5000건이 전부 이긴 거래다 — 잘린 창만 보면 1등 전략이 된다.
+    const rows = Array.from({ length: ALLOCATION_TRADE_LIMIT }, (_, i) => closedRow(i, 10));
+    const r = await callAllocation(rows);
+    eq(r.status, 200);
+    eq(r.limits[0], ALLOCATION_TRADE_LIMIT, '조회 상한과 판정 상한이 같은 수다');
+    eq(r.body.stats.length, 0, '잘린 기록으로 전략 통계를 만들지 않는다');
+    eq(r.body.plan.equityUsd, null, '잘린 기록으로 배분하지 않는다');
+    eq(r.body.plan.slots.length, 0, '자리를 주지 않는다');
+    assert(r.body.warnings.some((w: string) => w.includes('조회 상한')), '잘렸다는 사실을 적는다');
+  });
+
+  test('★ allocation 라우트: 목록이 아닌 거래 응답을 「거래 0건」으로 세지 않는다', async () => {
+    const r = await callAllocation({ not: 'a list' });
+    eq(r.body.plan.equityUsd, null, '못 읽은 기록으로 배분하지 않는다');
+    assert(r.body.warnings.some((w: string) => w.includes('목록이 아닙니다')), '못 읽었다고 적는다');
+  });
+
+  test('allocation 라우트: 상한 아래의 기록은 그대로 센다', async () => {
+    const r = await callAllocation([closedRow(0, 10), closedRow(1, -3)]);
+    eq(r.status, 200);
+    eq(r.body.tradeCount, 2);
+    eq(r.body.plan.equityUsd, 10_000, '읽은 잔고로 배분한다');
+  });
+
+  // 거래 기록의 완전성과 별개로, 잔고 조회도 성공한 숫자만 근거로 쓴다.
+  // DB 인증/응답은 합성이며 실제 GET·통계·배분 함수는 그대로 실행한다.
+  const balanceRows = [closedRow(0, 10), closedRow(1, -3)];
+  for (const [name, balance] of [
+    ['NULL', null], ['undefined', undefined], ['empty', ''], ['space', '   '],
+    ['false', false], ['true', true], ['array-empty', []], ['array-value', [10_000]],
+    ['object', {}], ['hex', '0x100'], ['binary', '0b100'],
+    ['NaN', NaN], ['Infinity', Infinity], ['string-Infinity', 'Infinity'],
+    ['overflow', '1e309'], ['underflow', '1e-999'],
+  ] as const) {
+    test(`allocation 라우트: 잔고 ${name}은 확인된 잔고로 배분하지 않는다`, async () => {
+      const r = await callAllocation(balanceRows, { data: { balance }, error: null });
+      eq(r.status, 200);
+      eq(r.body.tradeCount, 2, '정상 거래 기록은 그대로 보존한다');
+      eq(r.body.plan.equityUsd, null, '미확인 잔고를 0원 또는 양수로 만들지 않는다');
+      eq(r.body.plan.tier.id, 'unknown');
+      eq(r.body.plan.slots.length, 0);
+      assert(r.body.warnings.some((w: string) => w.includes('잔고')), '잔고 확인 불가를 남긴다');
+    });
+  }
+
+  test('allocation 라우트: 잔고 조회 오류가 있으면 함께 온 양수도 쓰지 않는다', async () => {
+    const r = await callAllocation(balanceRows, {
+      data: { balance: 10_000 }, error: { message: 'synthetic account read failure' },
+    });
+    eq(r.body.plan.equityUsd, null, '실패 응답의 잔고는 배분 근거가 아니다');
+    eq(r.body.plan.tier.id, 'unknown');
+    assert(r.body.warnings.some((w: string) => w.includes('잔고')));
+  });
+
+  test('allocation 라우트: 잔고 행이 없으면 확인 불가다', async () => {
+    const r = await callAllocation(balanceRows, { data: null, error: null });
+    eq(r.body.plan.equityUsd, null);
+    assert(r.body.warnings.some((w: string) => w.includes('잔고')));
+  });
+
+  for (const [name, balance, expected] of [
+    ['zero-number', 0, 0], ['zero-string', '0', 0],
+    ['decimal', '10000.25', 10000.25], ['exponent', '1e4', 10_000],
+    ['number', 10_000, 10_000],
+  ] as const) {
+    test(`allocation 라우트: 확인된 잔고 ${name}은 그대로 쓴다`, async () => {
+      const r = await callAllocation(balanceRows, { data: { balance }, error: null });
+      eq(r.body.plan.equityUsd, expected);
+      assert(!r.body.warnings.some((w: string) => w.includes('잔고')), '확인된 0도 미확인으로 바꾸지 않는다');
+    });
+  }
 }

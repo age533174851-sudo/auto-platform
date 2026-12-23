@@ -16,7 +16,9 @@
 // 모의에서 30거래도 못 채운 전략을 실거래 점수로 평가할 이유가 없다.
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
-import { aggregateStrategies, paperRowToTrade, type ClosedTrade } from '@/lib/portfolio/stats';
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
+import { aggregateStrategies, type ClosedTrade } from '@/lib/portfolio/stats';
+import { readAllocationTrades, allocationTradesFailed, ALLOCATION_TRADE_LIMIT } from '@/lib/portfolio/allocationTrades';
 import { scoreAll } from '@/lib/portfolio/strategyScore';
 import { allocate, readTiers, RISK_PER_TRADE_PCT } from '@/lib/portfolio/allocation';
 
@@ -51,13 +53,16 @@ export async function GET(req: NextRequest) {
       .eq('user_id', uid).eq('paper_account_id', scope.accountId).eq('status', 'closed')
       .gte('closed_at', since)
       .order('closed_at', { ascending: true })
-      .limit(5000);
+      // 판정(`readAllocationTrades`)과 **같은 수**다. 오름차순이라 상한에
+      // 닿으면 빠지는 쪽이 최근 거래다 — 잘린 기록으로 배분하지 않는다.
+      .limit(ALLOCATION_TRADE_LIMIT);
     if (error) throw new Error(error.message);
-    const rows = Array.isArray(data) ? data : [];
-    trades = rows.map(paperRowToTrade).filter(Boolean) as ClosedTrade[];
+    const read = readAllocationTrades(data, ALLOCATION_TRADE_LIMIT);
+    if (allocationTradesFailed(read)) throw new Error(read.reason);
+    trades = read.trades;
     tradesOk = true;
     // 손익·청산 시각을 모르는 행은 0원 거래로 세지 않고 뺐다 — 뺐다는 사실은 남긴다.
-    const skipped = rows.length - trades.length;
+    const skipped = read.skipped;
     if (skipped > 0) {
       warnings.push(`청산 기록 ${skipped}건은 손익 또는 청산 시각이 비어 있어 통계에서 제외했습니다 (0원 거래로 세지 않음)`);
     }
@@ -72,12 +77,14 @@ export async function GET(req: NextRequest) {
   // (allocation.ts의 unknown 등급).
   let equityUsd: number | null = null;
   try {
-    const { data } = await sb.from('paper_accounts')
+    const { data, error } = await sb.from('paper_accounts')
       // **기본 계좌만.** 계좌가 여럿이 되면 user_id만으로는 여러 줄이
       // 나오고 maybeSingle()이 던진다. 챌린지 계좌를 자산에 섞지도 않는다.
       .select('balance').eq('user_id', uid).eq('is_default', true).maybeSingle();
-    const v = Number(data?.balance);
-    equityUsd = Number.isFinite(v) ? v : null;
+    // 오류와 함께 온 값은 근거가 아니다. 빈 칸·배열·boolean을 0원으로
+    // 바꾸지 않고, 확인된 십진 숫자(실제 0 포함)만 배분에 쓴다.
+    if (error) throw new Error('paper balance read failed');
+    equityUsd = positionAmountOrNull(data?.balance);
     if (equityUsd == null) warnings.push('모의 계좌 잔고를 확인하지 못했습니다');
   } catch {
     warnings.push('모의 계좌 잔고를 확인하지 못했습니다');
