@@ -8,6 +8,7 @@
 import { test, eq, assert } from '../../test/harness';
 import {
   rebaseVerdict, rebaseComment, rebaseDispatchPlan, rebaseDispatchRequest,
+  needsMoreFacts,
   AUTO_MERGE_LABEL, OPT_OUT_LABEL, REBASE_WORKFLOW,
 } from './autoRebase';
 
@@ -19,6 +20,74 @@ const base = {
 
 export function runAutoRebaseTests() {
   console.log('[자동 재배치 — 재배치를 사람이 누르는 구조를 없앤다]');
+
+  // ★ **판정이 최종인지를 이유 문장으로 읽지 않는다.**
+  //
+  //   러너(`scripts/auto-rebase.mjs`)가 네트워크를 더 쓸지 말지를 이렇게
+  //   정했다:
+  //
+  //     if (pre.action === 'SKIP' && !pre.reason.includes('재배치를 시도해')
+  //       && !pre.reason.includes('뒤처졌는지')) continue;
+  //
+  //   돌려서 확인한 값 — 지금은 다섯 경우 전부 맞게 분류된다. 그런데 이유
+  //   문장의 낱말만 바꾸면(판정은 그대로) 반드시 계속해야 하는 경우가
+  //   "건너뜀"으로 뒤집힌다:
+  //
+  //     원문                              계속
+  //     "뒤처졌는지" → "뒤처진 정도를"      건너뜀 ← 러너가 조용히 멈춘다
+  //     "뒤처진 커밋 수를 읽지 못했습니다"   건너뜀 ← 러너가 조용히 멈춘다
+  //
+  //   그러면 재배치가 하나도 안 되고 **아무 데도 안 남는다** — 이 판정기
+  //   머리말이 적은 "라벨은 붙어 있고, 검사도 초록이고, 아무 일도 안
+  //   일어난다" 그 상태다. 이유 문장은 사람이 읽는 글이고 계약이 아니다.
+  const pre = (over: Record<string, unknown> = {}) => rebaseVerdict({
+    ...base, behindBy: null, cleanRebase: null, baseRequiresUpToDate: null, ...over,
+  } as any, 'main');
+
+  test('★ 뒤처진 정도를 모르면 needs 로 말한다 — 문장이 아니라', () => {
+    const v = pre();
+    eq(v.action, 'SKIP');
+    eq(v.needs, 'behindBy');
+    eq(needsMoreFacts(v), true);
+    // 이유 문장을 다시 써도 분류가 바뀌지 않는다 — 이것이 고친 자리다.
+    eq(needsMoreFacts({ ...v, reason: '뒤처진 정도를 읽지 못했습니다' } as any), true);
+    eq(needsMoreFacts({ ...v, reason: '' } as any), true);
+  });
+
+  test('★ 재배치를 아직 해 보지 않았으면 needs 로 말한다', () => {
+    const v = rebaseVerdict({ ...base, behindBy: 3, cleanRebase: null,
+      baseRequiresUpToDate: true } as any, 'main');
+    eq(v.action, 'SKIP');
+    eq(v.needs, 'rebaseAttempt');
+    eq(needsMoreFacts(v), true);
+  });
+
+  test('대조 — 최종 판정은 전부 needs=null 이다', () => {
+    const finals = [
+      pre({ draft: true }),
+      pre({ labels: [] }),
+      pre({ labels: [AUTO_MERGE_LABEL, OPT_OUT_LABEL] }),
+      pre({ fromFork: true }),
+      pre({ baseRef: 'claude/other' }),
+      rebaseVerdict({ ...base, behindBy: 0 } as any, 'main'),
+      rebaseVerdict({ ...base, behindBy: 3, cleanRebase: false,
+        baseRequiresUpToDate: true } as any, 'main'),
+      rebaseVerdict({ ...base, behindBy: 3, baseRequiresUpToDate: false } as any, 'main'),
+      rebaseVerdict({ ...base, behindBy: 3, cleanRebase: true,
+        baseRequiresUpToDate: true } as any, 'main'),
+    ];
+    for (const v of finals) {
+      eq(v.needs, null);
+      eq(needsMoreFacts(v), false);
+    }
+  });
+
+  test('대조 — needs 가 아예 없으면 "더 모아 온다"로 읽는다', () => {
+    // 낡은 컴파일 결과를 "최종"으로 읽으면 러너가 조용히 아무것도 안 한다.
+    eq(needsMoreFacts({} as any), true);
+    eq(needsMoreFacts(null), true);
+    eq(needsMoreFacts(undefined), true);
+  });
 
   test('깨끗하게 재배치되면 재배치한다', () => {
     const v = rebaseVerdict(base as any, 'main');
