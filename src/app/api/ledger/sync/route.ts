@@ -46,8 +46,19 @@ export async function POST(req: NextRequest) {
   let userIds: string[] = [];
   if (uid) userIds = [uid];
   else if (admin) {
-    const { data } = await (sb as any).from('exchange_connections').select('user_id');
-    userIds = Array.from(new Set((Array.isArray(data) ? data : []).map((r: any) => String(r.user_id))));
+    // **못 읽은 목록을 「돌 사람 0명」으로 적지 않는다.** 예전에는 오류를
+    // 버리고 `[]`로 넘어가 `ok: true, users: 0` · 200을 냈다. 워커는 실패일
+    // 때만 로그를 남기므로 수집이 로그 한 줄 없이 멈췄다. 아래 사용자별
+    // 연결 조회는 이미 같은 오류를 실패로 적는다 — 경로가 둘인데 한쪽만
+    // 고쳐져 있었다. 오류 원문은 싣지 않는다.
+    const { data, error: usersErr } = await (sb as any).from('exchange_connections').select('user_id');
+    if (usersErr || !Array.isArray(data)) {
+      return NextResponse.json({
+        ok: false, error: 'users_unreadable', users: null,
+        message: '수집할 사용자 목록을 읽지 못했습니다 — 사용자가 없다는 뜻이 아닙니다',
+      }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+    }
+    userIds = Array.from(new Set(data.map((r: any) => String(r.user_id))));
   } else {
     return NextResponse.json({ ok: false, error: 'auth_required' }, { status: 401 });
   }
