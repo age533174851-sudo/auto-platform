@@ -41,6 +41,7 @@ import { LoginDiagnosticPanel } from './LoginDiagnosticPanel';
 import { DemoRunner } from './DemoRunner';
 import { splitTabs, groupMoreTabs } from '@/lib/terminal/tabGroups';
 import { tpslEditBody } from '@/lib/trading/tpslEdit';
+import { paperPositionsView } from '@/lib/ui/paperPositionsView';
 
 type Tab = '포지션' | '데모' | '미체결' | '자산' | '자금배분' | '안전장치' | '손절이동' | '시간예약' | '설정' | '증권사' | '상태' | '방송자' | '로그인' | '전략장부' | '방송장부' | '현물전략' | '현물·선물' | '상태대조' | '전략' | '전략계좌';
 const ALL_TABS: Tab[] = ['포지션', '데모', '미체결', '자산', '자금배분', '안전장치', '손절이동', '시간예약', '설정', '증권사', '상태', '방송자', '로그인', '전략장부', '방송장부', '현물전략', '현물·선물', '상태대조', '전략', '전략계좌'];
@@ -242,19 +243,27 @@ function BottomDockInner({ onBalance, flow, stickyTop }: {
           </div>
         )}
 
-        {tab === '포지션' && (isPaper ? (
-          paper.positions.length === 0
-            ? <Empty t={paper.err || '열린 모의 포지션이 없습니다'}/>
+        {tab === '포지션' && (isPaper ? (() => {
+          // 갱신 실패 뒤 남은 목록은 **낡았다고 적는다** (`paperPositionsView`).
+          const pv = paperPositionsView<any>(paper.positions, paper.err);
+          return pv.kind === 'EMPTY'
+            ? <Empty t={pv.text}/>
             : <div>
-                {paper.positions.map((p: any) => (
+                {pv.staleNotice && (
+                  <div role="status" style={{
+                    margin: '6px 8px', padding: '6px 10px', borderRadius: 6,
+                    background: C.warnBg, color: C.warn, fontSize: FS.small, lineHeight: 1.55,
+                  }}>{pv.staleNotice}</div>
+                )}
+                {pv.positions.map((p: any) => (
                   <PaperPositionCard key={p.id} p={p} auth={auth} onClosed={paper.reload}
                     onPick={() => {
                       const s = symbols.find(x => x.id === p.symbol);
                       if (s) setSymbol(s);
                     }}/>
                 ))}
-              </div>
-        ) : (
+              </div>;
+        })() : (
           positions.length === 0
             ? <Empty t={acct ? '열린 포지션이 없습니다' : '거래소 연결을 선택하면 표시됩니다'}/>
             : <div>
