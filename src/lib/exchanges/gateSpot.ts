@@ -227,7 +227,7 @@ export async function placeGateSpotOrder(
   const orderId = venueIdOf(response?.id);
   if (!orderId) throw new Error('Gate 현물 주문 응답에서 주문 ID를 확인하지 못했습니다');
 
-  const fill = gateSpotFillOf(response);
+  const fill = gateSpotFillOf(response, { side: input.side, type: input.type });
   return {
     success: true,
     orderId,
