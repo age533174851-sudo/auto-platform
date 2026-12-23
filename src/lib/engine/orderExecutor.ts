@@ -1132,6 +1132,10 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
       let slId: string | undefined, tpId: string | undefined;
       const closeSide: 'BUY' | 'SELL' = side === 'BUY' ? 'SELL' : 'BUY';
       let slError = '';
+      /** 손절이 **Algo 엔드포인트**로만 접수됐는가 (응답에 algoId 만, orderId 없음).
+       * 그 주문은 /fapi/v1/openOrders 가 아니라 /fapi/v1/openAlgoOrders 에 있다.
+       * 아래 7-b 되읽기가 엉뚱한 장부를 보고 「없음」으로 판정하지 않게 표시한다. */
+      let slViaAlgo = false;
 
       // ── 보호주문도 거래소 격자 위에 올린다 ──
       //
@@ -1172,8 +1176,11 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
           // 추정 수량으로 reduceOnly 주문을 보내지 않는다.
           fallbackQuantity: protQty(fill.filledQty) ?? null,
         }, testnet);
-        if ((sl as any)?.success) slId = String((sl as any).orderId);
-        else {
+        if ((sl as any)?.success) {
+          slId = String((sl as any).orderId);
+          const { hasStopOrderId } = await import('./stopLedger');
+          slViaAlgo = !hasStopOrderId((sl as any).orderId) && hasStopOrderId((sl as any).algoId);
+        } else {
           slError = String((sl as any)?.message || '원인 불명');
           // 이 환경이 조건부 주문을 아예 안 받는 경우다. 사용자가
           // 고칠 것이 **여기에는 없다** — 무엇을 해야 하는지까지 적는다.
@@ -1239,10 +1246,23 @@ export async function executeOrder(sb: any, args: ExecuteArgs): Promise<ExecuteR
         const { verifyStopAttached, shouldUnwind } = await import('./stopVerify');
         let openOrders: any[] | null = null;
         try {
-          const oo: any = await bf.getFuturesOpenOrders(apiKey, apiSecret, testnet, plan.symbol);
+          // Algo 로 접수된 손절은 **조건부 장부**에만 있다 (#1089). 일반 장부를
+          // 읽으면 언제나 '없음'이 되어 걸려 있는 손절을 두고 진입을 닫는다.
+          // 조건부 행은 필드명이 다르다(orderType·triggerPrice·algoId) —
+          // 판정은 그대로 `verifyStopAttached` 한 곳에 맡기고 이름만 맞춘다.
+          const oo: any = slViaAlgo
+            ? await bf.getFuturesOpenAlgoOrders(apiKey, apiSecret, testnet, plan.symbol)
+            : await bf.getFuturesOpenOrders(apiKey, apiSecret, testnet, plan.symbol);
           // success가 false여도 orders: []를 돌려준다. 그 빈 배열을 그대로
           // 넘기면 **조회 실패가 '손절 없음'이 되어 포지션이 청산된다.**
           openOrders = oo?.success && Array.isArray(oo.orders) ? oo.orders : null;
+          if (openOrders && slViaAlgo) {
+            openOrders = openOrders.map((o: any) => (o && typeof o === 'object' ? {
+              ...o,
+              type: o.type ?? o.orderType,
+              orderId: o.orderId ?? o.algoId,
+            } : o));
+          }
         } catch { openOrders = null; }
 
         const check = verifyStopAttached(openOrders, {
