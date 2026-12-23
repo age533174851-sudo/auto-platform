@@ -21,6 +21,7 @@
 // 느리지만 중복 실행·누락에 영향받지 않는다.
 
 import { highWaterOf, barFromBinance, barFromGate, gateContractOf, type Bar } from './highWater';
+import { exitSide } from './exitRules';
 
 export const R_TRAIL_START = 2;   // 이 R을 넘으면 트레일링 시작
 export const R_TRAIL_DIST  = 1;   // 최고점에서 이만큼 R 물러나면 청산
@@ -183,7 +184,13 @@ export async function decideExits(
   for (const t of open as any[]) {
     const entry = Number(t.entry_price);
     const stop  = Number(t.stop_loss);
-    const side: 'LONG' | 'SHORT' = String(t.side).toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+    // **방향을 모르면 판정하지 않는다.** 예전에는 `'SHORT'`가 아닌 모든
+    // 글자(null · '' · 'SELL' · ' short ')가 롱이었다. `side` 칸은 NOT NULL도
+    // CHECK도 없다(017). 그 방향이 시간 청산·트레일링·포지션 점검에 그대로
+    // 쓰여, 숏의 손절을 롱처럼 옮기고 롱 쪽으로 닫는 주문을 짓는다.
+    // 정본은 `exitRules.exitSide` — 같은 판단을 여기서 다시 적지 않는다.
+    const side = exitSide(t.side);
+    if (side == null) continue;
     const isLong = side === 'LONG';
     if (!entry || !stop) continue;
 
