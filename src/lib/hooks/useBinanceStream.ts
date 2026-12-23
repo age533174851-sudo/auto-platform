@@ -119,6 +119,10 @@ class SymbolHub {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private lingerTimer: ReturnType<typeof setTimeout> | null = null;
   private lastMsgAt: number | null = null;
+  // 연결 유예의 시작일 뿐, 실제 데이터 수신 증거로 내보내지 않는다.
+  private openedAt: number | null = null;
+  private tickerRequest = 0;
+  private markRequest = 0;
   private closed = false;
 
   constructor(market: StreamMarket, symbol: string) {
@@ -215,33 +219,49 @@ class SymbolHub {
       this.retry = 0;
       // 연결됐다고 데이터가 오는 것은 아니다. 시계는 여기서 시작하되
       // 실제 수신이 없으면 곧 stale로 넘어간다.
-      this.lastMsgAt = Date.now();
-      this.emit({ status: 'live', stale: false, error: undefined });
+      this.openedAt = Date.now();
+      this.lastMsgAt = null;
+      this.emit({ status: 'live', stale: false, lastMessageAt: null, error: undefined });
     };
 
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
-      this.lastMsgAt = Date.now();
       let msg: any;
       try { msg = JSON.parse(ev.data); } catch { return; }
-      const stream: string = msg?.stream || '';
+      const stream = msg?.stream;
       const d = msg?.data;
-      if (!d) return;
+      const symbol = this.symbol.toLowerCase();
+      // ACK·heartbeat·다른 종목·손상된 프레임은 시세 수신이 아니다.
+      if (!d || (d.s !== undefined && d.s !== this.symbol.toUpperCase())) return;
+      const number = (raw: unknown): number | null => {
+        if (typeof raw !== 'number' && !(typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw))) return null;
+        const n = Number(raw);
+        return Number.isFinite(n) ? n : null;
+      };
 
-      if (stream.includes('@depth')) {
+      if (stream === `${symbol}@depth20@100ms`) {
         // 선물은 {a, b}, 현물은 {asks, bids}로 온다. 스트림 이름은 같다.
         // 한쪽만 읽으면 현물 호가창이 오류 없이 조용히 빈 채로 뜬다.
         const rows = depthRowsOf(d);
         if (!rows) return;
-        const toLevels = (raw: any[]): DepthLevel[] =>
-          raw
-            .map((r: any) => ({ price: parseFloat(r[0]), qty: parseFloat(r[1]) }))
-            .filter(l => Number.isFinite(l.price) && Number.isFinite(l.qty) && l.qty > 0);
-        this.emit({ asks: toLevels(rows.asks), bids: toLevels(rows.bids), depthAt: Date.now() });
+        const toLevels = (raw: any[]): DepthLevel[] | null => {
+          const levels: DepthLevel[] = [];
+          for (const row of raw) {
+            if (!Array.isArray(row) || row.length < 2) return null;
+            const price = number(row[0]), qty = number(row[1]);
+            if (price === null || price <= 0 || qty === null || qty < 0) return null;
+            if (qty > 0) levels.push({ price, qty });
+          }
+          return levels;
+        };
+        const asks = toLevels(rows.asks), bids = toLevels(rows.bids);
+        if (!asks || !bids) return;
+        this.lastMsgAt = Date.now();
+        this.emit({ asks, bids, depthAt: this.lastMsgAt, lastMessageAt: this.lastMsgAt, stale: false });
         return;
       }
 
-      if (stream.includes('@bookTicker')) {
+      if (stream === `${symbol}@bookTicker`) {
         // b/a = 최우선 매수/매도 호가. 체결가 스트림이 오지 않으므로
         // 이 둘의 중간값을 현재가로 쓴다.
         //
@@ -250,9 +270,10 @@ class SymbolHub {
         // 팔지 않았을 수 있다. 표시(현재가·호가 중간)에는 충분하지만
         // **봉의 시가·고가·저가·종가로 적으면 안 된다**
         // (`lastPriceKind`가 그 사실을 들고 다닌다).
-        const bid = parseFloat(d.b), ask = parseFloat(d.a);
-        if (!Number.isFinite(bid) || !Number.isFinite(ask)) return;
-        this.emit({ lastPrice: (bid + ask) / 2, priceAt: Date.now() });
+        const bid = number(d.b), ask = number(d.a);
+        if (bid === null || ask === null || bid <= 0 || ask < bid || !Number.isFinite(bid + ask)) return;
+        this.lastMsgAt = Date.now();
+        this.emit({ lastPrice: (bid + ask) / 2, priceAt: this.lastMsgAt, lastMessageAt: this.lastMsgAt, stale: false });
       }
     };
 
@@ -282,8 +303,9 @@ class SymbolHub {
   //  25초 무응답 → 소켓을 강제로 닫는다 (onclose가 백오프 재연결을 건다)
   private tick = () => {
     const last = this.lastMsgAt;
-    if (last === null) return;                     // 아직 연결 중
-    const age = Date.now() - last;
+    const since = last ?? this.openedAt;
+    if (since === null) return;                    // 아직 연결 중
+    const age = Date.now() - since;
 
     if (this.state.status === 'live') {
       const nextStale = age > STALE_MS;
@@ -295,7 +317,6 @@ class SymbolHub {
     if (age > DEAD_MS && this.ws && this.ws.readyState === WebSocket.OPEN) {
       // 닫으면 onclose가 지수 백오프로 다시 붙인다. 여기서 직접 connect를
       // 부르면 백오프를 건너뛰어 재연결 폭주가 된다.
-      this.lastMsgAt = Date.now();                 // 닫는 동안 반복 트리거 방지
       try { this.ws.close(); } catch { /* 이미 닫힘 */ }
     }
   };
@@ -311,11 +332,14 @@ class SymbolHub {
   private pollTicker = async () => {
     const url = ticker24hUrl(this.market, this.symbol);
     if (!url) return;
+    const request = ++this.tickerRequest;
     try {
       const r = await fetch(url);
       if (!r.ok || this.closed) return;
       const t = parseTicker24h(await r.json());
-      if (!t) return;
+      // JSON 수신 중에도 해제되거나 다음 조회가 시작될 수 있다. 늦은
+      // 응답으로 이전 값을 새 관측처럼 덮어쓰지 않는다.
+      if (!t || this.closed || request !== this.tickerRequest) return;
       // 칸마다 따로 담는다. 하나를 못 읽었다고 나머지를 버리지 않고,
       // 못 읽은 칸을 0으로 적지도 않는다 — null 그대로 화면까지 간다.
       this.emit({
@@ -331,10 +355,12 @@ class SymbolHub {
   private pollMark = async () => {
     const url = markPriceUrl(this.market, this.symbol);
     if (!url) return;
+    const request = ++this.markRequest;
     try {
       const r = await fetch(url);
       if (!r.ok || this.closed) return;
       const mark = parseMarkPrice(await r.json());
+      if (this.closed || request !== this.markRequest) return;
       if (mark !== null) this.emit({ markPrice: mark });
     } catch { /* 실패하면 다음 주기에 다시 시도 */ }
   };
