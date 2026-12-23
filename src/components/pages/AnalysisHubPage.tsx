@@ -13,6 +13,7 @@ import { Card, Dot, Spark, Pill, Bdg, Toggle, AreaChart, WorldClock, Heatmap,
          DonutChart, MiniBar, GlobalSearch, getLeverageRec,
          LiquidationCalc, PositionSizer, RiskDashboard,
          InlineTVChart } from './SharedUI';
+import { SliderField } from '@/components/ui/SettingField';
 
 
 const DRAWING_TOOLS: DrawingTool[] = [
@@ -1055,13 +1056,33 @@ function AnalysisHubPage() {
             </button>
           </div>
           <div style={{color:T.muted,fontSize:10,fontWeight:700,marginBottom:8}}>레벨 편집</div>
-          {fibLevels.map((fib,i)=>(
-            <div key={i} style={{display:'flex',gap:8,alignItems:'center',marginBottom:6}}>
-              <input type="number" step={0.001} value={fib.level} onChange={e=>setFibLevels(prev=>prev.map((f,j)=>j===i?{...f,level:+e.target.value}:f))} style={{width:70,background:T.bg,border:`1px solid ${T.border}`,borderRadius:7,padding:'5px 8px',color:T.txt,fontSize:11,fontFamily:'Inter,monospace',fontVariantNumeric:'tabular-nums',outline:'none'}}/>
-              <input value={fib.label} onChange={e=>setFibLevels(prev=>prev.map((f,j)=>j===i?{...f,label:e.target.value}:f))} style={{flex:1,background:T.bg,border:`1px solid ${T.border}`,borderRadius:7,padding:'5px 8px',color:T.txt,fontSize:11,outline:'none'}}/>
-              <div style={{width:24,height:24,borderRadius:5,background:fib.color,flexShrink:0}}/>
+          {/* 피보나치 레벨은 설정 — 되돌림/확장의 비율이다. 숫자칸만 있으면
+              슬라이더로 대충 감을 잡아 바꿀 수가 없고, 0.236을 0.618로 바꾸면
+              그래프가 어디쯤 바뀌는지 손으로 재야 한다. SliderField는 슬라이더 +
+              숫자칸 + 기본값을 한 칸에 두므로 이 세 가지가 같이 보인다.
+              min=0, max=5로 한 이유: 자주 쓰이는 되돌림은 0~1이고, 확장은
+              1.272·1.618·2.618·3.618·4.236까지 넓게 쓰는 사람이 있다. 5면
+              4.236을 clamp에 걸리지 않게 담으면서, 음수·10 같은 명백한 오입력은
+              막는다. SliderField의 clamp 자체를 빼지 않는다 — CLAUDE.md의
+              안전장치 우회 금지에 해당한다. */}
+          {fibLevels.map((fib,i)=>{
+            const baseLevel = DEFAULT_FIB_LEVELS[i]?.level;
+            return (
+            <div key={i} style={{display:'flex',gap:8,alignItems:'flex-start',marginBottom:6}}>
+              <div style={{flex:1,minWidth:0}}>
+                <SliderField
+                  label={`레벨 ${i+1}`}
+                  value={fib.level}
+                  base={baseLevel}
+                  min={0} max={5} step={0.001}
+                  onChange={v=>setFibLevels(prev=>prev.map((f,j)=>j===i?{...f,level:v}:f))}
+                />
+                <input value={fib.label} placeholder="레이블" onChange={e=>setFibLevels(prev=>prev.map((f,j)=>j===i?{...f,label:e.target.value}:f))} style={{width:'100%',background:T.bg,border:`1px solid ${T.border}`,borderRadius:7,padding:'5px 8px',color:T.txt,fontSize:11,outline:'none',marginTop:-6}}/>
+              </div>
+              <div style={{width:24,height:24,borderRadius:5,background:fib.color,flexShrink:0,marginTop:4}}/>
             </div>
-          ))}
+            );
+          })}
           <button onClick={()=>setFibLevels(DEFAULT_FIB_LEVELS)} style={{width:'100%',marginTop:8,padding:'9px',background:T.alt,color:T.muted,border:`1px solid ${T.border}`,borderRadius:9,fontSize:11,cursor:'pointer'}}>기본값 복원</button>
         </BottomSheet>
       )}
