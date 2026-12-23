@@ -128,6 +128,37 @@ export function runWedomScaleInTests() {
     assert(d.reason.includes('눌림 구간이 설정돼 있지 않습니다'), d.reason);
   });
 
+  test('체결 단계 null·비유한값·다른 자료형을 첫 단계 0으로 되돌리지 않는다', () => {
+    for (const filledSteps of [null, NaN, Infinity, -Infinity, '1', true, {}, []]) {
+      const d = wedomScaleIn({ bars: pullbackBars(1000, 970), atr: ATR, trendUp: true, filledSteps: filledSteps as never });
+      eq(d.side, null, `미확인 단계 ${String(filledSteps)}로 들어갔다`); eq(d.step, null);
+      assert(d.reason.includes('단계'), d.reason);
+    }
+  });
+  test('음수·소수·안전하지 않은 체결 단계는 보정하지 않고 막는다', () => {
+    for (const filledSteps of [-1, -0.5, 0.5, 1.9, Number.MAX_SAFE_INTEGER + 1]) {
+      const d = wedomScaleIn({ bars: pullbackBars(1000, 970), atr: ATR, trendUp: true, filledSteps });
+      eq(d.side, null, `손상된 단계 ${filledSteps}로 들어갔다`); eq(d.step, null);
+      assert(d.reason.includes('단계'), d.reason);
+    }
+  });
+  test('직렬화 재시작에서 비유한 단계가 null이 돼도 재진입을 열지 않는다', () => {
+    for (const original of [NaN, Infinity, -Infinity]) {
+      const state = JSON.parse(JSON.stringify({ filledSteps: original }));
+      eq(state.filledSteps, null);
+      eq(wedomScaleIn({ bars: pullbackBars(1000, 970), atr: ATR, trendUp: true, ...state }).side, null);
+    }
+  });
+  test('확인된 정수 단계와 생략한 최초 호출의 기존 정책은 유지한다', () => {
+    const base = { bars: pullbackBars(1000, 970), atr: ATR, trendUp: true };
+    eq(wedomScaleIn(base).step, 1);
+    eq(wedomScaleIn({ ...base, filledSteps: undefined }).step, 1);
+    for (const filledSteps of [0, 1, 2]) eq(wedomScaleIn({ ...base, filledSteps }).step, filledSteps + 1);
+    for (const filledSteps of [3, 4, Number.MAX_SAFE_INTEGER]) eq(wedomScaleIn({ ...base, filledSteps }).side, null);
+    const restored = JSON.parse(JSON.stringify({ filledSteps: 1 }));
+    eq(wedomScaleIn({ ...base, ...restored }).step, 2);
+  });
+
   console.log('[웨돔 약반등 탈출 — 모르는 것으로 닫지 않는다]');
 
   /** 고점 → 저점 → 반등. `recoverTo`까지 되돌아오고 반등 거래량이 `bounceVol` */
