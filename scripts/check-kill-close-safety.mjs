@@ -22,6 +22,7 @@ import { readFileSync, existsSync, mkdtempSync, writeFileSync, mkdirSync, rmSync
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { stripJsComments } from './lib/strip-comments.mjs';
 
 const PLAN = 'src/lib/risk/killClosePlan.ts';
 const RUN = 'src/lib/risk/killCloseRun.ts';
@@ -35,10 +36,34 @@ const MON = 'src/app/api/autotrade/exit-monitor/route.ts';
 const errors = [];
 const err = (m) => errors.push(m);
 const read = (f) => { try { return readFileSync(f, 'utf8'); } catch { return null; } };
-/** 주석을 벗긴다 — 검사기가 자기 설명 주석을 근거로 통과하면 안 된다 */
-const code = (s) => (s ?? '')
-  .replace(/\/\*[\s\S]*?\*\//g, '')
-  .split('\n').map(l => l.replace(/\/\/.*$/, '')).join('\n');
+/**
+ * 주석을 벗긴다 — 검사기가 자기 설명 주석을 근거로 통과하면 안 된다.
+ *
+ * 예전에는 **인용부호를 보지 않고** 글자만 지웠다 — 블록 주석을 통째로
+ * 지운 뒤 줄마다 `//` 뒤를 잘라냈다. 그래서 **문자열 안의 경계 글자가
+ * 주석으로 읽혔다.** `killSwitch.ts`는 거래소에 붙는 파일이라 URL
+ * 문자열이 자연스럽게 있고, 글롭·정규식 문자열도 들어올 수 있는 자리다.
+ *
+ * K-4는 `sw.includes('futuresCancelAll')`로 **금지**를 보는 규칙이다.
+ * 금지 규칙은 글자가 사라지면 **조용히 통과한다.** `ed00c1a4`에서 실제로
+ * 쟀다 (`scripts/test-kill-close-comment-scope.mjs`가 같은 것을 잰다):
+ *
+ *   · 거짓 초록 — 문자열 두 개가 각각 블록 경계 글자를 담고 있으면 그
+ *     사이에 든 **진짜** 계좌 전체 취소 호출이 통째로 지워져 rc=0이 됐다.
+ *     계좌 전체 취소는 같은 계좌의 **다른 전략이 걸어 둔 손절까지 지운다** —
+ *     저장소 `CLAUDE.md`의 첫 절대 규칙이다.
+ *   · 거짓 초록 — URL 문자열이 같은 줄에 있으면 그 뒤의 금지 호출이
+ *     절단으로 사라져 rc=0이 됐다.
+ *   · 거짓 빨강 — 같은 절단으로 **요구** 앵커 `cancelExact`가 사라져
+ *     "cancelExact를 쓰지 않습니다"가 떴다. 코드는 쓰고 있었다.
+ *
+ * 그래서 인용 상태를 따라가는 **정본 하나**(`scripts/lib/strip-comments.mjs`)를
+ * 쓴다. 판단을 검사기마다 복사해 두면 언젠가 한쪽만 고쳐지고, 그때부터
+ * 그 검사기는 조용히 아무것도 막지 않는다.
+ *
+ * 남는 것: 문자열 리터럴 **자체**는 여전히 코드로 읽힌다(별도 결함군).
+ */
+const code = (s) => stripJsComments(s ?? '');
 
 /** `fn(`의 인자 전체를 괄호를 세어 떼어 온다 */
 const callArgsOf = (src, fn) => {
