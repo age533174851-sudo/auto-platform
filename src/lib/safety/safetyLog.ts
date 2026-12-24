@@ -98,8 +98,11 @@ export interface SafetyStatus {
 export function summarizeSafetyEvents(
   rows: Array<{ kind: string; label?: string | null; status?: string | null; reason?: string | null; occurred_at?: any }> | null,
   kinds: Array<{ id: string; label: string }>,
+  opts: { truncated?: boolean } = {},
 ): SafetyStatus[] {
-  const known = Array.isArray(rows);
+  // **잘린 이력도 "읽었다"가 아니다.** 상한에 닿았으면 기간 앞쪽을 못 본
+  // 것이라, 0건은 「한 번도 없음」이 아니고 횟수는 하한일 뿐이다.
+  const known = Array.isArray(rows) && !opts.truncated;
   const byKind = new Map<string, SafetyStatus>();
 
   for (const k of kinds) {
@@ -170,25 +173,54 @@ export async function recordSafetyBlocks(
   }
 }
 
+/** 이력 조회 결과. `rows`가 null이면 못 읽은 것, `truncated`면 상한에 닿아 앞쪽을 못 본 것 */
+export interface SafetyEventsRead {
+  rows: Array<Record<string, any>> | null;
+  truncated: boolean;
+}
+
+/** 한 번에 읽는 이력 상한 */
+export const SAFETY_EVENTS_LIMIT = 500;
+
 /**
  * 최근 이력을 읽는다.
  *
- * **못 읽으면 null을 돌려준다.** 빈 배열로 바꾸면 화면이 "한 번도 발동한
+ * **못 읽으면 rows=null을 돌려준다.** 빈 배열로 바꾸면 화면이 "한 번도 발동한
  * 적 없음"으로 그리고, 그건 이 기능이 없애려던 바로 그 거짓말이다.
+ *
+ * **상한보다 한 줄 더 묻는다.** 최신순으로 상한까지만 읽으면, 상한에 닿았을
+ * 때 기간 앞쪽에만 발동한 안전장치가 「한 번도 발동 안 함」으로 보인다 —
+ * 막힌 주문이 많을수록(=안전장치가 가장 일할 때) 그렇게 된다. 한 줄이
+ * 더 오면 잘린 것이고, 그 사실을 `truncated`로 들고 나간다.
  */
 export async function readSafetyEvents(
-  sb: any, userId: string, sinceMs: number, limit = 500,
-): Promise<Array<Record<string, any>> | null> {
+  sb: any, userId: string, sinceMs: number, limit = SAFETY_EVENTS_LIMIT,
+): Promise<SafetyEventsRead> {
   try {
     const { data, error } = await (sb as any).from('safety_events')
       .select('kind, label, status, reason, market, symbol, occurred_at')
       .eq('user_id', userId)
       .gte('occurred_at', new Date(sinceMs).toISOString())
       .order('occurred_at', { ascending: false })
-      .limit(limit);
+      .limit(limit + 1);
     if (error) throw new Error(error.message);
-    return Array.isArray(data) ? data : [];
+    if (!Array.isArray(data)) return { rows: null, truncated: false };
+    return data.length > limit
+      ? { rows: data.slice(0, limit), truncated: true }
+      : { rows: data, truncated: false };
   } catch {
-    return null;
+    return { rows: null, truncated: false };
   }
+}
+
+/** 화면 맨 위 안내. 정상으로 다 읽었으면 null */
+export function safetyHistoryNote(read: SafetyEventsRead, limit = SAFETY_EVENTS_LIMIT): string | null {
+  if (!Array.isArray(read.rows)) {
+    return '발동 이력을 읽지 못했습니다 — 아래 숫자는 0이 아니라 확인 불가입니다. 마이그레이션 026을 적용했는지 확인하세요.';
+  }
+  if (read.truncated) {
+    return `최근 ${limit}건까지만 읽었습니다 — 그보다 앞선 기록은 보지 못해, `
+      + '「한 번도 발동 안 함」은 확인 불가이고 횟수는 최소값입니다.';
+  }
+  return null;
 }

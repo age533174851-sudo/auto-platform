@@ -126,7 +126,8 @@ export function SafetyLogPanel() {
               <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
                 <span style={{ color: C.text, fontSize: FS.small, fontWeight: 700 }}>{i.label || i.kind}</span>
                 <span style={{ ...NUM, fontSize: FS.micro, color: C.dim, whiteSpace: 'nowrap' }}>
-                  {ago(i.lastAtMs)} · {i.count}회
+                  {/* 잘린 이력이면 횟수는 최소값이다 */}
+                  {ago(i.lastAtMs)} · {i.count}회{data.truncated ? ' 이상' : ''}
                 </span>
               </div>
               {i.lastReason && (
@@ -157,7 +158,9 @@ export function SafetyLogPanel() {
         <div style={{ color: C.faint, fontSize: FS.micro, marginTop: 8, lineHeight: 1.6 }}>
           {data.known
             ? '아직 걸릴 일이 없었을 수도 있고, 연결이 끊겨 안 도는 것일 수도 있습니다. 소액 실거래로 한 번씩 발동시켜 보는 것이 유일한 확인 방법입니다.'
-            : '이력을 못 읽어서 전부 여기 있는 것입니다 — 발동 안 했다는 뜻이 아닙니다.'}
+            : data.truncated
+              ? '최근 기록이 많아 앞쪽을 보지 못했습니다 — 여기 있는 항목도 그 전에 발동했을 수 있습니다.'
+              : '이력을 못 읽어서 전부 여기 있는 것입니다 — 발동 안 했다는 뜻이 아닙니다.'}
         </div>
       </Section>
 

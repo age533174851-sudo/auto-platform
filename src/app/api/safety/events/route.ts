@@ -14,7 +14,9 @@
 // 이 라우트는 설정값 옆에 '마지막 발동'을 놓아 그 차이를 드러낸다.
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
-import { readSafetyEvents, summarizeSafetyEvents } from '@/lib/safety/safetyLog';
+import {
+  readSafetyEvents, summarizeSafetyEvents, safetyHistoryNote,
+} from '@/lib/safety/safetyLog';
 import { CHECK_SPECS } from '@/lib/engine/preTradeChecklist';
 
 export const dynamic = 'force-dynamic';
@@ -38,18 +40,19 @@ export async function GET(req: NextRequest) {
   // 읽힌다 — 실제로는 화면이 모르는 것뿐인데.
   const kinds = CHECK_SPECS.map(s => ({ id: String(s.id), label: String(s.label || s.id) }));
 
-  const rows = await readSafetyEvents(sb, uid, since);
-  const items = summarizeSafetyEvents(rows as any, kinds);
+  const read = await readSafetyEvents(sb, uid, since);
+  const rows = read.rows;
+  const items = summarizeSafetyEvents(rows as any, kinds, { truncated: read.truncated });
 
   return NextResponse.json({
     ok: true,
     days,
     // 못 읽었으면 그렇게 말한다. 빈 목록으로 그리면 "한 번도 발동한 적
     // 없음"이 되는데, 그건 이 기능이 없애려던 바로 그 거짓말이다.
-    known: Array.isArray(rows),
-    note: Array.isArray(rows)
-      ? null
-      : '발동 이력을 읽지 못했습니다 — 아래 숫자는 0이 아니라 확인 불가입니다. 마이그레이션 026을 적용했는지 확인하세요.',
+    // 상한에 닿아 잘렸으면 그것도 "다 읽었다"가 아니다.
+    known: Array.isArray(rows) && !read.truncated,
+    truncated: read.truncated,
+    note: safetyHistoryNote(read),
     items,
     // 최근 것 몇 개는 그대로 보여준다. 요약만 있으면 "무엇 때문에
     // 막혔는지"를 되짚을 수 없다.
