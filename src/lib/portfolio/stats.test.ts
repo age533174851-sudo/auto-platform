@@ -13,6 +13,7 @@ import {
   aggregateStrategies, sharpeOf, paperRowToTrade, MIN_DAYS_FOR_SHARPE, type ClosedTrade,
   paperClosedRowView, paperClosedSummary,
 } from './stats';
+import { readClosedPaperRows } from './closedTradesRead';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -250,5 +251,155 @@ export function runStatsTests() {
     eq(s.closedCount, 0);
     eq(s.totalPnl, 0);
     eq(s.winRate, null);
+  });
+  // ── 청산 기록 읽기: 서버 행 상한에 잘린 것을 전부로 적지 않는다 ──
+  //
+  // 배분 라우트는 `.order(asc).limit(5000)` 한 번으로 읽었다. Supabase는
+  // 한 응답을 1000행으로 자른다(`paperBotPerf.ts`가 이미 그 상한을 다룬다).
+  // 그러면 180일 안에 청산이 1000건을 넘는 순간 **가장 최근 거래부터**
+  // 조용히 빠지고, 배분표는 경고 없이 옛 성적으로 돈을 나눈다.
+  console.log('[통계 — 청산 기록 읽기]');
+
+  /** PostgREST처럼 한 응답을 `cap`행으로 자르는 가짜 */
+  const fakeSb = (all: any[], cap = 1000, failAt: number | null = null,
+    afterRead?: (call: number, all: any[]) => void) => {
+    let calls = 0;
+    const orders: Array<{ column: string; ascending: boolean }> = [];
+    const ranges: number[][] = [];
+    const sb: any = {
+      from(table: string) {
+        eq(table, 'paper_positions');
+        const f: Record<string, any> = {};
+        let gte: string | null = null;
+        let lo = 0, hi = Infinity;
+        const q: any = {
+          select: () => q,
+          eq: (k: string, v: any) => { f[k] = v; return q; },
+          gte: (_k: string, v: string) => { gte = v; return q; },
+          order: (column: string, options: { ascending: boolean }) => {
+            orders.push({ column, ascending: options.ascending }); return q;
+          },
+          limit: (n: number) => { hi = n - 1; return q; },
+          range: (a: number, b: number) => { lo = a; hi = b; ranges.push([a, b]); return q; },
+          then: (res: any, rej: any) => {
+            const n = calls++;
+            if (failAt != null && n === failAt) {
+              return Promise.resolve({ data: null, error: { message: 'boom' } }).then(res, rej);
+            }
+            const rows = all
+              .filter(r => r.user_id === f.user_id && r.paper_account_id === f.paper_account_id
+                && r.status === f.status && (gte == null || r.closed_at >= gte))
+              .sort((a, b) => (a.closed_at < b.closed_at ? -1 : a.closed_at > b.closed_at ? 1
+                : String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
+            const end = Math.min(hi + 1, rows.length, lo + cap);
+            const data = rows.slice(lo, end);
+            afterRead?.(n, all);
+            return Promise.resolve({ data, error: null }).then(res, rej);
+          },
+        };
+        return q;
+      },
+      get calls() { return calls; },
+      get orders() { return orders; },
+      get ranges() { return ranges; },
+    };
+    return sb;
+  };
+  const rowsOf = (n: number) => Array.from({ length: n }, (_, i) => ({
+    id: `p${String(i).padStart(6, '0')}`,
+    user_id: 'u1', paper_account_id: 'acc1', status: 'closed', strategy_id: 's',
+    realized_pnl: 1,
+    closed_at: new Date(NOW - (n - i) * 60_000).toISOString(),
+  }));
+  const Q = { userId: 'u1', accountId: 'acc1', sinceIso: new Date(NOW - 180 * DAY).toISOString() };
+
+  test('1000행 상한을 넘는 청산 기록도 **최근 거래까지** 전부 읽는다', async () => {
+    const all = rowsOf(2500);
+    const r = await readClosedPaperRows(fakeSb(all), Q);
+    assert(r.ok && r.rows != null, '읽기 실패');
+    const rows = r.rows as any[];
+    eq(rows.length, 2500, `상한에 잘렸다: ${rows.length}건`);
+    eq(rows[rows.length - 1].closed_at, all[all.length - 1].closed_at, '가장 최근 거래가 빠졌다');
+  });
+
+  test('서버 상한이 페이지보다 작아도(500) 끝으로 오인하지 않는다', async () => {
+    const r = await readClosedPaperRows(fakeSb(rowsOf(1700), 500), Q);
+    assert(r.ok, '읽기 실패');
+    eq(r.rows?.length, 1700);
+  });
+
+  test('딱 한 페이지(1000건)여도 하나도 빼지 않는다', async () => {
+    const r = await readClosedPaperRows(fakeSb(rowsOf(1000)), Q);
+    assert(r.ok, '읽기 실패');
+    eq(r.rows?.length, 1000);
+  });
+
+  test('중간 페이지가 실패하면 **앞 페이지만으로 ok를 주지 않는다**', async () => {
+    const r = await readClosedPaperRows(fakeSb(rowsOf(2500), 1000, 1), Q);
+    eq(r.ok, false, '부분 기록을 완전한 기록으로 돌려줬다');
+    eq(r.rows, null, '실패인데 앞 페이지를 쥐여 줬다');
+  });
+
+  test('상한(maxRows)을 넘으면 잘린 채 배분하지 않도록 ok:false + truncated', async () => {
+    const r = await readClosedPaperRows(fakeSb(rowsOf(2500)), { ...Q, maxRows: 2000 });
+    eq(r.ok, false);
+    eq(r.truncated, true);
+    eq(r.rows, null);
+  });
+
+  test('기록이 없으면 빈 목록 ok — 없음은 관측이다', async () => {
+    const r = await readClosedPaperRows(fakeSb([]), Q);
+    assert(r.ok);
+    eq(r.rows?.length, 0);
+  });
+
+  test('다른 계좌·열린 포지션은 섞지 않는다', async () => {
+    const all = [...rowsOf(3),
+      { ...rowsOf(1)[0], id: 'x1', paper_account_id: 'acc2' },
+      { ...rowsOf(1)[0], id: 'x2', status: 'open' }];
+    const r = await readClosedPaperRows(fakeSb(all), Q);
+    assert(r.ok);
+    eq(r.rows?.length, 3);
+  });
+
+  test('같은 청산 시각 앞에 행이 삽입돼 페이지가 겹치면 부분 기록을 반환하지 않는다', async () => {
+    const at = new Date(NOW).toISOString();
+    const all = ['b', 'c', 'd', 'e'].map(id => ({ ...rowsOf(1)[0], id, closed_at: at }));
+    const sb = fakeSb(all, 2, null, (n, records) => {
+      if (n === 0) records.unshift({ ...records[0], id: 'a', realized_pnl: 100 });
+    });
+    const r = await readClosedPaperRows(sb, { ...Q, pageSize: 2 });
+    eq(r.ok, false, '중복/누락이 생긴 조회를 완전한 기록으로 인정했다');
+    eq(r.rows, null, '중복 행을 제거한 앞 페이지만으로 계속 배분하지 않는다');
+    eq(r.truncated, false); assert(!!r.reason, '조회 실패 근거를 남긴다');
+    eq(sb.calls, 2, '이미 겹친 페이지 뒤로 더 읽지 않는다');
+    eq(JSON.stringify(sb.ranges), '[[0,1],[2,3]]');
+    eq(JSON.stringify(sb.orders), JSON.stringify(Array.from({ length: 2 }, () => [
+      { column: 'closed_at', ascending: true }, { column: 'id', ascending: true },
+    ]).flat()));
+  });
+
+  test('한 페이지 안의 중복 ID도 합산하지 않고 실패한다', async () => {
+    const row = rowsOf(1)[0];
+    const sb = fakeSb([row, { ...row }]);
+    const r = await readClosedPaperRows(sb, Q);
+    eq(r.ok, false); eq(r.rows, null); eq(sb.calls, 1);
+  });
+
+  test('행 ID를 못 읽으면 중복 여부를 확인했다고 보고하지 않는다', async () => {
+    for (const id of [null, undefined, '', ' ']) {
+      const sb = fakeSb([{ ...rowsOf(1)[0], id }]);
+      const r = await readClosedPaperRows(sb, Q);
+      eq(r.ok, false); eq(r.rows, null); eq(sb.calls, 1);
+    }
+  });
+
+  test('같은 청산 시각이라도 고유 ID 네 행은 모두 보존한다', async () => {
+    const all = ['b', 'c', 'd', 'e'].map(id => ({ ...rowsOf(1)[0], id, closed_at: new Date(NOW).toISOString() }));
+    const sb = fakeSb(all, 2);
+    const r = await readClosedPaperRows(sb, { ...Q, pageSize: 2 });
+    eq(r.ok, true); eq(r.rows?.map(row => row.id).join(','), 'b,c,d,e');
+    eq(r.rows?.reduce((sum, row) => sum + row.realized_pnl, 0), 4);
+    eq(sb.calls, 3);
   });
 }
