@@ -31,6 +31,8 @@ function loadRoute(rel) {
         NextResponse: { json: (body, init) => ({ __json: body, status: init?.status ?? 200 }) },
       };
     }
+    // 숫자 판정 정본. 라우트가 정본을 부르므로 시험도 같은 파일을 컴파일해 쓴다.
+    if (id === '@/lib/engine/closeEvidence') return loadRoute('src/lib/engine/closeEvidence.ts');
     throw new Error('unexpected require: ' + id);
   };
   new Function('require', 'module', 'exports', '__filename', '__dirname', js)(
