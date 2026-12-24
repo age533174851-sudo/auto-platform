@@ -1,5 +1,7 @@
 import { test, eq, assert } from '../../test/harness';
-import { blockEventsFrom, summarizeSafetyEvents } from './safetyLog';
+import {
+  blockEventsFrom, summarizeSafetyEvents, readSafetyEvents, safetyHistoryNote,
+} from './safetyLog';
 
 export function runSafetyLogTests() {
   console.log('[안전장치 발동 기록 — 한 번도 안 걸린 것과 못 읽은 것은 다르다]');
@@ -101,5 +103,67 @@ export function runSafetyLogTests() {
       { kind: 'OLD_CHECK', status: 'fail', occurred_at: '2026-06-01T00:00:00Z' },
     ], KINDS);
     assert(s.some(x => x.kind === 'OLD_CHECK'), '옛 항목이 사라졌다');
+  });
+  // ── 상한에 걸려 잘린 이력 ───────────────────────────────
+  //
+  // 이력은 최신순으로 상한(기본 500건)까지만 읽는다. 상한에 닿으면 기간 앞쪽은
+  // 보지 못한 것이다 — 그때 0건인 항목을 「한 번도 발동 안 함」으로, 횟수를
+  // 「N회」로 적으면 이 화면이 없애려던 거짓말을 다시 하는 것이 된다.
+
+  /** select…limit 체인을 흉내 낸다. 요청한 limit 만큼만 돌려준다 */
+  const fakeSb = (total: number, seen: { limit?: number }) => ({
+    from: () => {
+      const q: any = {
+        select: () => q, eq: () => q, gte: () => q, order: () => q,
+        limit: (n: number) => {
+          seen.limit = n;
+          const data = Array.from({ length: Math.min(n, total) }, (_, i) => ({
+            kind: 'AI_VETO', status: 'fail', occurred_at: new Date(2026, 5, 1, 0, i).toISOString(),
+          }));
+          return Promise.resolve({ data, error: null });
+        },
+      };
+      return q;
+    },
+  });
+
+  test('상한보다 많으면 잘렸다고 적고, 상한까지만 돌려준다', async () => {
+    const seen: { limit?: number } = {};
+    const r = await readSafetyEvents(fakeSb(1000, seen), 'u', 0, 500);
+    eq(r.truncated, true);
+    eq(r.rows!.length, 500);
+    assert((seen.limit ?? 0) > 500, '상한을 넘는 한 줄을 더 물어야 잘림을 안다');
+  });
+
+  test('딱 상한만큼 있으면 잘린 것이 아니다', async () => {
+    const r = await readSafetyEvents(fakeSb(500, {}), 'u', 0, 500);
+    eq(r.truncated, false);
+    eq(r.rows!.length, 500);
+  });
+
+  test('조회 실패는 rows=null — 잘림과 구분한다', async () => {
+    const bad = { from: () => { throw new Error('boom'); } };
+    const r = await readSafetyEvents(bad, 'u', 0, 500);
+    eq(r.rows, null);
+    eq(r.truncated, false);
+  });
+
+  test('잘린 이력에서 0건인 항목은 「한 번도 없음」이 아니다', () => {
+    const s = summarizeSafetyEvents([
+      { kind: 'AI_VETO', status: 'fail', occurred_at: '2026-06-01T00:00:00Z' },
+    ], KINDS, { truncated: true });
+    const d = s.find(x => x.kind === 'DAILY_LOSS_LIMIT')!;
+    eq(d.count, 0);
+    eq(d.known, false);
+    // 발동한 항목도 횟수는 하한일 뿐이다
+    eq(s.find(x => x.kind === 'AI_VETO')!.known, false);
+  });
+
+  test('잘림·못 읽음·정상의 안내가 각각 다르다', () => {
+    eq(safetyHistoryNote({ rows: [], truncated: false }, 500), null);
+    const cut = safetyHistoryNote({ rows: [], truncated: true }, 500)!;
+    assert(/500/.test(cut), '몇 건까지 읽었는지 적어야 한다');
+    const none = safetyHistoryNote({ rows: null, truncated: false }, 500)!;
+    assert(none !== cut, '못 읽음과 잘림은 다른 사실이다');
   });
 }
