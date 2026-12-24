@@ -128,31 +128,24 @@ function AnalyticsPage({prices,currency}:{prices:Asset[];currency:string}) {
 
       {tab==='sync'&&(
         <div>
-          <Card style={{padding:'14px 16px',marginBottom:12,border:`1px solid ${A(T.grn,'30')}`}}>
-            <div style={{color:T.grn,fontWeight:700,marginBottom:10}}>☁️ 클라우드 동기화</div>
-            {[
-              {l:'포트폴리오',v:'동기화됨',t:'방금',c:T.grn},
-              {l:'매매 기록',v:'동기화됨',t:'2분 전',c:T.grn},
-              {l:'설정',v:'동기화됨',t:'5분 전',c:T.grn},
-              {l:'왓치리스트',v:'미동기화',t:'-',c:T.ylw},
-            ].map((s,i)=>(
-              <div key={i} style={{display:'flex',justifyContent:'space-between',padding:'8px 0',borderBottom:i<3?`1px solid ${T.border}`:'none'}}>
-                <span style={{color:T.txt,fontSize:12}}>{s.l}</span>
-                <div style={{display:'flex',gap:6,alignItems:'center'}}><span style={{color:T.muted,fontSize:10}}>{s.t}</span><Bdg c={s.c} ch={s.v} sm/></div>
-              </div>
-            ))}
-            <button type="button"
-              onClick={() => notifyInfo('전체 동기화는 거래소 연결 페이지에서 진행됩니다')}
-              style={{width:'100%',marginTop:12,padding:'12px',minHeight:44,background:T.acg,color:T.acl,border:`1px solid ${A(T.acl,'40')}`,borderRadius:10,fontWeight:700,fontSize:12,cursor:'pointer'}}>전체 동기화</button>
+          {/* 여기 있던 항목별 동기화 상태·시각과 연결 기기 두 대는 전부 소스
+              리터럴이었다. 동기화 상태를 읽는 경로는 이 저장소에 없다 —
+              확인하지 않은 동기화 완료 표시는 증거 없는 PASS 다. 실제 기기
+              목록은 설정의 로그인 기록(`/api/auth/session-log`)이 정본이다. */}
+          <Card style={{padding:'14px 16px',marginBottom:12}}>
+            <div style={{color:T.txt,fontWeight:700,marginBottom:6}}>☁️ 클라우드 동기화</div>
+            <div style={{color:'#F59E0B',fontSize:11,fontWeight:700,lineHeight:1.5}}>
+              동기화 상태를 확인하는 기능이 아직 없습니다 — 「동기화됨」으로 적지 않습니다.
+            </div>
+            <div style={{color:T.muted,fontSize:10,marginTop:4,lineHeight:1.5}}>
+              이 탭은 포트폴리오·매매 기록·설정·관심종목이 서버와 맞는지 확인하지 않습니다.
+            </div>
           </Card>
           <Card style={{padding:'14px 16px',marginBottom:12}}>
-            <div style={{color:T.txt,fontWeight:700,marginBottom:10}}>📱 연결 기기</div>
-            {['iPhone 15 Pro · 현재 기기','MacBook Pro · 2시간 전'].map((d,i)=>(
-              <div key={i} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'9px 0',borderBottom:i<1?`1px solid ${T.border}`:'none'}}>
-                <span style={{color:T.txt,fontSize:12}}>{d}</span>
-                {i===0?<Bdg c={T.grn} ch="현재" sm/>:<button type="button" onClick={async () => { if ((await confirmDialog(`"${d}" 세션을 해제하시겠습니까?`, { danger: true }))) notifyInfo('설정 → 보안 → 로그인 기록에서 실제 세션 종료 가능'); }} style={{background:A(T.red,'15'),color:T.red,border:'none',borderRadius:6,padding:'5px 10px',minHeight:30,fontSize:10,cursor:'pointer'}}>해제</button>}
-              </div>
-            ))}
+            <div style={{color:T.txt,fontWeight:700,marginBottom:6}}>📱 연결 기기</div>
+            <div style={{color:T.muted,fontSize:11,lineHeight:1.5}}>
+              로그인한 기기와 세션 종료는 설정 → 보안 → 로그인 기록에서 확인합니다.
+            </div>
           </Card>
         </div>
       )}

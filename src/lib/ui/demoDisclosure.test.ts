@@ -168,4 +168,27 @@ export function runDemoDisclosureTests() {
     assert(undisclosed.length === 0,
       `데모 입력으로 도는데 데모라고 말하지 않는 화면: ${undisclosed.map(v => v.path).join(', ')}`);
   });
+
+  // ── 고지는 파일 단위인데 화면은 탭 단위다 ──
+  //
+  // `AnalyticsPage` 의 「☁️ 클라우드 동기화」 탭은 「포트폴리오 동기화됨 ·
+  // 방금」 「매매 기록 동기화됨 · 2분 전」 「연결 기기 iPhone 15 Pro · 현재
+  // 기기」 를 소스 리터럴로 적고 있었다. 동기화 상태를 읽는 경로는 이
+  // 저장소에 없다. 위 규칙은 **파일 어디엔가** 「데모」 가 있으면 통과라서,
+  // 고급 분석 탭의 고지가 이 탭까지 덮은 것으로 셌다 — 사용자는 이 탭을
+  // 열면 고지를 보지 못한다. 확인하지 않은 「동기화됨」 은 실제 증거 없는
+  // PASS 다(CLAUDE.md).
+  test('★ 분석 화면의 동기화 탭이 확인하지 않은 「동기화됨」·지어낸 기기를 적지 않는다', () => {
+    const p = 'src/components/pages/AnalyticsPage.tsx';
+    const src = existsSync(p) ? readFileSync(p, 'utf8') : null;
+    assert(src != null, `읽지 못했습니다 (통과로 적지 않습니다): ${p}`);
+    const visible = stripLineComments(src!);
+    const start = visible.indexOf("tab==='sync'&&(");
+    const end = visible.indexOf("tab==='export'&&(");
+    assert(start >= 0 && end > start, '동기화 탭 구역을 찾지 못했습니다 (통과로 적지 않습니다)');
+    const block = visible.slice(start, end);
+    for (const fabricated of ["'동기화됨'", "'미동기화'", "'방금'", "'2분 전'", 'iPhone 15 Pro', 'MacBook Pro']) {
+      assert(!block.includes(fabricated), `동기화 탭이 확인하지 않은 값을 적습니다: ${fabricated}`);
+    }
+  });
 }
