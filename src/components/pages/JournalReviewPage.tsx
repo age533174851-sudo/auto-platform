@@ -6,6 +6,7 @@ import TradeRetrospect from '@/components/TradeRetrospect';
 import { Card } from './SharedUI';
 import { formatKRW, safePercent } from '@/lib/format';
 import { formatRelativeTime } from '@/lib/format';
+import { pickJournalExtremes } from '@/lib/ui/journalExtremes';
 
 // Reads trades from same store HistoryPage uses + PnL calculator history
 const HISTORY_KEY = 'tg_history_v2';
@@ -109,11 +110,9 @@ function calcMetrics(trades: TradeEntry[]): ReviewMetrics {
   const winRate = safe.length  > 0 ? (wins.length / safe.length) * 100 : 0;
   const profitFactor = totalLoss > 0 ? totalProfit / totalLoss : (totalProfit > 0 ? 999 : 0);
 
-  let best: TradeEntry | undefined, worst: TradeEntry | undefined;
-  safe.forEach(t => {
-    if (!best  || t.netPnL > best.netPnL)  best  = t;
-    if (!worst || t.netPnL < worst.netPnL) worst = t;
-  });
+  // 수익 거래 중에서만 최고, 손실 거래 중에서만 최악을 고른다 — 전부 손실인
+  // 일지가 「최고 수익 +-₩5,000」을 그리지 않게 (`journalExtremes.ts`).
+  const { best, worst } = pickJournalExtremes(safe);
 
   return {
     totalTrades:  safe.length,
