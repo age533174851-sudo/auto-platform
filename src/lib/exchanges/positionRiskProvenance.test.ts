@@ -10,6 +10,7 @@
 // 이건 이름 문제가 아니라 데이터 오염이다. 여기서 경계를 못으로 박는다.
 import { test, assert, eq } from '../../test/harness';
 import { readPositionRiskWithProvenance } from './positionRiskRead';
+import { leverageVerdict } from './futuresExec';
 
 const ROW = {
   symbol: 'BTCUSDT', positionAmt: '0.2', marginType: 'isolated', leverage: '100',
@@ -341,6 +342,87 @@ export function runPositionRiskProvenanceTests() {
     const r = await readPositionRiskWithProvenance('BTCUSDT',
       async (path) => path.includes('account') ? ACCT : rows, clock());
     eq(r.risk, null, '헤지 모드 SHORT 수량이 깨졌는데 LONG 0으로 청산 완료를 확정했다');
+  });
+
+  // ── 앞부분만 숫자인 값을 관측으로 받지 않는다 ──
+  //
+  //   배율은 `parseInt`, 청산가·진입가·마크가는 `parseFloat`이었다. 둘 다
+  //   **앞부분만 숫자여도 값을 준다** — `parseInt('100abc')`는 100이다.
+  //   그 값이 `futuresApplyLeverage`의 되읽기(`leverageVerdict`의 observed)로
+  //   가서 깨진 본문이 Exact100X의 「배율 100배 확인(되읽음)」이 됐다.
+  //   수량은 `Number`였지만 10진수 검사가 없어 `'0x10'`이 16이 됐다 —
+  //   `binanceFutures.qtyEvidence`가 "같은 규칙"이라고 적어 두고 막은 바로 그 값이다.
+  test('★ 깨진 배율 본문을 「100배 확인」으로 읽지 않는다 (v2 줄)', async () => {
+    for (const bad of ['100abc', '100.5', '0x64', '100,0', '1e2x']) {
+      const r = await readPositionRiskWithProvenance('BTCUSDT',
+        async () => [{ ...ROW, leverage: bad }], clock());
+      assert(r.risk?.leverage !== 100, `배율 ${JSON.stringify(bad)}을 100배로 읽었다`);
+      const v = leverageVerdict(100, 100, r.risk?.leverage ?? null);
+      assert(v.ok !== true, `배율 ${JSON.stringify(bad)}이 Exact100X 되읽기를 통과했다 (${v.code})`);
+    }
+  });
+
+  test('★ 깨진 배율 본문을 「100배 확인」으로 읽지 않는다 (v3 + 계정 조회)', async () => {
+    for (const bad of ['100abc', '100.9', '0x64']) {
+      const r = await readPositionRiskWithProvenance('BTCUSDT',
+        async (path) => {
+          if (path === '/fapi/v2/positionRisk') throw new Error('v2 down');
+          if (path === '/fapi/v3/positionRisk') return [ROW3];
+          return { positions: [{ symbol: 'BTCUSDT', isolated: true, leverage: bad }] };
+        }, clock());
+      eq(r.provenance.positionRiskSource, 'V3');
+      assert(r.risk?.leverage !== 100, `계정 배율 ${JSON.stringify(bad)}을 100배로 읽었다`);
+    }
+  });
+
+  test('★ 정상 배율은 그대로 읽는다 — 문자열·숫자·v3 계정', async () => {
+    for (const ok of ['100', ' 100 ', 100]) {
+      const r = await readPositionRiskWithProvenance('BTCUSDT',
+        async () => [{ ...ROW, leverage: ok }], clock());
+      eq(r.risk?.leverage, 100);
+      eq(leverageVerdict(100, 100, r.risk?.leverage).code, 'MATCH');
+    }
+    const r3 = await readPositionRiskWithProvenance('BTCUSDT',
+      async (path) => {
+        if (path === '/fapi/v2/positionRisk') throw new Error('v2 down');
+        if (path === '/fapi/v3/positionRisk') return [ROW3];
+        return ACCT;
+      }, clock());
+    eq(r3.risk?.leverage, 100);
+    // 0은 Gate식 교차·미수신이다 — 값이 아니다
+    const z = await readPositionRiskWithProvenance('BTCUSDT',
+      async () => [{ ...ROW, leverage: '0' }], clock());
+    eq(z.risk?.leverage, null);
+  });
+
+  test('★ 10진수가 아닌 수량(0x10 → 16)을 포지션 수량으로 받지 않는다', async () => {
+    for (const bad of ['0x10', '0b1', '0o7', 'Infinity']) {
+      const r = await readPositionRiskWithProvenance('BTCUSDT',
+        async (path) => path.includes('account') ? ACCT : [{ ...ROW, positionAmt: bad }], clock());
+      eq(r.risk, null, `수량 ${JSON.stringify(bad)}을 ${r.risk?.positionAmt}로 읽었다`);
+    }
+    // 지수 표기는 실제로 쓰인다 — 막지 않는다
+    const e = await readPositionRiskWithProvenance('BTCUSDT',
+      async () => [{ ...ROW, positionAmt: '-1e-3' }], clock());
+    eq(e.risk?.positionAmt, -0.001);
+  });
+
+  test('★ 앞부분만 숫자인 청산가·진입가·마크가를 관측으로 적지 않는다', async () => {
+    const r = await readPositionRiskWithProvenance('BTCUSDT',
+      async () => [{ ...ROW, liquidationPrice: '49700junk', entryPrice: '50000x',
+        markPrice: '0x10' }], clock());
+    eq(r.risk?.liquidationPrice, null, '깨진 청산가를 숫자로 읽었다');
+    eq(r.risk?.entryPrice, null, '깨진 진입가를 숫자로 읽었다');
+    eq(r.risk?.markPrice, null, '깨진 마크가를 숫자로 읽었다');
+    const neg = await readPositionRiskWithProvenance('BTCUSDT',
+      async () => [{ ...ROW, entryPrice: '-50000', markPrice: '-1' }], clock());
+    eq(neg.risk?.entryPrice, null, '음수 진입가를 가격으로 읽었다');
+    eq(neg.risk?.markPrice, null, '음수 마크가를 가격으로 읽었다');
+    // 정상 값은 그대로다
+    const ok = await readPositionRiskWithProvenance('BTCUSDT', async () => [ROW], clock());
+    eq(ok.risk?.liquidationPrice, 49_700);
+    eq(ok.risk?.entryPrice, 50_000);
+    eq(ok.risk?.markPrice, 50_010);
   });
 
 }
