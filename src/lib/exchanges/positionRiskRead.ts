@@ -22,6 +22,7 @@
 //   · 거래소가 준 `updateTime` (문서는 그냥 "update time"이라고만 한다)
 
 import { monotonicNowMs, monotonicSpanMs } from '../system/monotonicClock';
+import { positionAmountOrNull } from '../engine/closeEvidence';
 
 export interface SymbolPositionRisk {
   symbol: string;
@@ -159,29 +160,37 @@ export async function readPositionRiskWithProvenance(
    *   그건 우리가 이해한 본문이 아니다. 앞부분만 맞는 쓰레기를
    *   수량으로 인정하지 않는다.
    */
-  const positionAmtOrNull = (raw: unknown): number | null => {
-    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
-    if (typeof raw !== 'string') return null;
-    const t = raw.trim();
-    if (t === '') return null;
-    const n = Number(t);
-    return Number.isFinite(n) ? n : null;
+  //
+  //   ★ **10진수로 적힌 값만 받는다.** `Number('0x10')`은 16이다. 예전에는
+  //     여기만 10진수 검사가 없어 `binanceFutures.qtyEvidence`("같은 규칙"이라고
+  //     적혀 있다)와 답이 갈렸다. 판정은 정본 `positionAmountOrNull` 한 곳이다.
+  const positionAmtOrNull = positionAmountOrNull;
+  /**
+   * **양수 관측값만 받는다 — 배율·청산가·진입가·마크가.**
+   *
+   *   예전에는 배율이 `parseInt`, 가격이 `parseFloat`이었다. 둘 다 앞부분만
+   *   숫자여도 값을 준다 — `parseInt('100abc')`·`parseInt('100.9')`는 **100**이다.
+   *   그 배율이 `futuresApplyLeverage`의 되읽기 값으로 가서, 깨진 본문이
+   *   Exact100X의 「배율 100배 확인(되읽음)」이 됐다. 0·음수는 값이 아니라
+   *   '못 받았음'이다.
+   */
+  const positiveOrNull = (raw: unknown): number | null => {
+    const n = positionAmountOrNull(raw);
+    return n != null && n > 0 ? n : null;
   };
 
   const shape = (row: any, extra?: { marginType?: string; leverage?: number | null }) => {
-    const liq = parseFloat(row.liquidationPrice ?? '0');
-    const lev = extra?.leverage != null ? extra.leverage : parseInt(row.leverage ?? '0', 10);
     const amt = positionAmtOrNull(row.positionAmt);
     if (amt === null) return null;
     return {
       symbol: String(row.symbol ?? sym),
       positionAmt: amt,
       marginType: String(extra?.marginType ?? row.marginType ?? '').toLowerCase(),
-      // 0은 값이 아니라 '못 받았음'이다
-      leverage: Number.isFinite(lev as any) && Number(lev) > 0 ? Number(lev) : null,
-      liquidationPrice: Number.isFinite(liq) && liq > 0 ? liq : null,
-      entryPrice: parseFloat(row.entryPrice ?? '0') || null,
-      markPrice: parseFloat(row.markPrice ?? '0') || null,
+      // 0은 값이 아니라 '못 받았음'이다. v3는 계정 조회가 채운 값을 쓴다
+      leverage: extra?.leverage != null ? extra.leverage : positiveOrNull(row.leverage),
+      liquidationPrice: positiveOrNull(row.liquidationPrice),
+      entryPrice: positiveOrNull(row.entryPrice),
+      markPrice: positiveOrNull(row.markPrice),
       // 버리지 않고 보존하되 **마크가 시각이 아니다**(위 주석).
       positionUpdateTimeMs: (() => {
         const u = Number(row.updateTime);
@@ -305,8 +314,7 @@ export async function readPositionRiskWithProvenance(
       if (p) {
         // v3 계정은 isolated 여부를 boolean으로 준다
         marginType = p.isolated === true ? 'isolated' : p.isolated === false ? 'cross' : undefined;
-        const l = parseInt(p.leverage ?? '0', 10);
-        leverage = Number.isFinite(l) && l > 0 ? l : null;
+        leverage = positiveOrNull(p.leverage);
       }
     } catch { /* marginType은 빈 값 → 검사가 '확인 못 함'으로 잡는다 */ }
 
