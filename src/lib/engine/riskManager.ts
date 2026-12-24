@@ -12,6 +12,7 @@ import type { ExpansionResult } from '../strategies/expansionMode';
 export type RejectCode =
   | 'DAILY_LOSS_LIMIT'
   | 'DAILY_PNL_UNKNOWN'
+  | 'OPEN_RISK_UNKNOWN'
   | 'TOTAL_RISK_LIMIT'
   | 'INVALID_STOP'
   | 'LIQUIDATION_BEFORE_STOP'
@@ -50,6 +51,14 @@ export interface RiskConfig {
    * 자기 dailyPnl을 자기가 알고 넘기므로 검사 대상이 아니다.
    */
   dailyPnlKnown?: boolean;
+  /**
+   * currentOpenRisk(지금 걸려 있는 위험 합계)를 **실제로 확인했는가.**
+   *
+   * false면 그 숫자는 의미가 없다. 0은 「걸린 위험이 없다」로 읽혀 전체
+   * 동시 위험 상한을 언제나 통과시키는데, 조회에 실패해도 0이었다.
+   * dailyPnlKnown과 같은 이유로 갈라 둔다. 안 넘기면(undefined) 예전처럼.
+   */
+  openRiskKnown?: boolean;
   /** 사용자·거래소가 허용하는 절대 상한. 실제 적용 상한은 아래 expansion과 함께 결정된다. */
   maxLeverage: number;
   riskPerTradePct?: number;
@@ -219,6 +228,12 @@ export function planPosition(signal: StandardSignal, cfg: RiskConfig, currentOpe
   notes.push(`${bucketRisk.label} 전략 · 거래당 위험 ${riskPct.toFixed(2)}% ($${riskAmount.toFixed(2)})`);
 
   // ── 2) 전체 동시 위험 상한 ──
+  if (cfg.openRiskKnown === false) {
+    return reject('OPEN_RISK_UNKNOWN',
+      '지금 걸려 있는 위험(열린 계획)을 확인하지 못해 전체 위험 한도를 평가할 수 없습니다 — '
+      + '한도를 모르는 채로는 신규 진입하지 않습니다',
+      signal.symbol, side, notes, { riskAmount });
+  }
   const maxAccountRisk = cfg.accountEquity * ((cfg.maxAccountRiskPct ?? 5) / 100);
   if (currentOpenRisk + riskAmount > maxAccountRisk) {
     return reject('TOTAL_RISK_LIMIT',

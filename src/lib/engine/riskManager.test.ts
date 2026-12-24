@@ -221,6 +221,26 @@ export function runRiskManagerTests() {
     assert(p.rejectCode !== 'DAILY_PNL_UNKNOWN', 'undefined를 false로 읽었다');
   });
 
+  // ── **못 읽은 열린 위험을 「$0」으로 세지 않는다** ──
+  //
+  // currentOpenRisk 0은 전체 동시 위험 상한을 통과시킨다. 조회에
+  // 실패해도 0이었다 — 그러면 이 상한은 있는 척만 한다.
+  test('열린 위험을 확인하지 못했으면 진입하지 않는다', () => {
+    const p = planPosition(signal(), cfg({ dailyPnlKnown: true, openRiskKnown: false }), 0);
+    eq(p.approved, false, '열린 위험을 모르는 채로 통과했다');
+    eq(p.rejectCode, 'OPEN_RISK_UNKNOWN');
+  });
+
+  test('확인했고 열린 위험 0이면 통과한다', () => {
+    const p = planPosition(signal(), cfg({ dailyPnlKnown: true, openRiskKnown: true }), 0);
+    assert(p.rejectCode !== 'OPEN_RISK_UNKNOWN', '확인한 0을 막았다');
+  });
+
+  test('openRiskKnown을 안 넘기면 예전대로 — 백테스트 호출자를 막지 않는다', () => {
+    const p = planPosition(signal(), cfg({}), 0);
+    assert(p.rejectCode !== 'OPEN_RISK_UNKNOWN', 'undefined를 false로 읽었다');
+  });
+
   // 모르는 것이 한도 도달보다 먼저다. 못 읽은 상태에서 dailyPnl 숫자를
   // 근거로 어떤 판정도 내리지 않는다.
   test('모를 때는 손익 숫자로 판정하지 않는다', () => {
