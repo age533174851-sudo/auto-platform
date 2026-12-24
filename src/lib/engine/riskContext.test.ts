@@ -313,4 +313,76 @@ export function runRiskContextTests() {
     assert(!ctx.warnings.some(w => w.includes('가정값')),
       '모의 자산을 정확히 읽었는데 가정값이라고 적었다: ' + ctx.warnings.join(' / '));
   });
+
+  // ── **열린 위험을 못 읽은 것은 「열린 위험 $0」이 아니다** ──
+  //
+  // `position_plans` 조회가 `{ data: null, error }`를 돌려주면(표·권한·
+  // 연결 장애) 예전에는 error를 보지 않고 currentOpenRisk 0으로 넘어갔다.
+  // 0은 「지금 걸려 있는 위험이 없다」로 읽혀 전체 동시 위험 상한
+  // (TOTAL_RISK_LIMIT)이 언제나 통과한다 — 경고도 없이.
+  const openRiskSb = (plans: { data?: any; error?: any; throws?: boolean }) => {
+    const result = (table: string) => {
+      if (table === 'position_plans') {
+        if (plans.throws) throw new Error('network down');
+        return { data: plans.data ?? null, error: plans.error ?? null };
+      }
+      if (table === 'daily_slot_uses') return { data: [], error: null };
+      return { data: null, error: null };
+    };
+    const chain = (table: string): any => {
+      const q: any = new Proxy({}, {
+        get(_t, k) {
+          if (k === 'then') {
+            return (res: any, rej: any) => {
+              try { res(result(table)); } catch (e) { rej(e); }
+            };
+          }
+          if (k === 'maybeSingle' || k === 'single') return async () => result(table);
+          return () => q;
+        },
+      });
+      return q;
+    };
+    return { from: (t: string) => chain(t) };
+  };
+
+  test('열린 위험 조회가 error면 openRiskKnown=false이고 이유를 남긴다', async () => {
+    const ctx = await buildRiskContext(
+      openRiskSb({ error: { message: 'permission denied' } }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, false, '못 읽은 열린 위험을 확인했다고 했다');
+    assert(ctx.warnings.some(w => w.includes('열린 위험')),
+      '조용히 0으로 넘어갔다: ' + ctx.warnings.join(' / '));
+  });
+
+  test('열린 위험 조회가 던지면 openRiskKnown=false다', async () => {
+    const ctx = await buildRiskContext(openRiskSb({ throws: true }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, false);
+  });
+
+  test('열린 위험 응답이 배열이 아니면 openRiskKnown=false다', async () => {
+    const ctx = await buildRiskContext(openRiskSb({ data: { oops: 1 } }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, false);
+  });
+
+  test('위험액을 못 읽은 줄이 있으면 그 줄을 0으로 세지 않는다', async () => {
+    for (const bad of [null, 'abc', -5, 'Infinity']) {
+      const ctx = await buildRiskContext(
+        openRiskSb({ data: [{ risk_amount: 100 }, { risk_amount: bad }] }) as any, { userId: 'u1' });
+      eq(ctx.config.openRiskKnown, false, `risk_amount=${String(bad)}을 0으로 셌다`);
+    }
+  });
+
+  test('정상으로 읽으면 합산하고 openRiskKnown=true — 문자열 NUMERIC 포함', async () => {
+    const ctx = await buildRiskContext(
+      openRiskSb({ data: [{ risk_amount: 100 }, { risk_amount: '250.5' }, { risk_amount: 0 }] }) as any,
+      { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, true);
+    eq(ctx.currentOpenRisk, 350.5);
+  });
+
+  test('확인한 빈 목록은 0이고 openRiskKnown=true다', async () => {
+    const ctx = await buildRiskContext(openRiskSb({ data: [] }) as any, { userId: 'u1' });
+    eq(ctx.config.openRiskKnown, true);
+    eq(ctx.currentOpenRisk, 0);
+  });
 }
