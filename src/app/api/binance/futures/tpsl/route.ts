@@ -195,6 +195,11 @@ export async function POST(req: NextRequest) {
   const exitSide: 'BUY' | 'SELL' = pos.side === 'LONG' ? 'SELL' : 'BUY';
   const out: { tp?: any; sl?: any; trail?: any } = {};
   let cancelled: any = null;
+  // 거래소로 **실제로 보내는** 값. 바이낸스 갈래가 단위에 맞춰 바꾼다.
+  let tpSend: number | null = tpNum;
+  let slSend: number | null = slNum;
+  let actSend: number | null = actNum;
+  let qtySend: number | null = portion.qty;
 
   if (creds.exchange === 'gate') {
     // ── Gate ──
@@ -292,6 +297,52 @@ export async function POST(req: NextRequest) {
     if (slNum != null) out.sl = await place(slNum, 'SL');
   } else {
     const bf = await import('@/lib/exchanges/binanceFutures');
+
+    // ── 거래소 단위에 맞춘다 — **기존 보호를 지우기 전에** ──
+    //
+    //   Gate 갈래는 `gateStopSpec`이, `futuresExec.placeTpsl`은
+    //   `roundTrigger`가 호가에 맞추는데 **이 갈래만 받은 수를 그대로
+    //   보냈다.** 손절 49000.07(tick 0.1)·부분 수량 0.0035(step 0.001)는
+    //   거래소가 -4014/-1111로 거절한다 — 그리고 그 거절은 아래
+    //   `cancelOpenTPSL`이 옛 손절을 지운 **뒤에** 온다.
+    //
+    //   그래서 맞추는 일과 "맞출 수 없으면 멈추는 일"을 취소보다 앞에 둔다.
+    //   규격을 못 읽으면 값을 지어내지 않고 그대로 보낸다 — `futuresExec`와
+    //   같은 계약이고, 보호 자체를 막지 않는다(`quantizeOrder` reduceOnly).
+    const { roundTrigger } = await import('@/lib/engine/fillBasedExit');
+    const { quantizeOrder } = await import('@/lib/exchanges/quantize');
+    let filters: Awaited<ReturnType<typeof bf.getSymbolFilters>> = null;
+    try { filters = await bf.getSymbolFilters(want, creds.testnet!); } catch { filters = null; }
+    const tick = filters?.tickSize != null && filters.tickSize > 0 ? filters.tickSize : null;
+    const side = pos.side as 'LONG' | 'SHORT';
+
+    // 손절·익절은 진입에서 멀어지는 쪽. 트레일링 발동가는 이익 쪽에 있어야
+    // 하므로 익절과 같은 방향으로 맞춘다.
+    const align = (p: number | null, kind: 'STOP' | 'TAKE_PROFIT') =>
+      p == null ? null : roundTrigger(p, side, kind, tick);
+    const tpR = align(tpNum, 'TAKE_PROFIT');
+    const slR = align(slNum, 'STOP');
+    const actR = align(actNum, 'TAKE_PROFIT');
+    for (const [r, label] of [[tpR, '익절가'], [slR, '손절가'], [actR, '발동가']] as const) {
+      if (r && r.price == null) return reject(`${label}를 호가 단위에 맞추지 못했습니다 — ${r.note}`, 'tick_align_failed');
+    }
+    tpSend = tpR?.price ?? null;
+    slSend = slR?.price ?? null;
+    actSend = actR?.price ?? null;
+    // 맞춘 값으로 **다시** 판정한다 — 내림한 손절이 청산가에 닿을 수 있다.
+    if (tpSend != null) { const v = checkTakeProfit(tpSend, ref, side); if (!v.ok) return reject(v.reason); }
+    if (slSend != null) { const v = checkStopLoss(slSend, ref, side, liq); if (!v.ok) return reject(v.reason); }
+    if (trailing) { const v = checkTrailing(cbNum as number, actSend, ref, side); if (!v.ok) return reject(v.reason); }
+
+    if (portion.qty != null) {
+      const q = quantizeOrder(portion.qty, null, filters, { orderType: 'MARKET', reduceOnly: true });
+      if (!q.ok || q.quantity == null) {
+        return reject(`부분 수량 ${portion.qty}을 거래소 수량 단위에 맞출 수 없습니다 — ${q.reason}`,
+          'invalid_portion');
+      }
+      qtySend = q.quantity;
+    }
+
     cancelled = await bf.cancelOpenTPSL(creds.key!, creds.secret!, want, creds.testnet!);
 
     // ── 취소 결과를 **보고** 새 주문을 낸다 ──
@@ -319,7 +370,7 @@ export async function POST(req: NextRequest) {
         error: 'existing_protective_unresolved',
         cancelledExisting: cancelled.cancelled ?? 0,
         tp: null, sl: null, trailing: null,
-        testnet: creds.testnet, workingType, portionQty: portion.qty,
+        testnet: creds.testnet, workingType, portionQty: qtySend,
         message: partial
           ? `기존 보호주문을 일부만 지웠습니다 (${cancelled.cancelled}건) — `
             + '겹쳐 걸지 않고 멈췄습니다. 보호가 불완전할 수 있으니 거래소에서 '
@@ -329,24 +380,24 @@ export async function POST(req: NextRequest) {
       }, { status: 502, headers: { 'Cache-Control': 'no-store' } });
     }
 
-    if (tpNum != null) {
+    if (tpSend != null) {
       out.tp = await bf.placeFuturesTPSL(creds.key!, creds.secret!, {
-        symbol: want, side: exitSide, stopPrice: tpNum, type: 'TAKE_PROFIT_MARKET',
-        quantity: portion.qty ?? undefined, workingType,
+        symbol: want, side: exitSide, stopPrice: tpSend, type: 'TAKE_PROFIT_MARKET',
+        quantity: qtySend ?? undefined, workingType,
       }, creds.testnet!);
     }
-    if (slNum != null) {
+    if (slSend != null) {
       out.sl = await bf.placeFuturesTPSL(creds.key!, creds.secret!, {
-        symbol: want, side: exitSide, stopPrice: slNum, type: 'STOP_MARKET',
-        quantity: portion.qty ?? undefined, workingType,
+        symbol: want, side: exitSide, stopPrice: slSend, type: 'STOP_MARKET',
+        quantity: qtySend ?? undefined, workingType,
       }, creds.testnet!);
     }
     if (trailing) {
       out.trail = await bf.placeFuturesTrailingStop(creds.key!, creds.secret!, {
         symbol: want, side: exitSide,
         callbackRate: cbNum as number,
-        quantity: portion.qty,
-        activationPrice: actNum,
+        quantity: qtySend,
+        activationPrice: actSend,
         workingType,
       }, creds.testnet!);
     }
@@ -377,9 +428,9 @@ export async function POST(req: NextRequest) {
     // 무엇을 기준으로 걸었는지 남긴다. 나중에 '왜 이 값에 발동했지'를
     // 되짚을 때 트리거 기준이 없으면 재구성이 안 된다.
     workingType,
-    portionQty: portion.qty,
+    portionQty: qtySend,
     message: ok
-      ? `설정 완료 (${portion.qty == null ? '전량' : `${portion.qty}`} · ${workingType === 'MARK_PRICE' ? 'Mark' : 'Last'} 기준)`
+      ? `설정 완료 (${qtySend == null ? '전량' : `${qtySend}`} · ${workingType === 'MARK_PRICE' ? 'Mark' : 'Last'} 기준)`
       : (slMissing || tpMissing || trailMissing)
         ? `${slMissing ? '손절' : tpMissing ? '익절' : '트레일링'}을 요청했는데 `
           + '주문이 나가지 않았습니다 — 보호가 걸리지 않았습니다. '
