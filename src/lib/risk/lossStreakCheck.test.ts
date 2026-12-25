@@ -17,7 +17,8 @@
 //  4. **주간 손익에 지난 주 거래를 섞는 것** — 주가 바뀌면 한도도 풀려야 한다
 //  5. 잔고를 못 읽었는데 주 시작 자산을 지어내는 것
 import { test, eq, assert } from '../../test/harness';
-import { collectPaperStreakLimits } from './lossStreakCheck';
+import { netTest, withFetch } from '../../test/netStub';
+import { collectPaperStreakLimits, collectStreakLimits } from './lossStreakCheck';
 import { utcWeekStart } from './lossStreak';
 
 const NOW = Date.UTC(2026, 10, 10, 8, 0, 0);     // 2026-11-10 08:00 UTC (화)
@@ -144,5 +145,68 @@ export function runPaperStreakTests() {
     const f = await collectPaperStreakLimits({ sb, userId: 'u1', nowMs: NOW, env: noEnv });
     assert(/연습 환경 한도/.test(f.note),
       `모의인데 연습 한도라는 표시가 없다: '${f.note}' — 실전 한도로 읽히면 연습을 못 한다`);
+  });
+
+  binanceStreakTests();
+}
+
+/** 바이낸스 `/fapi/v1/income` 한 줄 */
+function incomeRow(o: { type?: string; income?: unknown; time?: unknown }) {
+  return {
+    symbol: 'BTCUSDT', incomeType: o.type ?? 'REALIZED_PNL', asset: 'USDT',
+    income: 'income' in o ? o.income : '-1',
+    time: 'time' in o ? o.time : NOW - 60_000,
+    tranId: 1, tradeId: '1', info: '',
+  };
+}
+
+async function binanceStreak(rows: any[]) {
+  let fact: Awaited<ReturnType<typeof collectStreakLimits>> | null = null;
+  await withFetch(
+    (url) => (url.includes('/fapi/v1/income') ? { body: rows } : null),
+    async () => {
+      fact = await collectStreakLimits({
+        apiKey: 'K'.repeat(64), apiSecret: 'S'.repeat(64), testnet: true,
+        exchange: 'binance', currentEquityUsd: 1000, nowMs: NOW, env: noEnv,
+      });
+    });
+  return fact!;
+}
+
+function binanceStreakTests() {
+  console.log('[실계좌 주간·연패 — 바이낸스 원장을 다 읽지 못했으면 모름이다]');
+
+  netTest('정상 원장: 손실 하나는 연패 1, 주간 손익은 그대로', async () => {
+    const f = await binanceStreak([
+      incomeRow({ income: '5', time: NOW - 3_600_000 }),
+      incomeRow({ income: '-1', time: NOW - 60_000 }),
+    ]);
+    eq(f.streak.status, 'ok', `연패 판정이 ${f.streak.status}다`);
+    eq(f.streak.streak, 1, '연패 수');
+    eq(f.weekNetUsd, 4, '이번 주 손익');
+  });
+
+  netTest('★★ 1,000건으로 꽉 찬 원장은 "이번 주 전부"가 아니다 — unknown', async () => {
+    // 오래된 쪽부터 1,000건이 왔다 — 전부 이익이라 연패가 끊겨 보인다.
+    // 1,001번째 이후(가장 최근) 손실은 받지 못했다.
+    const rows = Array.from({ length: 1000 }, (_, k) =>
+      incomeRow({ income: '0.01', time: WEEK + 1000 + k }));
+    const f = await binanceStreak(rows);
+    eq(f.weekNetUsd, null, '꽉 찬 한 쪽을 이번 주 전부로 더했다');
+    eq(f.weekly.status, 'unknown', `주간 판정이 ${f.weekly.status}다`);
+    eq(f.streak.status, 'unknown',
+      `연패 판정이 ${f.streak.status}다 — 받지 못한 최근 손실이 연패에서 빠진다`);
+  });
+
+  netTest('★★ 금액·시각을 못 읽은 실현손익 줄을 연패에서 건너뛰지 않는다', async () => {
+    for (const bad of [{ income: 'N/A' }, { income: null }, { time: null }, { time: 'x' }]) {
+      const f = await binanceStreak([
+        incomeRow({ income: '-1', time: NOW - 180_000 }),
+        incomeRow({ income: '-1', time: NOW - 120_000, ...bad }),
+        incomeRow({ income: '-1', time: NOW - 60_000 }),
+      ]);
+      eq(f.streak.status, 'unknown', `${JSON.stringify(bad)}: 연패 판정이 ${f.streak.status}다`);
+      eq(f.weekNetUsd, null, `${JSON.stringify(bad)}: 못 읽은 줄을 빼고 주간 손익을 적었다`);
+    }
   });
 }

@@ -67,9 +67,12 @@ export async function collectDailyLoss(args: {
         fromSec: Math.floor(dayStart / 1000), limit: 300,
       });
     } else {
-      const { getFuturesIncome } = await import('@/lib/exchanges/binanceFutures');
-      rows = await getFuturesIncome(args.apiKey, args.apiSecret, args.testnet, {
-        startTime: dayStart, limit: 1000,
+      // 꽉 찬 한 쪽·못 읽은 줄은 null이다 — Gate 쪽과 같은 약속
+      // (`binanceIncomeWindow.ts`).
+      const { readBinanceIncomeWindow } = await import('./binanceIncomeWindow');
+      rows = await readBinanceIncomeWindow({
+        apiKey: args.apiKey, apiSecret: args.apiSecret, testnet: args.testnet,
+        startTime: dayStart,
       });
     }
     if (rows != null) {
