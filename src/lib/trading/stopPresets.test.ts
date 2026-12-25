@@ -206,6 +206,8 @@ export function runStopPresetTests() {
       },
       // ★ 판정 정본은 스텁하지 않는다 — 라우트가 실제로 부르는 그 파일이다.
       '@/lib/trading/tpslEdit': require('./tpslEdit'),
+      // 방향 정본도 스텁하지 않는다 — 청산 감시와 같은 `exitSide` 다.
+      '@/lib/engine/exitRules': require('../engine/exitRules'),
     };
     const fixtureRequire = (id: string) => {
       if (!(id in dependencies)) throw new Error('fixture dependency not allowed: ' + id);
