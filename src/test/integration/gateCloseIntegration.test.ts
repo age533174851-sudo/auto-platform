@@ -193,6 +193,36 @@ export async function runGateCloseTests() {
       eq(v.orderSends().length, 1);
     });
   }
+
+  // ══════════ ⑫-b 잔량을 못 읽은 응답은 "전량 종료"가 아니다 ══════════
+  //
+  // ⑪은 `left`가 **읽히고 0이 아닐 때**만 막았다. `left`가 없거나
+  // (`{}`·`null`)·숫자가 아니면 `gateNum`이 null을 주고, 그 null이
+  // `left != null && …` 검사를 지나 `success: true · '포지션 전량 종료'`가
+  // 됐다. 잔량을 모른다는 것은 다 닫혔다는 증거가 아니다 — 같은 파일의
+  // 부분 종료 경로(라우트)는 이미 `left`를 못 읽으면 UNCONFIRMED로 적는다.
+  //
+  // **다시 보내지 않는다.** 그리고 그 실패 문구는 "안 보냈다"가 아니라
+  // "결과를 모른다"로 읽혀야 한다(venuePositionOps의 ambiguous 판정).
+  for (const [label, body] of [
+    ['left 칸 없음', { id: 9, contract: C, size: -5, status: 'finished', finish_as: 'filled' }],
+    ['left null', { id: 9, contract: C, size: -5, left: null, status: 'finished' }],
+    ['left 쓰레기', { id: 9, contract: C, size: -5, left: 'abc', status: 'finished' }],
+    ['빈 객체', {}],
+  ] as Array<[string, any]>) {
+    const v = new FakeVenue()
+      .on(`${POSITIONS}/${C}`, { json: pos('5') })
+      .on(ORDERS, { json: body }, 'POST');
+    const r: any = await on(v, () => closePositionGateFutures(KEY, SECRET, C, true));
+    const { unknownResultVerdict } = await import('../../lib/exchanges/futuresExec');
+
+    test(`★ ⑫-b ${label} — 잔량을 못 읽은 IOC를 "전량 종료"로 적지 않는다`, () => {
+      eq(r.success, false, `잔량 미확인인데 종료 완료로 적혔다: ${r.message}`);
+      eq(v.orderSends().length, 1, '다시 보내지 않는다');
+      eq(unknownResultVerdict(r.message).unknown, true,
+        `"결과 모름"으로 읽혀야 재전송이 열리지 않는다: ${r.message}`);
+    });
+  }
   // ══════════ ⑬ 101번째 포지션을 놓치지 않는다 ══════════
   //
   // Gate 문서(`GET /futures/{settle}/positions`)는 이 목록도 쪽으로

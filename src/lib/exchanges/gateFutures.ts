@@ -674,7 +674,15 @@ export async function closePositionGateFutures(
     // 재시도·대조가 한다), 여기서 또 보내면 중복 청산이 된다. 사실만
     // 정확히 적는다.
     const left = gateNum((sent as any)?.left);
-    if (left != null && left !== 0) {
+    // **잔량을 못 읽은 것은 잔량 0이 아니다.** 칸이 없거나(`{}`)·null·
+    // 숫자가 아니면 체결됐는지 모른다 — '전량 종료'로 적지 않는다.
+    // 주문은 나갔을 수 있으므로 '안 보냈다'로도 적지 않는다(결과 모름).
+    if (left == null) {
+      return { success: false,
+        message: '종료 미확인: 청산 주문 응답에서 미체결 잔량을 읽지 못했습니다 — '
+          + '결과를 모릅니다. 포지션을 다시 조회하기 전에 같은 주문을 반복하지 마세요' };
+    }
+    if (left !== 0) {
       return { success: false,
         message: `종료 미완료: IOC 잔량 ${left} — 체결되지 않은 수량이 남았습니다` };
     }
