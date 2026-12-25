@@ -77,9 +77,12 @@ export async function collectStreakLimits(args: {
         fromSec: Math.floor(weekStart / 1000), limit: 1000,
       });
     } else {
-      const { getFuturesIncome } = await import('@/lib/exchanges/binanceFutures');
-      rows = await getFuturesIncome(args.apiKey, args.apiSecret, args.testnet, {
-        startTime: weekStart, limit: 1000,
+      // 꽉 찬 한 쪽·못 읽은 줄은 null이다 — 일일 한도와 같은 읽기
+      // (`binanceIncomeWindow.ts`). 따로 읽으면 한쪽만 고쳐진다.
+      const { readBinanceIncomeWindow } = await import('./binanceIncomeWindow');
+      rows = await readBinanceIncomeWindow({
+        apiKey: args.apiKey, apiSecret: args.apiSecret, testnet: args.testnet,
+        startTime: weekStart,
       });
     }
   } catch { rows = null; }

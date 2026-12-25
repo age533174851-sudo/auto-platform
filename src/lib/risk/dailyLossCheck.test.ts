@@ -15,10 +15,14 @@
 //  4. 숫자가 아닌 값을 0으로 읽는 것
 //  5. 잔고를 못 읽었는데 시작 자산을 지어내는 것
 //
-// 실계좌 쪽(`collectDailyLoss`)은 거래소를 실제로 부르므로 여기서 다루지
-// 않는다. **덮지 못한 자리로 적어 둔다.**
+// 실계좌 쪽(`collectDailyLoss`)은 `fetch` 한 겹만 가짜로 두고 바이낸스
+// 원장 경로를 그대로 돌린다(아래 `binanceIncomeTests`).
+//  6. **꽉 찬 원장 한 쪽을 "오늘 전부"로 적는 것.** 1,000건 뒤의 최근
+//     손실이 한도에서 빠진다
+//  7. 금액·시각을 못 읽은 원장 줄을 조용히 건너뛰는 것
 import { test, eq, assert } from '../../test/harness';
-import { collectPaperDailyLoss } from './dailyLossCheck';
+import { netTest, withFetch } from '../../test/netStub';
+import { collectPaperDailyLoss, collectDailyLoss } from './dailyLossCheck';
 
 type Call = { kind: 'rpc' | 'from'; name: string; params?: any };
 
@@ -159,5 +163,73 @@ export function runPaperDailyLossTests() {
     eq(to - from, 86_400_000, '구간이 24시간이 아니다');
     assert(from <= NOW && NOW < to, '지금이 구간 안에 없다');
     eq(new Date(from).toISOString().slice(11), '00:00:00.000Z', 'UTC 자정에서 시작하지 않는다');
+  });
+
+  binanceIncomeTests();
+}
+
+/** 바이낸스 `/fapi/v1/income` 한 줄 */
+function incomeRow(o: { type?: string; income?: unknown; time?: unknown }) {
+  return {
+    symbol: 'BTCUSDT', incomeType: o.type ?? 'REALIZED_PNL', asset: 'USDT',
+    income: 'income' in o ? o.income : '-0.001',
+    time: 'time' in o ? o.time : NOW - 60_000,
+    tranId: 1, tradeId: '1', info: '',
+  };
+}
+
+async function binanceDaily(rows: any[]) {
+  let fact: Awaited<ReturnType<typeof collectDailyLoss>> | null = null;
+  const urls = await withFetch(
+    (url) => (url.includes('/fapi/v1/income') ? { body: rows } : null),
+    async () => {
+      fact = await collectDailyLoss({
+        apiKey: 'K'.repeat(64), apiSecret: 'S'.repeat(64), testnet: true,
+        exchange: 'binance', currentEquityUsd: 1000, nowMs: NOW, env: noEnv,
+      });
+    });
+  return { f: fact!, urls };
+}
+
+function binanceIncomeTests() {
+  console.log('[실계좌 일일 한도 — 바이낸스 원장을 다 읽지 못했으면 모름이다]');
+
+  netTest('정상 원장은 그대로 더한다 (정상적인 0 포함)', async () => {
+    const { f, urls } = await binanceDaily([
+      incomeRow({ income: '-10' }),
+      incomeRow({ type: 'COMMISSION', income: '-1' }),
+      incomeRow({ type: 'FUNDING_FEE', income: '0' }),
+    ]);
+    eq(urls.length, 1, '원장을 한 번 읽어야 한다');
+    eq(f.todayNetUsd, -11, '오늘 손익');
+    eq(f.verdict.status, 'ok', `판정이 ${f.verdict.status}다`);
+  });
+
+  netTest('★★ 1,000건으로 꽉 찬 원장은 "오늘 전부"가 아니다 — unknown', async () => {
+    const rows = Array.from({ length: 1000 }, () => incomeRow({ income: '-0.001' }));
+    const { f } = await binanceDaily(rows);
+    eq(f.todayNetUsd, null,
+      '꽉 찬 한 쪽을 오늘 전부로 더했다 — 1,001번째 이후 최근 손실이 한도에서 빠진다');
+    eq(f.verdict.status, 'unknown', `판정이 ${f.verdict.status}다`);
+  });
+
+  netTest('★★ 금액을 못 읽은 원장 줄을 건너뛰지 않는다 — unknown', async () => {
+    for (const bad of [null, '', 'N/A', '0x10', true]) {
+      const { f } = await binanceDaily([
+        incomeRow({ income: '-1' }), incomeRow({ income: bad }),
+      ]);
+      eq(f.todayNetUsd, null, `income=${JSON.stringify(bad)} 줄을 빼고 오늘 손익을 적었다`);
+      eq(f.verdict.status, 'unknown', `income=${JSON.stringify(bad)}: 판정이 ${f.verdict.status}다`);
+    }
+  });
+
+  netTest('★★ 시각을 못 읽은 원장 줄을 건너뛰지 않는다 — unknown', async () => {
+    for (const bad of [null, '', 'soon', -1]) {
+      const { f } = await binanceDaily([
+        incomeRow({ income: '-1' }), incomeRow({ income: '-900', time: bad }),
+      ]);
+      eq(f.todayNetUsd, null, `time=${JSON.stringify(bad)} 줄(-900)을 빼고 오늘 손익을 적었다`);
+      eq(f.verdict.status, 'unknown', `time=${JSON.stringify(bad)}: 판정이 ${f.verdict.status}다`);
+    }
   });
 }
