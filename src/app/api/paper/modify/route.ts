@@ -102,7 +102,21 @@ export async function POST(req: NextRequest) {
   const px = await readPaperMarkPrice(pos.market, String(pos.symbol));
   const mark: number | null = paperPriceFailed(px) ? null : px.price;
 
-  const long = String(pos.side || '').toUpperCase() === 'LONG';
+  // **방향은 청산 감시와 같은 정본으로 읽는다**(`exitRules.exitSide`).
+  // 예전 이 자리는 `String(side).toUpperCase() === 'LONG'`이어서 `' LONG '`
+  // 같은 줄을 숏으로 보고 검사했다 — 감시기는 그 줄을 롱으로 읽으므로,
+  // 「숏 손절로 맞다」며 저장한 현재가 위 손절이 그 자리에서 발동했다.
+  // 방향을 모르는 줄(`null`·`'SELL'`·`''`)은 감시기가 판정하지 않는다.
+  // 여기서도 숏으로 지어내 "확인했다"고 적지 않고 저장하지 않는다.
+  const { exitSide } = await import('@/lib/engine/exitRules');
+  const dir = exitSide(pos.side);
+  if (dir === null) {
+    return NextResponse.json({
+      ok: false, error: 'side_unreadable',
+      message: '포지션 방향(롱·숏)을 읽지 못해 손절·익절의 방향을 확인할 수 없습니다 — 아무것도 저장하지 않았습니다',
+    }, { status: 409, headers: { 'Cache-Control': 'no-store' } });
+  }
+  const long = dir === 'LONG';
 
   // 시세를 못 읽었으면 방향 검사를 **건너뛰지 않는다** — 진입가로라도 본다.
   // 아무 검사 없이 통과시키면, 조회가 실패한 순간에만 즉시 발동하는 값이
