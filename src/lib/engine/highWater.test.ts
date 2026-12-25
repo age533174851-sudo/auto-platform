@@ -10,6 +10,7 @@
 // 여기서는 fetch를 걷어낸 순수 계산과 응답 모양 변환을 고정한다.
 import { test, assert, eq, close } from '../../test/harness';
 import { highWaterOf, barFromBinance, barFromGate, gateContractOf } from './highWater';
+import { planTrail } from './trailPlan';
 
 /** 진입 100 · 손절 90 → 1R = 10 */
 const LONG = { entry: 100, stop: 90, isLong: true };
@@ -58,6 +59,50 @@ export function runHighWaterTests() {
       { high: undefined, low: undefined, close: undefined } as any,
     ] });
     eq(hw, null, '**이게 Gate 응답을 배열로 읽었을 때의 모양이다**');
+  });
+
+  // ══ 현재가를 진입가로 지어내지 않는다 ══
+  //
+  // 예전에는 종가를 하나도 못 읽어도 `lastPrice = entry`로 돌려줬다.
+  // 그 값을 받은 planTrail은 "본전 도달 → 손절을 진입가로" 판정 뒤
+  // `last(=entry) <= newStop(=entry)` → **CLOSE**를 낸다. 거래소에는
+  // 실제 reduceOnly 청산이 나간다 — 읽지 못한 현재가로 포지션을 닫는다.
+  test('종가를 하나도 못 읽으면 null이다 — 진입가를 현재가로 쓰지 않는다', () => {
+    const hw = highWaterOf({ ...LONG, bars: [
+      { high: 112, low: 101, close: NaN },
+      { high: 125, low: 108, close: undefined } as any,
+    ] });
+    eq(hw, null, '현재가 미확인');
+  });
+
+  test('못 읽은 종가로 만든 결과가 트레일링 청산을 내지 않는다 (롱·숏)', () => {
+    for (const [base, side, bars] of [
+      [LONG, 'LONG', [{ high: 125, low: 101, close: NaN }]],
+      [SHORT, 'SHORT', [{ high: 99, low: 75, close: NaN }]],
+    ] as const) {
+      const hw = highWaterOf({ ...base, bars: bars as any });
+      const v = planTrail({
+        side, entryPrice: base.entry, initialStop: base.stop, currentStop: base.stop,
+        highWaterR: hw ? hw.highWaterR : null, lastPrice: hw ? hw.lastPrice : null,
+      });
+      assert(v.action !== 'CLOSE', `${side}: 읽지 못한 현재가로 청산하지 않는다 — got ${v.action} (${v.reason})`);
+    }
+  });
+
+  test('마지막 봉의 종가를 못 읽으면 옛 종가를 현재가로 쓰지 않는다', () => {
+    const hw = highWaterOf({ ...LONG, bars: [
+      { high: 105, low: 99, close: 101 },      // 오래된 종가
+      { high: 125, low: 110, close: NaN },     // 지금 봉 — 종가 미확인
+    ] });
+    eq(hw, null, '낡은 101 을 지금 가격으로 적지 않는다');
+  });
+
+  test('정상 봉은 그대로 — 마지막 종가가 현재가다', () => {
+    const hw = highWaterOf({ ...LONG, bars: [
+      { high: 105, low: 99, close: 104 },
+      { high: 120, low: 103, close: 118 },
+    ] });
+    close(hw!.highWaterR, 2, 1e-9, '2R'); eq(hw!.lastPrice, 118, '118');
   });
 
   test('손절과 진입이 같으면 R을 정의할 수 없다 — null', () => {

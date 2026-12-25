@@ -47,18 +47,27 @@ export function highWaterOf(i: {
   const riskDist = Math.abs(entry - stop);
   if (!(riskDist > 0)) return null;
 
+  // **현재가는 마지막 봉의 종가다. 못 읽으면 지어내지 않는다.**
+  //
+  // 예전에는 `lastPrice = entry`로 시작해 읽힌 종가로 덮어썼다. 종가를
+  // 하나도 못 읽으면 **진입가가 현재가로** 나갔고, 마지막 봉만 못 읽으면
+  // **옛 봉의 종가가** 지금 가격으로 나갔다. planTrail은 그 값으로
+  // "현재가가 새 손절선을 이미 지났다" → CLOSE를 판정한다 — 본전 이동
+  // (newStop = entry)이면 `entry <= entry`라 **언제나** 청산이 된다.
+  // 읽지 못한 가격으로 실제 포지션을 닫는 경로였다.
+  const lastPrice = Number(bars[bars.length - 1]?.close);
+  if (!Number.isFinite(lastPrice) || lastPrice <= 0) return null;
+
   let best = 0;
-  let lastPrice = entry;
   let seen = 0;
   for (const b of bars) {
-    const high = Number(b?.high), low = Number(b?.low), close = Number(b?.close);
+    const high = Number(b?.high), low = Number(b?.low);
     if (!Number.isFinite(high) || !Number.isFinite(low)) continue;
     seen += 1;
     const favorable = i.isLong ? high : low;
     const move = i.isLong ? favorable - entry : entry - favorable;
     const r = move / riskDist;
     if (r > best) best = r;
-    if (Number.isFinite(close)) lastPrice = close;
   }
   // 줄은 왔는데 쓸 수 있는 값이 하나도 없었다 — 읽은 것이 아니다.
   if (seen === 0) return null;
