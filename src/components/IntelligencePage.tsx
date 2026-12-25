@@ -3,6 +3,7 @@ import { A } from '@/lib/theme/colors';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { notifyError, notifyInfo } from '@/lib/notify/center';
 import { taxReportSourceNotice } from '@/lib/ui/reportSource';
+import { onchainIsSimulated } from '@/lib/ui/onchainSource';
 import type { LucideIcon } from 'lucide-react';
 import {
   Link2, CalendarDays, Mic, Wallet, Receipt, Dice5, Users, Bot,
@@ -63,7 +64,7 @@ function OnChainTab() {
 
   return (
     <div>
-      <SHead title="온체인 데이터" sub={`${data.source === 'mock' ? '모의 데이터 · ' : ''}${new Date(data.timestamp).toLocaleTimeString('ko-KR')}`}/>
+      <SHead title="온체인 데이터" sub={`${onchainIsSimulated(data.source) ? '모의 데이터 · ' : ''}${new Date(data.timestamp).toLocaleTimeString('ko-KR')}`}/>
 
       {/* Risk score */}
       <Card c={<>
