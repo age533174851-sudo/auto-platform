@@ -32,6 +32,7 @@ import { PAPER_SWING_RECLAIM } from '@/lib/engine/paperSwingReclaim';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin, resolveUserId } from '@/lib/supabase/admin';
 import { planExits, planEntry, readRunnerConfigRead, type OpenPaperPos } from '@/lib/engine/paperRunner';
+import { exitSide } from '@/lib/engine/exitRules';
 import {
   ENTRY_SIGNAL_IDS, ENTRY_SIGNAL_LABEL, DEFAULT_ENTRY_SIGNAL,
   parseEntrySignal, type EntrySignalId,
@@ -75,12 +76,19 @@ async function markPriceOf(symbol: string): Promise<number | null> {
   } catch { return null; }
 }
 
-function toOpenPos(r: any): OpenPaperPos {
+function toOpenPos(r: any): OpenPaperPos & { sideUnreadable: boolean } {
   const n = (v: any) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
   return {
     id: String(r.id),
     symbol: String(r.symbol || '').toUpperCase(),
-    side: String(r.side).toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG',
+    // 방향은 정본 `exitSide` 로 읽는다. 못 읽으면 **롱으로 바꾸지 않는다** —
+    // 아래 청산 판정이 그 줄을 빼고 센다(`sideUnreadable`). 예전 한 줄은
+    // `'SHORT'` 가 아닌 모든 것을 롱으로 읽어, 손절이 진입가 위에 있는 숏을
+    // 지금 가격에서 곧바로 「손절 도달」로 닫았다
+    // (`scripts/test-paper-run-side-unreadable.mjs`). 여기서 롱이 되어 버리면
+    // 정본 `exitOnBar` 의 같은 관문은 일할 기회가 없다.
+    side: exitSide(r.side) ?? 'LONG',
+    sideUnreadable: exitSide(r.side) == null,
     fillPrice: Number(r.fill_price) || Number(r.entry_price) || 0,
     quantity: Number(r.quantity) || 0,
     stopLoss: n(r.stop_loss),
@@ -165,9 +173,21 @@ async function cycle(req: NextRequest, uid: string, sb: any, body: any, dryRun: 
     marks[s] = await markPriceOf(s);
   }
 
+  // **방향을 못 읽은 줄은 청산 판정에 넣지 않고 센다.** 청산 감시
+  // (`paperExitSweep.paperExitPlan`)와 같은 판정·같은 기록 칸이다 — 두 경로가
+  // 같은 포지션을 다르게 닫으면 어느 장부가 맞는지 알 수 없다. 그 줄은
+  // **자리에서 빼지 않는다**(`stillOpen`) — 열려 있는 것은 사실이고, 빼면
+  // 그 자리로 새 진입이 들어간다.
+  const unreadableSideIds = open.filter(p => p.sideUnreadable).map(p => p.id);
+  if (unreadableSideIds.length > 0) {
+    steps.push({ step: 'exit', skipped: true, unreadableSideIds,
+      reason: `${unreadableSideIds.length}건은 방향(LONG/SHORT)을 읽지 못해 청산 판정을 건너뛰었습니다`
+        + ' — 모르는 방향을 롱으로 읽으면 아무것도 닿지 않은 숏이 손절로 닫힙니다' });
+  }
+
   const closed: any[] = [];
   for (const s of Array.from(new Set(open.map(p => p.symbol)))) {
-    const group = open.filter(p => p.symbol === s);
+    const group = open.filter(p => p.symbol === s && !p.sideUnreadable);
     const actions = planExits(group, marks[s], now, cfg);
     for (const a of actions) {
       if (dryRun) { closed.push({ ...a, symbol: s, dryRun: true }); continue; }
