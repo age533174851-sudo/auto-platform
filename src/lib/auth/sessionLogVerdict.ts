@@ -54,3 +54,40 @@ export function currentSessionNote(
       : '세션이 종료 표시되었습니다. 다른 기기는 다음 토큰 갱신 시점에 자동으로 로그아웃됩니다.',
   };
 }
+
+// ③ 「이 기기 외 모두 로그아웃」 (DELETE ?all_others=1)
+//    supabase-js의 `auth.admin.signOut`은 인증 실패를 **던지지 않고**
+//    `{ error }`로 돌려준다. 예전 라우트는 그 값을 버리고 try/catch만 했고,
+//    함수가 없어도 그냥 지나갔다. 그래서 폐기가 거절돼도 DB에
+//    `revoked=true`를 적고 `ok:true`를 답했다 — 화면은 「다른 기기에서 모두
+//    로그아웃 처리되었습니다」를 띄우고, **살아 있는 세션이 목록에서
+//    사라진다**(GET은 revoked=false만 본다). 도난 기기를 끊으려던 사용자가
+//    끊겼다고 믿는다.
+//
+//    → `{ error: null }`을 받은 것만 폐기로 친다. 그 밖은 전부 미확인이다.
+//      원문 오류는 응답에 싣지 않는다(토큰·내부 사정이 섞일 수 있다).
+
+export interface RevokeOthersVerdict {
+  revoked: boolean;
+  /** 폐기를 확인하지 못한 이유. 확인됐으면 null */
+  reason: string | null;
+}
+
+/** 다른 세션 폐기가 **확인됐는가** — 확인 못 한 것을 폐기로 적지 않는다 */
+export function revokeOthersVerdict(
+  r: { available: boolean; threw: boolean; result: unknown },
+): RevokeOthersVerdict {
+  const fail = (why: string): RevokeOthersVerdict => ({
+    revoked: false,
+    reason: `다른 기기의 로그인을 끊었는지 확인하지 못했습니다 — ${why}. `
+      + '다른 기기는 아직 로그인돼 있을 수 있습니다. 잠시 후 다시 시도하거나 비밀번호를 바꿔 주세요.',
+  });
+  if (!r.available) return fail('로그아웃 기능을 쓸 수 없습니다');
+  if (r.threw) return fail('로그아웃 요청이 실패했습니다');
+  const res = r.result as { error?: unknown } | null | undefined;
+  if (res == null || typeof res !== 'object' || !('error' in res)) {
+    return fail('로그아웃 응답을 읽지 못했습니다');
+  }
+  if (res.error != null) return fail('로그아웃 요청이 거절됐습니다');
+  return { revoked: true, reason: null };
+}

@@ -15,7 +15,7 @@
 // 판정을 여기 한 곳에 둔다 — 라우트에 다시 적지 않는다.
 
 import { test, eq, assert } from '../../test/harness';
-import { existingSessionVerdict, currentSessionNote } from './sessionLogVerdict';
+import { existingSessionVerdict, currentSessionNote, revokeOthersVerdict } from './sessionLogVerdict';
 
 export function runSessionLogVerdictTests() {
   console.log('[세션 기록 — 못 읽은 것을 "없음"·"현재 아님"으로 단정하지 않는다]');
@@ -75,5 +75,125 @@ export function runSessionLogVerdictTests() {
     assert(/currentSessionNote\s*\(/.test(code),
       '라우트가 currentSessionNote를 호출하지 않는다');
     assert(/UNREADABLE/.test(code), '라우트가 UNREADABLE을 처리하지 않는다');
+    assert(/revokeOthersVerdict\s*\(/.test(code),
+      '라우트가 revokeOthersVerdict를 호출하지 않는다');
+  });
+
+  test('★ 폐기 응답의 error가 있으면 폐기가 아니다', () => {
+    const v = revokeOthersVerdict({ available: true, threw: false,
+      result: { data: null, error: { message: 'x' } } });
+    eq(v.revoked, false);
+    assert(/아직 로그인돼 있을 수/.test(String(v.reason)), '안전한 쪽 안내가 없다');
+  });
+  test('★ 폐기 응답을 못 읽으면 폐기가 아니다 (undefined · 모양 다름)', () => {
+    eq(revokeOthersVerdict({ available: true, threw: false, result: undefined }).revoked, false);
+    eq(revokeOthersVerdict({ available: true, threw: false, result: {} }).revoked, false);
+  });
+  test('★ 폐기 기능이 없거나 던지면 폐기가 아니다', () => {
+    eq(revokeOthersVerdict({ available: false, threw: false, result: undefined }).revoked, false);
+    eq(revokeOthersVerdict({ available: true, threw: true, result: undefined }).revoked, false);
+  });
+  test('error:null 응답만 폐기다', () => {
+    eq(revokeOthersVerdict({ available: true, threw: false,
+      result: { data: null, error: null } }).revoked, true);
+  });
+
+  // ── 「이 기기 외 모두 로그아웃」 — 실제 폐기를 확인하지 못했으면 성공이 아니다 ──
+  //
+  // supabase-js의 `auth.admin.signOut`은 인증 실패를 **던지지 않고**
+  // `{ error }`로 돌려준다. 예전 라우트는 그 값을 버리고 try/catch만 했다.
+  // 그래서 폐기가 거절돼도 DB에 `revoked=true`를 적고 `ok:true`를 답했고,
+  // 화면은 「다른 기기에서 모두 로그아웃 처리되었습니다」를 띄웠다.
+  // 그 세션들은 **살아 있는 채로 목록에서 사라진다** (GET은 revoked=false만 본다).
+  //
+  // 실제 라우트 핸들러 + 가짜 Supabase. 실제 DB·Auth·외부 호출 없음.
+  const serverPath = require.resolve('../supabase/server');
+  const routePath = require.resolve('../../app/api/auth/session-log/route');
+  let chain: Promise<unknown> = Promise.resolve();
+  type SignOut = 'ok' | 'error' | 'throw' | 'missing';
+  function revokeOthers(mode: SignOut) {
+    const run = chain.then(() => revokeOthersOnce(mode));
+    chain = run.catch(() => undefined);
+    return run;
+  }
+  async function revokeOthersOnce(mode: SignOut) {
+    const oldServer = require.cache[serverPath];
+    const oldRoute = require.cache[routePath];
+    const writes: string[] = [];
+    const signOutCalls: string[] = [];
+    const admin: any = {};
+    if (mode !== 'missing') {
+      admin.signOut = async (_jwt: string, scope: string) => {
+        signOutCalls.push(scope);
+        if (mode === 'throw') throw new Error('fake network failure');
+        return mode === 'error'
+          ? { data: null, error: { name: 'AuthApiError', message: 'fake revoke rejected', status: 403 } }
+          : { data: null, error: null };
+      };
+    }
+    const fakeSb: any = {
+      auth: {
+        getUser: async () => ({ data: { user: { id: 'u-fake', email: 'fake@example.test' } }, error: null }),
+        admin,
+      },
+      from(table: string) {
+        return {
+          update(fields: any) {
+            writes.push(`${table}:${JSON.stringify(fields)}`);
+            const q: any = {
+              eq() { return q; },
+              neq() { return q; },
+              then(res: any, rej: any) { return Promise.resolve({ data: null, error: null }).then(res, rej); },
+            };
+            return q;
+          },
+        };
+      },
+    };
+    require.cache[serverPath] = {
+      id: serverPath, filename: serverPath, loaded: true,
+      exports: { getSupabaseAdmin: () => fakeSb },
+    } as any;
+    delete require.cache[routePath];
+    const url = new URL('https://example.test/api/auth/session-log?all_others=1');
+    const request: any = {
+      nextUrl: url, url: url.toString(),
+      headers: { get(n: string) { return n.toLowerCase() === 'authorization' ? 'Bearer fake-jwt' : null; } },
+    };
+    try {
+      const mod = require(routePath);
+      const res = await mod.DELETE(request);
+      return { status: res.status, body: await res.json(), writes, signOutCalls };
+    } finally {
+      if (oldServer) require.cache[serverPath] = oldServer; else delete require.cache[serverPath];
+      if (oldRoute) require.cache[routePath] = oldRoute; else delete require.cache[routePath];
+    }
+  }
+
+  test('★ 다른 세션 폐기를 Auth가 거절하면 「모두 로그아웃」으로 답하지 않는다', async () => {
+    const r = await revokeOthers('error');
+    eq(r.signOutCalls.join(','), 'others', '폐기를 시도했다');
+    eq(r.body.ok, false, `ok:false 여야 한다 (받은 값 ${JSON.stringify(r.body)})`);
+    assert(r.status >= 500, `5xx여야 한다 (받은 값 ${r.status})`);
+    eq(r.body.error, 'revoke_failed');
+  });
+  test('★ 폐기를 확인 못 했으면 살아 있는 세션을 revoked로 지우지 않는다', async () => {
+    for (const mode of ['error', 'throw', 'missing'] as const) {
+      const r = await revokeOthers(mode);
+      eq(r.writes.length, 0, `${mode}: DB에 revoked를 적었다 — ${r.writes.join(' | ')}`);
+      eq(r.body.ok, false, `${mode}: ok:false 여야 한다`);
+    }
+  });
+  test('★ 폐기 함수가 던져도 성공으로 답하지 않는다 (원문 오류는 내보내지 않는다)', async () => {
+    const r = await revokeOthers('throw');
+    eq(r.body.ok, false);
+    assert(!JSON.stringify(r.body).includes('fake network failure'), '원문 오류가 응답에 있다');
+  });
+  test('폐기 성공은 그대로 성공이고 DB에도 적는다', async () => {
+    const r = await revokeOthers('ok');
+    eq(r.status, 200);
+    eq(r.body.ok, true);
+    eq(r.body.all_others, true);
+    eq(r.writes.length, 1, 'revoked 표시를 한 번 적는다');
   });
 }

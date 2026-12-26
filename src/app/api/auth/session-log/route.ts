@@ -9,7 +9,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase/server';
-import { existingSessionVerdict, currentSessionNote } from '@/lib/auth/sessionLogVerdict';
+import { existingSessionVerdict, currentSessionNote, revokeOthersVerdict } from '@/lib/auth/sessionLogVerdict';
 import { parseUserAgent } from '@/lib/auth/parseUA';
 import { resolveGeoIP } from '@/lib/auth/geoip';
 
@@ -190,17 +190,28 @@ export async function DELETE(req: NextRequest) {
 
     // Supabase Auth API: 호출 토큰 제외 모든 세션 종료
     // signOut(jwt, 'others') — 다른 모든 디바이스의 refresh_token 폐기
-    try {
-      const adm: any = (sb as any).auth?.admin;
-      if (adm?.signOut) {
-        // v2 API: admin.signOut(jwt, scope)
-        await adm.signOut(token, 'others');
-      }
-    } catch {
-      // 실패해도 DB는 갱신 (best-effort)
+    //
+    // **반환값을 본다.** supabase-js는 거절을 던지지 않고 `{ error }`로
+    // 돌려준다. 예전에는 그것을 버리고 DB에 revoked를 적어 `ok:true`를
+    // 답했다 — 살아 있는 세션이 "끊겼다"며 목록에서 사라졌다.
+    // 판정은 sessionLogVerdict 한 곳이다.
+    const adm: any = (sb as any).auth?.admin;
+    const available = typeof adm?.signOut === 'function';
+    let threw = false;
+    let result: unknown = undefined;
+    if (available) {
+      try { result = await adm.signOut(token, 'others'); }
+      catch { threw = true; }
+    }
+    const revoke = revokeOthersVerdict({ available, threw, result });
+    if (!revoke.revoked) {
+      // **DB에도 적지 않는다.** 적으면 아직 살아 있는 세션이 목록에서 사라진다.
+      return NextResponse.json({
+        ok: false, error: 'revoke_failed', message: revoke.reason,
+      }, { status: 502, headers: { 'Cache-Control': 'no-store' } });
     }
 
-    // DB도 revoked 표시 (is_current인 것만 남기고 나머지)
+    // 폐기가 확인된 뒤에만 DB에 revoked 표시 (is_current인 것만 남기고 나머지)
     const { error: updErr } = await (sb.from('user_login_sessions') as any)
       .update({ revoked: true, is_current: false })
       .eq('user_id', user.id)
