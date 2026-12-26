@@ -13,6 +13,7 @@ import {
   canUserReply, BODY_MAX, redactedOverflow, redactedOverflowMessage, TICKET_REPORT_COLUMNS,
 } from '@/lib/feedback/ticket';
 import { redact, redactionNotice } from '@/lib/feedback/redact';
+import { readPublicThread } from '@/lib/feedback/thread';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -46,15 +47,14 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
     message: '문의를 확인하지 못했습니다' }, 503);
   if (!ticket) return json({ ok: false, error: 'not_found' }, 404);
 
-  const m = await sb.from('feedback_comments')
-    .select('id,author,body,created_at')
-    .eq('report_id', params.id).eq('internal', false)   // ① 내부 메모는 고르지 않는다
-    .order('created_at', { ascending: true }).limit(200);
-  if (m.error || !Array.isArray(m.data)) {
+  // ① 내부 메모는 고르지 않는다. 창(최근 N건)은 지원팀 상세와 **같은 함수**다 —
+  // 예전에는 여기만 오래된 200건을 읽어 긴 대화의 새 답장이 보이지 않았다.
+  const m = await readPublicThread(sb, params.id);
+  if (!m.ok) {
     return json({ ok: false, error: 'messages_unreadable',
       message: '대화 내용을 확인하지 못했습니다' }, 503);
   }
-  return json({ ok: true, ticket, messages: m.data });
+  return json({ ok: true, ticket, messages: m.messages, limit: m.limit });
 }
 
 /** 같은 문의에 한 줄 더. 새 문의를 만들지 않는다 */

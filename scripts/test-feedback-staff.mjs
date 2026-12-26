@@ -119,3 +119,21 @@ test('PostgreSQL UUID 표준화: 허용한 대문자 UUID도 같은 전송을 �
   const retry=await f.detail.POST(f.req(input),{params});assert.equal(retry.status,200);
   assert.equal((await retry.json()).replayed,true);assert.equal(f.comments.length,1);assert.equal(f.comments[0].id,key);
 });
+
+// ── 긴 대화에서 사용자가 보는 창과 지원팀이 보는 창이 같아야 한다 ──
+// 사용자 경로는 오래된 200건을 읽었고 지원팀 경로는 최근 200건을 읽었다.
+// 200건을 넘으면 사용자는 새 답장(지원팀 답장 포함)을 영영 보지 못했다.
+test('200건을 넘는 대화에서 사용자도 최신 답장을 본다 — 지원팀 상세와 같은 창',async()=>{
+  const f=fixture();
+  for(let i=0;i<250;i++){
+    f.comments.push({id:`m-${String(i).padStart(3,'0')}`,report_id:id,author:i%2?'STAFF':'USER',internal:false,
+      body:`줄 ${i}`,created_at:new Date(Date.UTC(2026,0,1,0,0,i)).toISOString()});
+  }
+  const u=await (await f.user.GET(f.req(),{params:{id}})).json();
+  const s=await (await f.detail.GET(f.req(),{params:{id}})).json();
+  assert.equal(u.ok,true);
+  assert.equal(u.messages.at(-1).body,'줄 249','가장 최근 답장이 보여야 한다');
+  assert.deepEqual(u.messages.map(m=>m.id),s.messages.map(m=>m.id),'사용자와 지원팀이 같은 대화 창을 본다');
+  const times=u.messages.map(m=>m.created_at);
+  assert.deepEqual(times,[...times].sort(),'시간 순서로 그린다');
+});
