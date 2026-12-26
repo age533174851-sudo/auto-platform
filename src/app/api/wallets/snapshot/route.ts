@@ -53,26 +53,35 @@ export async function POST(req: NextRequest) {
   const sb = getSupabaseAdmin();
   if (!sb) return NextResponse.json({ ok: false, error: 'supabase_not_configured' }, { status: 503 });
 
-  let userIds: string[] = [];
-  if (uid) userIds = [uid];
-  else if (admin) {
-    // 관리자 호출인데 userId를 안 줬으면 연결이 있는 모든 사용자를 돈다.
-    const { data, error } = await (sb as any).from('exchange_connections')
-      .select('user_id').eq('is_active', true);
-    if (error) {
-      // **못 읽은 것을 '사용자 없음'으로 적지 않는다.**
-      return NextResponse.json({ ok: false, error: 'users_unreadable',
-        message: `사용자 목록을 읽지 못했습니다: ${String(error.message).slice(0, 200)}` }, { status: 503 });
-    }
-    userIds = Array.from(new Set((Array.isArray(data) ? data : []).map((r: any) => String(r.user_id))));
-  } else {
-    return NextResponse.json({ ok: false, error: 'auth_required' }, { status: 401 });
-  }
-
   const nowMs = Date.now();
   const results: any[] = [];
   let written = 0;
   let failed = 0;
+
+  let userIds: string[] = [];
+  if (uid) userIds = [uid];
+  else if (admin) {
+    // 관리자 호출인데 userId를 안 줬으면 거래소 연결 **또는 모의 계좌**가 있는
+    // 모든 사용자를 돈다. 판정은 `snapshotUserIds` 한 곳에 있다 — 연결만 보면
+    // 모의투자만 하는 사용자의 MOCK 곡선이 한 줄도 안 찍힌다.
+    const { snapshotUserIds } = await import('@/lib/portfolio/snapshotUsers');
+    const users = await snapshotUserIds(sb);
+    if (!users.ok) {
+      // **못 읽은 것을 '사용자 없음'으로 적지 않는다.**
+      return NextResponse.json({ ok: false, error: 'users_unreadable',
+        message: `사용자 목록을 읽지 못했습니다: ${String(users.error ?? '').slice(0, 200)}` }, { status: 503 });
+    }
+    userIds = users.userIds;
+    if (users.paperError) {
+      // 연결 사용자는 그대로 돈다. 하지만 **성공으로 적지 않는다.**
+      failed++;
+      results.push({ env: 'MOCK', ok: false,
+        error: `모의 계좌 목록을 읽지 못했습니다 — 모의 사용자가 없다는 뜻이 아닙니다: `
+             + users.paperError.slice(0, 200) });
+    }
+  } else {
+    return NextResponse.json({ ok: false, error: 'auth_required' }, { status: 401 });
+  }
 
   for (const userId of userIds) {
     const w = await readUserWallets(sb, userId);
