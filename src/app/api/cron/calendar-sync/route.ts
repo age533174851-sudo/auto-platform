@@ -80,7 +80,7 @@ export async function GET(req: NextRequest) {
   const secret = process.env.CRON_SECRET || '';
   if (secret) {
     const given = req.headers.get('authorization')?.replace(/^Bearer\s+/i, '')
-      || req.nextUrl.searchParams.get('secret') || '';
+      || '';
     if (given !== secret) return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   }
   return runSync();
