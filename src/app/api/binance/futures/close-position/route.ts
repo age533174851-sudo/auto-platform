@@ -33,6 +33,24 @@ export async function POST(req: NextRequest) {
   if (positionSide !== 'LONG' && positionSide !== 'SHORT') {
     return NextResponse.json({ error: 'invalid_position_side' }, { status: 400 });
   }
+  // ── 말이 안 되는 비율을 「전량」으로 읽지 않는다 ──
+  //
+  //   예전에는 `Number(percent) || 100`이었다. 0·'abc'·null·false가 전부
+  //   **100%(전량 청산)**가 되었고, Gate 분기는 음수를 0으로 조인 뒤
+  //   「1계약 미만이면 전량」에 걸려 역시 전량을 닫았다. `true`는 1%,
+  //   `[50]`은 50%로 읽혔다. 정본 `closeQuantityFor`는 이미 "0%는 아무것도
+  //   하지 않음, 음수는 뜻이 없다 — 100%로 해석해 전량을 닫으면 최악"이라며
+  //   막고 있었지만, 라우트가 그 앞에서 0을 100으로 바꿔 넘겨 닿지 않았다.
+  //
+  //   비율은 여기서 **한 번** 읽고 두 거래소가 같은 값을 쓴다. 생략만
+  //   기본 100%이고(위 구조 분해), 그 밖에는 숫자이거나 숫자로 적힌
+  //   문자열이면서 0보다 커야 한다 — 거래소를 읽기도 전에 거절한다.
+  const percentReq = positionAmountOrNull(percent);
+  if (percentReq === null || !(percentReq > 0)) {
+    return NextResponse.json({ error: 'invalid_percent', ok: false, executed: false,
+      message: `청산 비율이 유효하지 않습니다 (${String(percent)}) — 추측해서 청산하지 않습니다` },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } });
+  }
 
   const creds = await loadFuturesCreds(sb, uid, body.connectionId);
   if (!creds.ok) return NextResponse.json({ error: creds.error, message: creds.message }, { status: creds.status });
@@ -79,7 +97,7 @@ export async function POST(req: NextRequest) {
         { status: 400, headers: { 'Cache-Control': 'no-store' } });
     }
 
-    const pct = Math.min(100, Math.max(0, Number(percent) || 100));
+    const pct = Math.min(100, percentReq);
     const want = Math.floor(Math.abs(size) * pct / 100);
     const full = pct >= 100 || want < 1 || want >= Math.abs(size);
 
@@ -135,7 +153,7 @@ export async function POST(req: NextRequest) {
 
   const { closePositionPercent } = await import('@/lib/exchanges/binanceFutures');
   const r = await closePositionPercent(
-    creds.key, creds.secret, String(symbol), positionSide, Number(percent) || 100, creds.testnet);
+    creds.key, creds.secret, String(symbol), positionSide, percentReq, creds.testnet);
 
   // **수동 청산은 기록에 남는다.** 자동매매가 연 포지션을 사람이 닫으면
   // 그 뒤로 재진입을 막는데(manualOverride), 왜 막혔는지를 되짚으려면
@@ -147,7 +165,7 @@ export async function POST(req: NextRequest) {
       result: r.success ? 'success' : 'failed',
       connectionId: body?.connectionId ?? null,
       detail: {
-        side: positionSide, percent: Number(percent) || 100,
+        side: positionSide, percent: percentReq,
         closedQty: r.closedQty, fullClose: r.fullClose,
         testnet: creds.testnet, message: r.message,
       },
