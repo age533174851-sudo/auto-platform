@@ -19,7 +19,7 @@ import {
   primaryCardOf, stopStrategyEffect,
   alertsOf, FEED_LAG_WARN_SEC,
   scheduleSummaryOf,
-  paperEvalViewOf,
+  paperEvalViewOf, paperAmountText,
 } from './autoOverview';
 import { evaluateBattle, DEFAULT_MIN_MARGIN } from '../strategies/dailyBattle';
 
@@ -483,6 +483,31 @@ export function runAutoOverviewTests() {
     assert(v.note.includes('최신인지 고르지 않았습니다'), v.note);
   });
 
+  test('숫자 epoch 평가 시각은 화면도 읽을 수 있는 ISO로 전달한다', () => {
+    for (const at of [0, -1, 1700000000000]) {
+      const v = paperEvalViewOf([EV(at, 'WAIT', '숫자 시각')]);
+      eq(v.kind, 'LATEST');
+      eq(v.pick!.atMs, at);
+      eq(v.pick!.at, new Date(at).toISOString());
+      eq(Date.parse(v.pick!.at), at);
+    }
+  });
+
+  test('날짜 범위 밖의 유한수가 확인된 평가보다 최신으로 선택되지 않는다', () => {
+    for (const at of [1e300, -1e300, 8640000000000001, -8640000000000001]) {
+      const alone = paperEvalViewOf([EV(at, 'BAD', '표시할 수 없는 시각')]);
+      eq(alone.kind, 'NO_TIME');
+      eq(alone.pick, null);
+      eq(alone.untimedEvals, 1);
+      const mixed = paperEvalViewOf([
+        EV('2026-12-04T18:00:00Z', 'WAIT', '확인된 시각'),
+        EV(at, 'BAD', '표시할 수 없는 시각'),
+      ]);
+      eq(mixed.pick!.code, 'WAIT');
+      eq(mixed.untimedEvals, 1);
+    }
+  });
+
   test('★ "완료된 평가 기록 없음"은 정말 없을 때만 적는다 (대조군)', () => {
     // 이 한 줄이 관문을 더한 것이 기능을 없앤 것이 아님을 고정한다.
     const v = paperEvalViewOf([{ enabled: true, evaluation: null }]);
@@ -532,5 +557,28 @@ export function runAutoOverviewTests() {
     assert(!src.includes('?? []'), '봇 목록을 빈 배열로 접고 있다');
     // NaN 비교자로 최신을 고르는 자리
     assert(!src.includes('.sort('), '카드가 다시 자기 안에서 정렬한다');
+  });
+
+  test('★ 모의 계좌 금액 — 못 읽은 칸을 0이나 다른 수로 적지 않는다', () => {
+    // `Number(raw)`로 읽던 때 실측: ' ' → "0 USDT", [] → "0 USDT",
+    // '0x32' → "50 USDT", true → "1 USDT", [99] → "99 USDT".
+    for (const bad of [' ', '\t', [], [99], '0x32', '0b101', true, false, 'abc', NaN, Infinity, null, undefined, '']) {
+      eq(paperAmountText(bad as any), '확인 불가', `입력 ${JSON.stringify(bad)}`);
+    }
+  });
+
+  test('모의 계좌 금액 — 읽힌 수는 그대로 적는다 (0·음수 포함)', () => {
+    eq(paperAmountText('10000'), '10,000 USDT');
+    eq(paperAmountText(1234.567), '1,234.57 USDT');
+    eq(paperAmountText(0), '0 USDT');
+    eq(paperAmountText('-12.5'), '-12.5 USDT');
+  });
+
+  test('★ 배선 — 개요 카드가 금액을 정본으로 적는다', () => {
+    const src = readFileSync(
+      join(process.cwd(), 'src/components/trading/PaperOperationsOverview.tsx'), 'utf8');
+    assert(src.includes('paperAmountText(data.account?.balance)'), '잔고를 정본으로 적지 않는다');
+    assert(src.includes('paperAmountText(data.account?.total_pnl)'), '누적 손익을 정본으로 적지 않는다');
+    assert(!/Number\(raw\)/.test(src), '카드가 다시 Number()로 금액을 읽는다');
   });
 }
