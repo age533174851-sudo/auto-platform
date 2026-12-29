@@ -63,3 +63,29 @@ export function ingestTargetsOf(rows: ConnectionRow[] | null | undefined): Inges
   }
   return out;
 }
+
+/**
+ * 관리자 호출(워커)이 훑을 사용자 목록.
+ *
+ * **못 읽었으면 `null`이다. 빈 배열로 바꾸지 않는다.** 빈 배열은 "연결이
+ * 있는 사용자가 없다"는 뜻이 되어, 라우트가 `ok:true · users:0`을 답하고
+ * 워커는 그것을 성공으로 읽는다 — 한 건도 안 모았는데 아무도 모른다.
+ * 오류가 같이 왔으면 함께 온 값도 믿지 않는다.
+ */
+export function ingestUserIdsOf(
+  rows: unknown,
+  error: unknown,
+): string[] | null {
+  if (error) return null;
+  if (!Array.isArray(rows)) return null;
+  const out = new Set<string>();
+  for (const r of rows) {
+    // Dropping an unreadable row would make a partial target list look complete.
+    // Do not manufacture user identities with String(null/object/number).
+    if (!r || typeof r !== 'object' || Array.isArray(r)
+      || typeof r.user_id !== 'string' || !r.user_id
+      || r.user_id.trim() !== r.user_id) return null;
+    out.add(r.user_id);
+  }
+  return Array.from(out);
+}
