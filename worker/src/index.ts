@@ -32,7 +32,7 @@ import { selectDueSchedules, shouldPollNow, POLL_INTERVAL_MS, lastEvaluationBrie
 import { exitMonitorPlan, exitMonitorOutcome, EXIT_MONITOR_INTERVAL_MS } from '../../src/lib/engine/exitMonitorSchedule';
 import { wakeCadenceHeaders } from '../../src/lib/engine/exitMonitorWake';
 import {
-  killSwitchSelfHealVerdict, connectionScanVerdict,
+  killSwitchSelfHealVerdict, connectionScanVerdict, selfHealInsertVerdict,
   type SelfHealLookup,
 } from '../../src/lib/risk/killSwitchSelfHeal';
 
@@ -510,17 +510,32 @@ async function monitorConnections() {
         `selfheal_unverified:${conn.id}`);
     }
     if (heal.insert) {
-      await sb().from('jobs').insert({
-        user_id: conn.user_id, connection_id: conn.id,
-        // **연결의 거래소를 그대로 적는다.** 예전에는 'binance'가 박혀
-        // 있었다. Gate 연결에 그 잡이 붙으면 jobExchangeCheck가 막는다 —
-        // 즉 킬스위치가 영원히 실행되지 않는다.
-        exchange: String(conn.exchange_id),
-        mode, action: 'KILL_SWITCH_EXECUTE',
-        payload: { actionMode: heal.actionMode || 'BC' },
-        status: 'PENDING', priority: 0, max_attempts: 10,
-        created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+      // **넣었다고 믿지 않는다.** supabase-js는 거부를 던지지 않고
+      // `{ error }`로 돌려준다. 결과를 버리면 생성이 거부돼도 켜진
+      // 킬스위치가 실행되지 않은 채 매 회차 조용히 같은 실패를 반복한다.
+      let ins: { error?: { code?: unknown } | null } | null = null;
+      try {
+        ins = await sb().from('jobs').insert({
+          user_id: conn.user_id, connection_id: conn.id,
+          // **연결의 거래소를 그대로 적는다.** 예전에는 'binance'가 박혀
+          // 있었다. Gate 연결에 그 잡이 붙으면 jobExchangeCheck가 막는다 —
+          // 즉 킬스위치가 영원히 실행되지 않는다.
+          exchange: String(conn.exchange_id),
+          mode, action: 'KILL_SWITCH_EXECUTE',
+          payload: { actionMode: heal.actionMode || 'BC' },
+          status: 'PENDING', priority: 0, max_attempts: 10,
+          created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+        });
+      } catch { ins = { error: { code: null } }; }
+      const iv = selfHealInsertVerdict({
+        failed: ins ? !!ins.error : null,
+        code: ins?.error?.code == null ? null : String(ins.error.code),
       });
+      if (iv.attention) {
+        await alert('system', 'warning', '킬스위치 자가복구 잡 생성 실패',
+          { Connection: String(conn.id), Mode: mode, 이유: iv.reason },
+          `selfheal_insert_failed:${conn.id}`);
+      }
     }
   }
 }
