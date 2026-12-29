@@ -69,10 +69,19 @@ export async function readConnectionWallet(
 ): Promise<WalletRead> {
   if (!connectionId) return fail('', 'missing_connectionId', 400);
 
-  const { data: conn } = await (sb.from('exchange_connections') as any)
+  const connRes = await (sb.from('exchange_connections') as any)
     .select('id, exchange_id, api_key, api_secret_enc, encrypted_secret, has_withdrawal, is_testnet')
     .eq('id', connectionId).eq('user_id', userId).maybeSingle();
 
+  // **조회 실패는 "연결 없음"이 아니다.** `error`를 버리면 DB가 잠깐
+  // 실패한 순간 `data`가 null이고, 사용자는 「지워졌거나 내 연결이
+  // 아닙니다」를 받는다 — 지갑 개요는 방금 목록에서 읽은 id로 부르므로
+  // 그 말은 언제나 거짓이다. 현물 주문 경로와 같은 코드·상태를 쓴다.
+  if (!connRes || connRes.error) {
+    return fail(connectionId, 'connection_unreadable', 503,
+      '거래소 연결 정보를 읽지 못했습니다 — 연결이 없다는 뜻이 아닙니다');
+  }
+  const conn = connRes.data;
   if (!conn) return fail(connectionId, 'connection_not_found', 404);
 
   // 지원 거래소인가.

@@ -26,12 +26,11 @@ export async function GET(req: NextRequest) {
   const connectionId = req.nextUrl.searchParams.get('connectionId');
   if (!connectionId) return NextResponse.json({ error: 'missing_connectionId' }, { status: 400 });
 
-  const { data: conn } = await (sb.from('exchange_connections') as any)
-    .select('id, exchange_id, api_key, api_secret_enc, encrypted_secret, has_withdrawal, is_testnet')
-    .eq('id', connectionId).eq('user_id', uid).maybeSingle();
-
-  if (!conn) return NextResponse.json({ error: 'connection_not_found' }, { status: 404 });
-
+  // **연결도 여기서 따로 읽지 않는다.** 예전에는 이 자리에서 한 번 더
+  // 읽고 `error`를 버려, DB 조회 실패를 404 `connection_not_found`로
+  // 답했다. 연결 판단(없음 404 · 못 읽음 503)은 readConnectionWallet 한
+  // 곳에 있다.
+  //
   // **조회는 readWallet 한 곳에 있다.** 지갑 개요(연결 여럿)가 같은
   // 함수를 쓴다 — 라우트 안에 두면 개요 쪽이 사본을 갖게 되고,
   // 그때 한쪽만 고쳐진다.
