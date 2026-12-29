@@ -177,10 +177,14 @@ const EMPTY = (code: PerfCode, note: string, cash: CashFlow): EquityPerformance 
  * 스냅샷이 없으면 아무 숫자도 만들지 않는다 — 그게 정직한 상태다.
  */
 export function equityPerformanceOf(snaps: EquitySnapshot[]): EquityPerformance {
-  const all = (Array.isArray(snaps) ? snaps : [])
-    .filter(s => num(s?.takenAt) != null)
+  const rows = (Array.isArray(snaps) ? snaps : []).filter(s => s != null);
+  const all = rows
+    .filter(s => num(s.takenAt) != null)
     .sort((a, b) => Number(a.takenAt) - Number(b.takenAt));
-  const cash = cashFlowOf(all);
+  // 입출금은 **시각을 못 읽은 행까지** 센다. 시각이 없으면 곡선에는 못
+  // 올리지만, 그 행의 입금을 버리면 순입출금이 '완전한' 숫자처럼 나오고
+  // 버린 입금이 그대로 매매 수익으로 둔갑한다.
+  const cash = cashFlowOf(rows);
 
   if (all.length === 0) {
     return EMPTY('NO_SNAPSHOTS',

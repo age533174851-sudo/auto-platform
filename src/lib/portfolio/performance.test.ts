@@ -51,6 +51,55 @@ export function runPerformanceTests() {
     eq(c.deposit, 500); eq(c.withdrawal, 200); eq(c.net, 300);
   });
 
+  test('시각을 못 읽은 기록의 입금도 입출금에서 빠뜨리지 않는다', () => {
+    // 시각을 못 읽은 행은 곡선에서 뺀다. 하지만 그 행의 입금 $900까지
+    // 버리면 순입출금이 0으로 "완전히" 계산되고, 그 $900이 통째로
+    // 매매 수익(+$1,000)으로 둔갑한다.
+    const p = equityPerformanceOf([
+      S({ takenAt: T0, totalEquity: 1000, deposit: 0, withdrawal: 0 }),
+      S({ takenAt: NaN, totalEquity: null, deposit: 900, withdrawal: 0 }),
+      S({ takenAt: T0 + DAY, totalEquity: 2000, deposit: 0, withdrawal: 0 }),
+    ]);
+    eq(p.cashFlow.deposit, 900, '시각을 못 읽은 행의 입금을 버렸다');
+    eq(p.cashFlow.net, 900);
+    eq(p.tradingPnl, 100, '버린 입금이 매매 수익으로 둔갑했다');
+  });
+
+  test('시각을 못 읽은 기록의 입출금을 모르면 매매 손익도 모른다', () => {
+    const p = equityPerformanceOf([
+      S({ takenAt: T0, totalEquity: 1000, deposit: 0, withdrawal: 0 }),
+      S({ takenAt: NaN, totalEquity: null, deposit: null, withdrawal: null }),
+      S({ takenAt: T0 + DAY, totalEquity: 2000, deposit: 0, withdrawal: 0 }),
+    ]);
+    eq(p.cashFlow.complete, false, '못 읽은 입출금 구간을 세지 않았다');
+    eq(p.tradingPnl, null);
+  });
+
+  const untimedFlows = [
+    { name: '시각 미상 출금을 매매 손실로 세지 않는다', time: NaN, equity: null,
+      deposit: 0, withdrawal: 500, end: 600, net: -500, pnl: 100, complete: true },
+    { name: '시각 미상 입금과 출금을 함께 반영한다', time: NaN, equity: null,
+      deposit: 900, withdrawal: 100, end: 2000, net: 800, pnl: 200, complete: true },
+    { name: '시각 미상 출금액을 모르면 매매 손익을 확정하지 않는다', time: NaN, equity: null,
+      deposit: 0, withdrawal: null, end: 2000, net: null, pnl: null, complete: false },
+    { name: '잘못된 시각의 자산 값은 곡선과 고점에 넣지 않는다', time: Infinity, equity: 2500,
+      deposit: 900, withdrawal: 0, end: 2000, net: 900, pnl: 100, complete: true },
+  ];
+  for (const c of untimedFlows) test(c.name, () => {
+    // 입력 순서와 무관하게 자산 곡선은 확인된 시점, 입출금은 모든 구간을 본다.
+    const p = equityPerformanceOf([
+      S({ takenAt: T0 + DAY, totalEquity: c.end, deposit: 0, withdrawal: 0 }),
+      S({ takenAt: c.time, totalEquity: c.equity, deposit: c.deposit, withdrawal: c.withdrawal }),
+      S({ takenAt: T0, totalEquity: 1000, deposit: 0, withdrawal: 0 }),
+    ]);
+    eq(p.cashFlow.net, c.net);
+    eq(p.cashFlow.complete, c.complete);
+    eq(p.tradingPnl, c.pnl);
+    eq(p.startEquity, 1000); eq(p.currentEquity, c.end);
+    eq(p.startedAt, T0); eq(p.lastAt, T0 + DAY);
+    eq(p.peakEquity, Math.max(1000, c.end));
+  });
+
   test('입출금 기록이 하나도 없으면 0이 아니라 null이다', () => {
     const c = cashFlowOf([S(), S()]);
     eq(c.deposit, null); eq(c.net, null);
