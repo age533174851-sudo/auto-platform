@@ -13,6 +13,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { errorTextOf } from '@/lib/http/errorText';
 import { C, FS, NUM, ghostBtn, input, fmtPrice, pnlColor } from './theme';
 import { useTerminal } from './TerminalContext';
+import { paperDepositAmountOrNull } from '@/lib/trading/paperDepositInput';
 
 const PRESETS = [1000, 5000, 10000, 50000];
 
@@ -82,6 +83,9 @@ export function PaperWallet({ dense, acct, err, onChanged }: {
   const [amount, setAmount] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  // 서버와 같은 정본으로 읽는다. `Number(amount)` 는 '0x10' 을 16 으로 바꿔
+  // 서버 관문이 볼 원문을 지웠다 — 16 USDT 가 충전되고 초기자본도 올랐다.
+  const depositAmount = paperDepositAmountOrNull(amount);
 
   const post = async (payload: Record<string, any>) => {
     if (!auth) { setMsg({ ok: false, text: '로그인이 필요합니다' }); return; }
@@ -217,15 +221,15 @@ export function PaperWallet({ dense, acct, err, onChanged }: {
             <input value={amount} onChange={e => setAmount(e.target.value)}
               inputMode="decimal" placeholder="금액 (USDT)"
               style={{ ...input, flex: 1, minHeight: 32, fontSize: FS.small }}/>
-            <button onClick={() => post({ action: 'deposit', amount: Number(amount) })}
-              disabled={busy || !(Number(amount) > 0)}
+            <button onClick={() => depositAmount != null && post({ action: 'deposit', amount: depositAmount })}
+              disabled={busy || depositAmount == null}
               style={{
                 minWidth: 66, minHeight: 32, borderRadius: 7,
                 background: C.accentBg, color: C.accent,
                 border: `1px solid ${C.accent}55`,
                 fontSize: FS.small, fontWeight: 700,
-                cursor: busy || !(Number(amount) > 0) ? 'default' : 'pointer',
-                opacity: busy || !(Number(amount) > 0) ? 0.5 : 1,
+                cursor: busy || depositAmount == null ? 'default' : 'pointer',
+                opacity: busy || depositAmount == null ? 0.5 : 1,
               }}>
               {busy ? '…' : '넣기'}
             </button>
