@@ -97,12 +97,28 @@ export async function POST(req: NextRequest) {
   // 예전 이 자리는 시장을 안 보고 선물 `getPremiumIndex`(만료된 캐시도
   // 돌려준다)를 불러서, 현물 포지션에서는 감시기가 보는 값과 다른 값으로
   // "걸자마자 발동하는가"를 물었다.
+  //
+  // **방향을 모르면 저장하지 않는다.** 예전 이 자리는
+  // `String(pos.side || '').toUpperCase() === 'LONG'`이었다. 'LONG'이 아닌
+  // 모든 것(null · '' · 'BUY' · ' long ')이 숏이 되어, 지어낸 방향으로 검사한
+  // 뒤 「저장했습니다」를 답했다. 감시기는 같은 줄을 `exitSide`로 읽어
+  // 방향을 모르면 닫지 않으므로, 그 손절은 한 번도 발동하지 않는다.
+  // 판정은 정본 `exitSide` 하나다 — 여기서 또 적으면 언젠가 갈린다.
+  const { exitSide } = await import('@/lib/engine/exitRules');
+  const dir = exitSide(pos.side);
+  if (dir == null) {
+    return NextResponse.json({
+      ok: false, error: 'side_unreadable',
+      message: '포지션 방향(LONG/SHORT)을 읽지 못해 손절·익절을 바꾸지 않았습니다'
+        + ' — 방향을 모르면 걸자마자 발동하는지 확인할 수 없습니다',
+    }, { status: 409, headers: { 'Cache-Control': 'no-store' } });
+  }
+  const long = dir === 'LONG';
+
   const { readPaperMarkPrice, paperPriceFailed } =
     await import('@/lib/engine/paperPriceSource');
   const px = await readPaperMarkPrice(pos.market, String(pos.symbol));
   const mark: number | null = paperPriceFailed(px) ? null : px.price;
-
-  const long = String(pos.side || '').toUpperCase() === 'LONG';
 
   // 시세를 못 읽었으면 방향 검사를 **건너뛰지 않는다** — 진입가로라도 본다.
   // 아무 검사 없이 통과시키면, 조회가 실패한 순간에만 즉시 발동하는 값이

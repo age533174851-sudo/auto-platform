@@ -466,6 +466,34 @@ function modifyRouteFacts() {
     eq(r.json.error, 'update_failed');
   });
 
+  // ── 방향을 못 읽은 포지션 ──
+  //
+  // 예전 판정은 `String(side).toUpperCase() === 'LONG'` 이었다. 'LONG'이 아닌
+  // **모든 것**(null · '' · 'BUY' · 'abc')이 숏이 되어, 「숏 손절은 기준가
+  // 위」라는 지어낸 방향으로 검사하고 저장한 뒤 「확인했습니다」를 답했다.
+  // `paper_positions.side`에는 CHECK가 없다(010). 감시기는 같은 줄을
+  // `exitSide`로 읽어 **방향을 모르면 닫지 않으므로**, 사용자는 걸었다고
+  // 믿는 손절이 한 번도 발동하지 않는다. 판정은 정본 `exitSide` 하나다.
+  for (const side of [null, '', 'BUY', 'abc', 1]) {
+    test(`★ 수정: 방향을 못 읽으면(${JSON.stringify(side)}) 저장하지 않는다 — 숏으로 지어내지 않는다`, async () => {
+      // 숏으로 읽으면 통과하는 값(기준가 3000 위의 손절)을 준다.
+      const r = await hitPaperRoute('modify', { positionId: 'p1', stopLoss: 3100 },
+        { data: { ...openPos, side }, error: null }, 'u-1');
+      eq(r.status, 409, JSON.stringify(r.json));
+      eq(r.json.ok, false);
+      eq(r.json.error, 'side_unreadable');
+      eq(r.updates, 0, '방향을 모르는 포지션의 손절을 고쳤다');
+    });
+  }
+
+  test('수정: 소문자·공백 방향은 정본처럼 읽는다 (" long " → 롱)', async () => {
+    const r = await hitPaperRoute('modify', { positionId: 'p1', stopLoss: 3100 },
+      { data: { ...openPos, side: ' long ' }, error: null }, 'u-1');
+    eq(r.status, 400, JSON.stringify(r.json));
+    eq(r.json.error, 'stop_wrong_side');
+    eq(r.updates, 0);
+  });
+
   // ────────────────────────────────────────────────────────────────
   // 레버리지 줄 — **확인창이 배율을 지어내지 않는다**
   //
