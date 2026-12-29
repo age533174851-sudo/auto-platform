@@ -8,7 +8,7 @@
 // (그게 맞다 — 남의 손절을 지우는 것이 가장 큰 사고다), 그 손절은
 // 거래소에 계속 남는다.
 import { test, eq, assert } from '../../test/harness';
-import { stopLedgerVerdict, pickStopLedgerRow } from './stopLedger';
+import { stopLedgerVerdict, pickStopLedgerRow, hasStopOrderId } from './stopLedger';
 import { ladderEntryClientOrderId } from '../strategies/ladderIds';
 
 export function runStopLedgerTests() {
@@ -60,6 +60,22 @@ export function runStopLedgerTests() {
 
   test('공백만 있는 번호는 번호가 아니다', () => {
     eq(stopLedgerVerdict({ newOrderId: '   ', targetFound: true, writeOk: true }).code, 'NO_ORDER_ID');
+  });
+
+  test('★ 같은 파일의 정본(hasStopOrderId)이 번호가 아니라는 글자로는 옛 손절을 취소하지 않는다', () => {
+    // `String(undefined)` · `String(null)` 은 글자가 되고 truthy 다. 장부 줄을
+    // 고르는 쪽(`pickStopLedgerRow`)은 이미 정본으로 "번호 없음"이라 읽는데
+    // 이 판정만 "적었다 → 옛 손절 취소"로 답하면, 청산 감시는 그 글자를
+    // 남길 번호로 넘겨 `cancelOtherStops` 가 **방금 건 진짜 손절까지** 지운다.
+    for (const bogus of ['undefined', 'null', '0', ' undefined ']) {
+      const v = stopLedgerVerdict({ newOrderId: bogus, targetFound: true, writeOk: true });
+      eq(v.code, 'NO_ORDER_ID', `newOrderId=${JSON.stringify(bogus)}`);
+      eq(v.cancelOld, false, `newOrderId=${JSON.stringify(bogus)}`);
+      eq(v.recorded, false, `newOrderId=${JSON.stringify(bogus)}`);
+      eq(v.cancelOld, hasStopOrderId(bogus), `정본과 갈림: ${JSON.stringify(bogus)}`);
+    }
+    // 진짜 번호는 그대로 기록·취소가 열린다 — 막는 쪽으로 과하게 움직이지 않는다.
+    eq(stopLedgerVerdict({ newOrderId: '8800012345', targetFound: true, writeOk: true }).code, 'RECORDED');
   });
 
   console.log('[손절 이동 — 어느 줄에 적는가]');

@@ -73,7 +73,11 @@ export function stopLedgerVerdict(i: {
   writeOk: boolean | null;
 }): StopLedgerVerdict {
   const id = String(i.newOrderId ?? '').trim();
-  if (!id) {
+  // **번호인가는 정본 하나가 답한다** — 아래 `hasStopOrderId`. 여기서
+  // `!id`만 보면 `"undefined"`·`"null"`·`"0"`이 번호로 통과해 옛 손절
+  // 취소가 열리고, 호출부는 그 글자를 '남길 번호'로 넘겨 방금 건 손절까지
+  // 지운다. 같은 파일의 `pickStopLedgerRow`는 이미 정본을 쓴다.
+  if (!hasStopOrderId(id)) {
     return {
       code: 'NO_ORDER_ID', recorded: false, cancelOld: false,
       reason: '거래소가 새 손절의 주문 번호를 주지 않았습니다 — 적을 것이 없어 '
