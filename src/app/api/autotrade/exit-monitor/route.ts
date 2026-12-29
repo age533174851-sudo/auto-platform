@@ -178,7 +178,9 @@ async function runPositionGuards(
       const verdict = checkPositionGuard({
         symbol: d.symbol,
         side: d.side,
-        entryPrice: snap.entryPrice ?? 0,
+        // **못 읽었으면 null이다.** 0으로 넘기면 초기 거리가 청산가
+        // 전체가 되어 정상 포지션이 "청산 근접"으로 닫힌다.
+        entryPrice: snap.entryPrice,
         // **못 읽었으면 null이다.** 0으로 넘기면 "청산가를 지났다"가 되어
         // 멀쩡한 포지션이 강제 청산된다.
         markPrice: snap.markPrice,
