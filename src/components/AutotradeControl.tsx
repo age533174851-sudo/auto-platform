@@ -33,6 +33,7 @@ import { recoveryPlan } from '@/lib/engine/mismatchRecovery';
 import {
   RECONCILE_STEPS, reconcileRunOf, blockCountsOf, type StepResult,
 } from '@/lib/engine/reconcilePlan';
+import { orderReconcileView } from '@/lib/autotrade/orderReconcileView';
 import {
   leverageLadder, tierAllowedIn, TIER_LIMITS, DEFAULT_SAFETY_BUFFER_PCT,
   type RiskTier, type TierLimit,
@@ -302,21 +303,13 @@ export default function AutotradeControl({ onSnapshot, onReload }: {
       const r = await fetch(`/api/orders/reconcile?connectionId=${encodeURIComponent(connId)}`,
         { headers: { Authorization: auth } });
       const j = await r.json();
-      // 몇 건을 어떻게 했는지 그대로 보여준다. 모르면 다시 눌러야 하는지
-      // 알 수 없고, "확정했다"만 뜨면 아직 남은 것을 놓친다.
       // **몇 건을 어떻게 했는지 그대로 보여준다.** '확정했다'만 뜨면
       // 아직 남은 것을 놓치고, 다시 눌러야 하는지도 알 수 없다.
-      const still = Number(j?.stillUnknown) || 0;
-      // 거래소에 **열려 있다고 확인된** 건수는 '모름'이 아니다. 섞어서
-      // 적으면 끝나지 않은 주문을 고장으로 읽는다.
-      const open = Number(j?.stillOpen) || 0;
-      setMsg({ ok: !!j?.ok, text: j?.ok
-        ? `대조 완료 — ${j?.resolved ?? 0}건 확정`
-          + (open ? ` · ${open}건은 거래소에 아직 열려 있음` : '')
-          + (still ? ` · ${still}건은 거래소에도 없어 아직 모름` : '')
-          + (still ? ' (거래소에 없다고 성공으로 확정하지 않았습니다)' : '')
-        : errorTextOf(j, `대조 실패 (${r.status})`) });
-      if (j?.ok) {
+      // 건수 읽기·사람 확인 필요·못 읽은 건수 판정은 정본 한 곳이다 —
+      // [모두 자동 대조]도 같은 함수를 쓴다.
+      const v = orderReconcileView(r.ok, j);
+      setMsg({ ok: !v.blocked, text: v.requestOk ? v.text : errorTextOf(j, `대조 실패 (${r.status})`) });
+      if (v.requestOk) {
         load();
         // ── 대조 뒤에 점검을 **자동으로 다시 돌린다** ──
         //
@@ -361,27 +354,26 @@ export default function AutotradeControl({ onSnapshot, onReload }: {
       const r = await fetch(`/api/orders/reconcile?connectionId=${encodeURIComponent(connId)}`,
         { headers: { Authorization: auth } });
       const j = await r.json();
-      const okOrders = r.ok && j?.ok !== false;
-      const resolved = Number(j?.resolved) || 0;
-      const still = Number(j?.stillUnknown) || 0;
+      // 건수를 여기서 다시 세지 않는다 — 판정은 `orderReconcileView` 한 곳.
+      // **사람 확인 필요 건과 못 읽은 건수는 통과가 아니다.**
+      const v = orderReconcileView(r.ok, j);
+      const okOrders = v.requestOk;
+      const still = v.counts.stillUnknown;
       const note = '/api/orders/reconcile가 함께 처리';
 
       for (const id of ['OPEN_ORDERS', 'ORDER_HISTORY'] as const) {
         push(id, okOrders ? 'OK' : 'FAILED', null, okOrders ? note : errorTextOf(j, `실패 (${r.status})`));
       }
-      const stillOpenN = Number(j?.stillOpen) || 0;
-      push('MATCH_UNKNOWN', okOrders ? 'OK' : 'FAILED', resolved,
-        okOrders
-          ? `${resolved}건 확정`
-            + (stillOpenN ? ` · ${stillOpenN}건은 거래소에 아직 열려 있음` : '')
-            + (still ? ` · ${still}건은 거래소에도 없어 아직 모름` : '')
-          : errorTextOf(j, `실패 (${r.status})`));
+      push('MATCH_UNKNOWN', v.matchState, v.counts.resolved,
+        okOrders ? v.text.replace(/^대조 완료 — /, '') : errorTextOf(j, `실패 (${r.status})`));
       // **거래소에도 없는 것을 성공으로 확정하지 않는다.**
-      push('SETTLE_LOCAL_ONLY', okOrders ? (still > 0 ? 'FAILED' : 'OK') : 'FAILED',
+      push('SETTLE_LOCAL_ONLY', v.settleState,
         null,
-        still > 0 ? `${still}건은 최종 상태를 못 찾았습니다 — 지우지 않고 남겨 둡니다` : note);
+        !okOrders ? errorTextOf(j, `실패 (${r.status})`)
+          : still == null ? '남은 미확정 건수를 읽지 못했습니다 — 없다는 뜻이 아닙니다'
+          : still > 0 ? `${still}건은 최종 상태를 못 찾았습니다 — 지우지 않고 남겨 둡니다` : note);
 
-      if (!okOrders || still > 0) {
+      if (v.blocked) {
         // 여기가 안 풀리면 뒤 단계의 비교가 뜻을 잃는다.
         setMsg({ ok: false, text: reconcileRunOf(steps).summary });
         load();
