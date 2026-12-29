@@ -26,6 +26,8 @@
 // 체결가를 못 읽으면 계산하지 않는다 — 참고가로 대신하지 않는다.
 // 그게 지금 고치는 고장 자체다.
 
+import { decimalsOf } from '../kernel/quantize';
+
 export interface FillBasis {
   /** 이 값들로 보호주문 가격을 계산해도 되는가 */
   ok: boolean;
@@ -105,7 +107,11 @@ export function roundTrigger(
   const eps = 1e-9;
   const n = p0 / tick;
   const k = up ? Math.ceil(n - eps) : Math.floor(n + eps);
-  const dec = Math.max(0, Math.min(12, Math.round(-Math.log10(tick))));
+  // 자릿수는 **단위의 글자에서** 읽는다(`decimalsOf`, 수량 격자와 같은 정본).
+  // `round(-log10(tick))`은 0.05·0.25·0.025에서 한 자리를 덜 줘서, 격자에
+  // 맞춘 값을 다시 잘라 한 칸 진입 쪽으로 옮기거나 격자 밖으로 내보냈다
+  // (LONG 손절 100.37 · 호가 0.05 → 100.35 → toFixed(1) → 100.4).
+  const dec = Math.min(12, decimalsOf(tick));
   const p = Number((k * tick).toFixed(dec));
   if (!(p > 0)) return { price: null, note: `${p0}을 호가 단위 ${tick}에 맞추면 0이 됩니다` };
   return { price: p, note: p === p0 ? '' : `${p0} → ${p} (호가 단위 ${tick})` };
