@@ -1,5 +1,6 @@
 // src/app/api/stocks/route.ts — US stocks via Polygon or Finnhub, mock fallback
 import { NextRequest, NextResponse } from 'next/server';
+import { stockQuoteRow, mockStockRow, firstPositivePrice, stockFeedStatus } from '@/lib/markets/stockQuote';
 export const dynamic = 'force-dynamic';
 
 const KRW_FALLBACK = 1375;
@@ -54,11 +55,12 @@ export async function GET(req: NextRequest) {
           const snap = snaps.find(x => x.ticker === stock.id);
           const m = MOCK_USD[stock.id] ?? { p: 0, c: 0 };
           if (!snap) {
-            data.push({ ...stock, price: Math.round(m.p * krw), priceUsd: m.p, change24h: m.c, category:'stock', status:'mock' });
+            data.push(mockStockRow(stock, m, krw));
           } else {
-            const usd = snap.day?.c ?? snap.prevDay?.c ?? m.p;
-            const ch  = snap.todaysChangePerc ?? m.c;
-            data.push({ ...stock, price: Math.round(usd * krw), priceUsd: +usd.toFixed(2), change24h: +ch.toFixed(2), category:'stock', status:'live' });
+            // 장 시작 전 `day.c` 는 0 이다 — 0 은 가격이 아니므로 전일 종가로 간다.
+            // 못 읽은 칸에 예시 값을 끼워 live 로 적지 않는다(`stockQuoteRow`).
+            data.push(stockQuoteRow(stock, firstPositivePrice(snap.day?.c, snap.prevDay?.c),
+              snap.todaysChangePerc, m, krw));
           }
         }
       }
@@ -78,10 +80,8 @@ export async function GET(req: NextRequest) {
       for (const res of results) {
         if (res.status !== 'fulfilled' || !res.value.d) continue;
         const { stock, d } = res.value;
-        const usd = d.c ?? 0;
         const m   = MOCK_USD[stock.id] ?? { p: 0, c: 0 };
-        data.push({ ...stock, price: Math.round((usd || m.p) * krw), priceUsd: +(usd || m.p).toFixed(2),
-          change24h: +((d.dp ?? m.c)).toFixed(2), category:'stock', status: usd > 0 ? 'live' : 'mock' });
+        data.push(stockQuoteRow(stock, d.c, d.dp, m, krw));
       }
     } catch { /* fall to eodhd */ }
   }
@@ -101,11 +101,9 @@ export async function GET(req: NextRequest) {
       for (const res of results) {
         if (res.status !== 'fulfilled' || !res.value.d) continue;
         const { stock, d } = res.value;
-        const usd = parseFloat(d.close) || 0;
-        const ch  = parseFloat(d.change_p) || 0;
         const m   = MOCK_USD[stock.id] ?? { p: 0, c: 0 };
-        data.push({ ...stock, price: Math.round((usd || m.p) * krw), priceUsd: +(usd || m.p).toFixed(2),
-          change24h: +(ch || m.c).toFixed(2), category:'stock', status: usd > 0 ? 'live' : 'mock' });
+        // 예전 `ch || m.c` 는 실제 0% 를 예시 변화율로 바꿨다.
+        data.push(stockQuoteRow(stock, d.close, d.change_p, m, krw));
       }
     } catch { /* fall to mock */ }
   }
@@ -113,12 +111,12 @@ export async function GET(req: NextRequest) {
   if (data.length === 0) {
     source = 'mock';
     for (const stock of stocks) {
-      const m = MOCK_USD[stock.id] ?? { p: 0, c: 0 };
-      data.push({ ...stock, price: Math.round(m.p * krw), priceUsd: m.p, change24h: m.c, category:'stock', status:'mock' });
+      data.push(mockStockRow(stock, MOCK_USD[stock.id] ?? { p: 0, c: 0 }, krw));
     }
   }
 
-  return NextResponse.json({ ok:true, source, status: source==='mock'?'mock':'live',
+  // 공급자 이름이 아니라 **줄**을 보고 정한다. 전부 예시면 live 가 아니다.
+  return NextResponse.json({ ok:true, source, status: stockFeedStatus(data),
     failoverChain: ['polygon','finnhub','eodhd','mock'],
     activeSource: source,
     updatedAt: new Date().toISOString(), krw, data },
