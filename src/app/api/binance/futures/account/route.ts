@@ -117,6 +117,11 @@ export async function GET(req: NextRequest) {
     exchange: 'binance',
     balances:  bal.success ? bal.balances : [],
     positions,
+    // **포지션 조회 성패를 싣는다** — Gate(`gateAccount`)와 같은 모양.
+    // 실패하면 위 `positions` 는 `[]` 이고, 깃발 없이 빈 배열만 보내면
+    // 화면은 「열린 포지션이 없습니다」로, 살아 있는 손절은 「포지션 없는
+    // 보호 주문 — 취소하세요」로 그린다.
+    positionsReadable: pos.success === true,
     // ── **미체결 주문을 응답에 싣는다** ──
     //
     // 이 라우트는 위에서 이미 openOrders를 읽어 놓고, TP/SL 가격만 뽑은 뒤
