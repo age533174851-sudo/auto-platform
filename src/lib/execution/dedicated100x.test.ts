@@ -401,6 +401,34 @@ export async function runDedicated100xTests() {
     eq(stopReattachVerdict({}).code, 'NO_PLANNED_STOP');
   });
 
+  test('번호가 아닌 손절 번호 글자("undefined"·"null"·"0")는 「이미 걸림」이 아니다 (#1089)', () => {
+    // `String(undefined)`가 장부에 남은 줄이다. 정본 `hasStopOrderId`는
+    // 이것을 번호 없음으로 읽는데, 재부착 판정만 truthy로 읽어 조용히
+    // ALREADY_ATTACHED로 넘겼다 — 확인하지 않은 보호를 있다고 적는 것이다.
+    for (const raw of ['undefined', 'null', '0', '  ', ' undefined ']) {
+      const v = stopReattachVerdict({ sl_order_id: raw, stop_loss: 49_000 });
+      assert(v.code !== 'ALREADY_ATTACHED', `"${raw}"를 손절 번호로 읽었다`);
+      eq(v.code, 'STOP_ID_UNREADABLE');
+      // 새 주문은 보내지 않는다 — 거래소에 이미 걸려 있을 수 있다(#1089).
+      eq(v.attach, false, `"${raw}"에서 손절을 새로 건다 — 중복 손절 위험`);
+      eq(v.stopPrice, null);
+      assert(v.note.includes('손절 복구 확인 불가'), `"${raw}": 확인 못 한 사실이 기록에 남지 않는다`);
+    }
+    // 진짜 번호는 그대로 「이미 걸림」이다 — 과잉 차단 없음
+    for (const id of ['123456789012345678', 987654, 'x']) {
+      eq(stopReattachVerdict({ sl_order_id: id, stop_loss: 1 }).code, 'ALREADY_ATTACHED');
+    }
+    // 비어 있는 칸은 기존대로 복구 대상이다
+    for (const empty of [null, undefined, '', 0]) {
+      eq(stopReattachVerdict({ sl_order_id: empty, stop_loss: 49_000 }).code, 'ATTACH');
+    }
+    // 정책이 먼저다 — 고정 손절 없는 프로필은 글자가 깨져 있어도 NO_FIXED_SL
+    eq(stopReattachVerdict({ sl_order_id: 'undefined', stop_policy: 'NO_FIXED_SL', stop_loss: 1 }).code,
+      'NO_FIXED_SL');
+    // 청산 주문은 그대로 REDUCE_ONLY
+    eq(stopReattachVerdict({ sl_order_id: 'undefined', reduce_only: true }).code, 'REDUCE_ONLY');
+  });
+
   test('복구 직전 포지션: 못 읽은 것·깨진 수량은 UNKNOWN이지 FLAT이 아니다 (#479)', () => {
     for (const raw of [null, undefined, '', '  ', 'bad', 'NaN', NaN, Infinity, '0.003XYZ', {}, true]) {
       eq(reattachPositionEvidence(raw).kind, 'UNKNOWN', `${String(raw)}을 '포지션 없음'으로 읽었다`);
