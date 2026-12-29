@@ -4,6 +4,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { confirmDialog } from '@/lib/confirm/dialog';
 import { canAccessAdmin, type UserRole } from '@/lib/auth';
 import { getSessionAndRole } from '@/lib/auth/clientRole';
+import { readAuditLogsResponse, auditLogsFailed } from '@/lib/ui/adminAuditLogs';
 
 // ── Theme ─────────────────────────────────────────────────────
 // 팔레트는 공용 하나만 쓴다. 복사본을 두면 테마를 바꿨을 때
@@ -58,6 +59,8 @@ export default function AdminPage() {
   const [connections, setConns]   = useState<any[]>([]);
   const [strategies, setStrats]   = useState<any[]>([]);
   const [auditLogs, setAudit]     = useState<any[]>([]);
+  // 감사 로그를 못 읽었으면 그 이유. 있으면 「로그 없음」을 그리지 않는다.
+  const [auditErr, setAuditErr]   = useState<string|null>(null);
   const [stats, setStats]         = useState<any>(null);
   const [notices, setNotices]     = useState<any[]>([]);
   const [maintenance, setMaint]   = useState(false);
@@ -89,8 +92,15 @@ export default function AdminPage() {
         const d = await apiCall('strategy_status', token);
         setStrats(d.strategies??[]);
       } else if (t==='audit') {
-        const d = await apiCall('audit_logs', token);
-        setAudit(d.logs??[]);
+        // `apiCall`은 상태를 버리므로 여기서는 직접 읽는다. 실패 응답을
+        // 빈 목록으로 읽지 않는다 — 판정은 정본 한 곳에 있다.
+        // 네트워크 실패도 못 읽은 것이다 — 아래 `catch {}` 로 빠지면 「로그 없음」이 남는다.
+        const res = await fetch('/api/admin?action=audit_logs', {
+          headers: { 'Authorization': `Bearer ${token}` },
+        }).catch(() => null);
+        const v = readAuditLogsResponse(!!res?.ok, res ? await res.json().catch(() => null) : null);
+        if (auditLogsFailed(v)) { setAudit([]); setAuditErr(v.reason); }
+        else { setAudit(v.logs); setAuditErr(null); }
       } else if (t==='stats') {
         const d = await apiCall('stats', token);
         setStats(d.stats || null);
@@ -397,7 +407,9 @@ export default function AdminPage() {
                 </div>
               </Card>
             ))}
-            {auditLogs.length===0 && <div style={{color:T.muted,fontSize:13,textAlign:'center',padding:24}}>로그 없음</div>}
+            {auditErr
+              ? <div style={{color:T.ylw,fontSize:13,textAlign:'center',padding:24}}>{auditErr}</div>
+              : auditLogs.length===0 && <div style={{color:T.muted,fontSize:13,textAlign:'center',padding:24}}>로그 없음</div>}
           </div>
         )}
 

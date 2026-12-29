@@ -8,6 +8,8 @@ import { getSupabaseAdmin } from '@/lib/supabase/admin';
 // 호출부마다 따로 있으면 언젠가 갈린다 — 이 라우트가 `audit_logs`에
 // 직접 쓰고 있었던 것이 그 결과다.
 import { recordAuditAsync } from '@/lib/safety/auditStore';
+// 질의 문자열의 수는 이 정본 하나로 읽는다 (`/api/safety` 와 같다).
+import { positionAmountOrNull } from '@/lib/engine/closeEvidence';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -101,8 +103,34 @@ export async function GET(req: NextRequest) {
   // 그 이름으로 그리고 있고, 이름을 바꾸면 읽는 쪽도 같이 고쳐야 한다.
   // 여기서 한 번 옮겨 주는 편이 실패 지점이 적다.
   if (action === 'audit_logs') {
-    if (!sb) return NextResponse.json({ logs: [] });
-    const limit = Math.min(Number(searchParams.get('limit') ?? 100), 500);
+    // **못 읽은 것을 「로그 0건」으로 답하지 않는다.** 예전에는 DB 가 없으면
+    // 200 `{ logs: [] }` 를 냈고, 그건 기록이 정말 없을 때와 같은 답이다.
+    // 아래 세 실패 분기(개수 못 읽음 · 조회 실패 · 목록 아님)도 같은 규칙이다.
+    // 화면은 `readAuditLogsResponse`(src/lib/ui/adminAuditLogs.ts)로 읽는다.
+    if (!sb) {
+      return NextResponse.json({
+        ok: false, error: 'supabase_not_configured',
+        message: 'Supabase 미연결 — 감사 로그를 읽지 않았습니다',
+      }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+    }
+    // **개수를 못 읽으면 DB 에 보내지 않는다.** `Number('abc')` 는 NaN 이고
+    // `Math.min(NaN, 500)` 도 NaN 이라 `.limit(NaN)` 이 그대로 나갔다
+    // (`-5` · `0` 도 그대로). 읽기는 `/api/safety?action=audit`(#1055)와 같은
+    // 정본(`positionAmountOrNull`)이다. 안 적었으면 기존 기본값 100,
+    // 500 을 넘으면 기존처럼 500 으로 자른다.
+    const rawLimit = searchParams.get('limit');
+    let limit = 100;
+    if (rawLimit != null && rawLimit.trim() !== '') {
+      const n = positionAmountOrNull(rawLimit);
+      if (n == null || !Number.isInteger(n) || n < 1) {
+        return NextResponse.json({
+          ok: false, error: n == null ? 'limit_unreadable' : 'limit_out_of_range',
+          message: `조회 개수를 쓸 수 없습니다 (limit=${rawLimit.slice(0, 20)}, 1 이상 정수) `
+                 + '— 감사 로그를 읽지 않았습니다',
+        }, { status: 400, headers: { 'Cache-Control': 'no-store' } });
+      }
+      limit = Math.min(n, 500);
+    }
     // `as any`를 쓰는 이유: `src/lib/supabase/types.ts`는 Management API로
     // **실제 DB에서 뽑은** 파일이고, `audit_events`(040)가 거기에 없다 —
     // 040이 적용되기 전에 뽑혔다. 손으로 고치지 말라고 적혀 있는 파일이라
@@ -112,8 +140,15 @@ export async function GET(req: NextRequest) {
       .select('id,user_id,action,resource,result,detail,created_at')
       .order('created_at', { ascending: false })
       .limit(limit);
-    if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-    const logs = (data ?? []).map((r: any) => ({
+    // `data: null` 에 `error: null` 도 이 관문을 지나지 못한다 — 예전에는
+    // `data ?? []` 가 빈 목록을 만들어 200 으로 나갔다.
+    if (error || !Array.isArray(data)) {
+      return NextResponse.json({
+        ok: false, error: 'audit_unreadable',
+        message: '감사 로그를 읽지 못했습니다 — 기록이 없다는 뜻이 아닙니다',
+      }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+    }
+    const logs = data.map((r: any) => ({
       id: r.id,
       actor_id: r.user_id,
       action: r.action,
