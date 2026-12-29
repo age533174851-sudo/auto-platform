@@ -8,7 +8,7 @@
 // 그리고 **자동으로 하면 안 되는 것을 자동 목록에 넣지 않을 것.**
 
 import { test, eq, assert } from '../../test/harness';
-import { recoveryView, NEVER_AUTO } from './recoveryCenter';
+import { recoveryView, healRowsOf, NEVER_AUTO } from './recoveryCenter';
 
 export function runRecoveryCenterTests() {
   console.log('[복구 센터 — 버튼을 매번 누르는 곳이 아니다]');
@@ -108,5 +108,42 @@ export function runRecoveryCenterTests() {
     eq(v.handled.length, 0);
     eq(v.decisions.length, 0);
     assert(!/하실 일은 없습니다/.test(v.summary), v.summary);
+  });
+
+  // ── 자동 복구 이력을 못 읽은 것은 「복구할 것 없음」이 아니다 ──
+  //
+  // `/api/ops/command`는 `self_heal_runs` 조회의 `error`를 버리고 `[]`로
+  // 읽었다. 그러면 **낫지 않은 자동 복구**(사람의 결정 대기)가 목록에서
+  // 사라지고, 다른 항목이 정상이면 요약이 「하실 일은 없습니다」가 된다.
+  test('★ 자동 복구 이력 조회가 실패하면 rows가 아니라 UNREADABLE이다', () => {
+    const r = healRowsOf({ data: null, error: { message: 'relation does not exist' } });
+    eq(r.heals, null);
+    eq(r.unreadable, true);
+  });
+
+  test('★ 배열이 아닌 응답도 0건이 아니다', () => {
+    const r = healRowsOf({ data: { trigger: 'X' }, error: null });
+    eq(r.heals, null);
+    eq(r.unreadable, true);
+  });
+
+  test('읽힌 빈 배열은 확인된 0건이다', () => {
+    const r = healRowsOf({ data: [], error: null });
+    eq(Array.isArray(r.heals) && r.heals.length, 0);
+    eq(r.unreadable, false);
+  });
+
+  test('★ 이력을 못 읽었으면 「하실 일은 없습니다」라고 말하지 않는다', () => {
+    const v = recoveryView({
+      worker: { code: 'HEALTHY', summary: '돌고 있습니다', canRun: true },
+      exitMonitor: { code: 'OK', reason: '1분 전에 돌았습니다', blockEntry: false },
+      heals: null,
+      healsUnreadable: true,
+    });
+    assert(!/하실 일은 없습니다/.test(v.summary), v.summary);
+    const d = v.decisions.find(x => x.id === 'heals');
+    assert(d != null, '자동 복구 이력 항목이 결정 목록에 있어야 한다');
+    eq(d!.kind, 'NEEDS_DECISION');
+    assert(/뜻이 아닙니다/.test(String(d!.needed)), String(d!.needed));
   });
 }
